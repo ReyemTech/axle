@@ -312,11 +312,14 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
         }
         // A file name must match a high glob, or sit above a glob that names its inside (a
         // dotted directory); anything broader is high when it may overlap one.
+        let dotted_directory =
+            is_file(p) && lows.iter().any(|low| low.strip_suffix("/**") == Some(p));
         let high = |h: &&str| {
-            if is_file(p) {
+            if is_file(p) && !dotted_directory {
                 TierGlob::new(h).is_match(p) || under(&literal_prefix(h), p)
             } else {
                 crate::store::globs_overlap(p, h)
+                    || crate::store::globs_overlap(&format!("{p}/**"), h)
             }
         };
         if let Some(h) = i.tiers.high_globs().find(high) {

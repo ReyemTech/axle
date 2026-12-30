@@ -36,16 +36,25 @@ struct Repo {
     head: String,
     files: HashMap<(String, String), String>,
     preset_reads: usize,
+    unreadable: bool,
 }
 
 type Shared = Arc<Mutex<Repo>>;
 
 async fn stub(repo: Shared) -> String {
-    async fn info() -> Json<Value> {
+    async fn info(State(r): State<Shared>) -> Response {
+        if r.lock().unwrap().unreadable {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         Json(json!({ "id": 7, "full_name": "Acme/Workspace", "default_branch": "main" }))
+            .into_response()
     }
-    async fn commits(State(r): State<Shared>) -> Json<Value> {
-        Json(json!([{ "sha": r.lock().unwrap().head }]))
+    async fn commits(State(r): State<Shared>) -> Response {
+        let r = r.lock().unwrap();
+        if r.unreadable {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Json(json!([{ "sha": r.head }])).into_response()
     }
     async fn contents(
         State(r): State<Shared>,
@@ -959,6 +968,30 @@ store_matrix!(
 );
 
 store_matrix!(
+    an_unreadable_project_repo_keeps_the_last_good_file_and_reports_the_read_error,
+    |store: Arc<dyn Store>| async move {
+        let (p, repo, clock, svc) = project_setup(&store).await;
+        push_repo_file(&repo, &sha('a'), Some(&stall(30)));
+        assert_eq!(tick_one(&svc).await.unwrap().outcome, "applied");
+        repo.lock().unwrap().unreadable = true;
+        clock.advance(EVERY.try_into().unwrap());
+        let outcome = tick_one(&svc).await;
+        assert!(
+            outcome.is_none(),
+            "unreadable repo must not apply a snapshot"
+        );
+        assert_eq!(project_value(&*store, p, STALL).await.0, json!(30));
+        assert!(
+            store
+                .project_config_sync_error(p)
+                .await
+                .unwrap()
+                .is_some_and(|e| e.contains("GitHub App access or repository read is unavailable"))
+        );
+    }
+);
+
+store_matrix!(
     the_workspace_lock_beats_a_synced_project_file,
     |store: Arc<dyn Store>| async move {
         let (p, repo, _clock, svc) = project_setup(&store).await;
@@ -1052,6 +1085,7 @@ store_matrix!(
             token: row.lease_token.unwrap(),
             seen: row.payload_ref.clone(),
             failed,
+            error_message: failed.then(|| "retry failed".to_string()),
             next,
             now: NOW,
         };
@@ -1133,6 +1167,135 @@ store_matrix!(
 );
 
 store_matrix!(
+    project_sync_error_message_survives_retry_and_clears_after_success,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let row = store
+            .claim_project_config_syncs(&[p], 10, FAR, NOW + Duration::minutes(2), NOW)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let failed = ProjectConfigSyncFinish {
+            id: row.id,
+            token: row.lease_token.unwrap(),
+            seen: row.payload_ref,
+            failed: true,
+            error_message: Some("GitHub returned 502: upstream unavailable".into()),
+            next: NOW + Duration::minutes(5),
+            now: NOW,
+        };
+        assert!(store.finish_project_config_sync(&failed).await.unwrap());
+        assert_eq!(
+            store.project_config_sync_error(p).await.unwrap().as_deref(),
+            Some("GitHub returned 502: upstream unavailable")
+        );
+
+        let retry = store
+            .claim_project_config_syncs(
+                &[p],
+                10,
+                FAR,
+                NOW + Duration::minutes(7),
+                NOW + Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let success = ProjectConfigSyncFinish {
+            id: retry.id,
+            token: retry.lease_token.unwrap(),
+            seen: retry.payload_ref,
+            failed: false,
+            error_message: None,
+            next: NOW + Duration::hours(1),
+            now: NOW + Duration::minutes(5),
+        };
+        assert!(store.finish_project_config_sync(&success).await.unwrap());
+        assert_eq!(store.project_config_sync_error(p).await.unwrap(), None);
+    }
+);
+
+store_matrix!(
+    a_new_project_push_discards_an_old_attempt_error,
+    |store: Arc<dyn Store>| async move {
+        let p = store
+            .upsert_project("github.com/acme/web", "web", NOW)
+            .await
+            .unwrap()
+            .id;
+        let initial = store
+            .claim_project_config_syncs(&[p], 10, FAR, NOW + Duration::minutes(2), NOW)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(
+            store
+                .finish_project_config_sync(&ProjectConfigSyncFinish {
+                    id: initial.id,
+                    token: initial.lease_token.unwrap(),
+                    seen: initial.payload_ref,
+                    failed: true,
+                    error_message: Some("previous retry failed".into()),
+                    next: NOW + Duration::minutes(1),
+                    now: NOW,
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.project_config_sync_error(p).await.unwrap().as_deref(),
+            Some("previous retry failed")
+        );
+        let old = store
+            .claim_project_config_syncs(
+                &[p],
+                10,
+                FAR,
+                NOW + Duration::minutes(3),
+                NOW + Duration::minutes(1),
+            )
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        store
+            .queue_project_config_sync(p, &sha('b'), NOW)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .finish_project_config_sync(&ProjectConfigSyncFinish {
+                    id: old.id,
+                    token: old.lease_token.unwrap(),
+                    seen: old.payload_ref,
+                    failed: true,
+                    error_message: Some("old commit failed to read".into()),
+                    next: NOW + Duration::minutes(5),
+                    now: NOW,
+                })
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.project_config_sync_error(p).await.unwrap(), None);
+
+        let newer = store
+            .claim_project_config_syncs(&[p], 10, FAR, NOW + Duration::minutes(2), NOW)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(newer.payload_ref, sha('b'));
+    }
+);
+
+store_matrix!(
     a_shorter_interval_makes_a_scheduled_project_sync_due,
     |store: Arc<dyn Store>| async move {
         let p = store
@@ -1163,6 +1326,7 @@ store_matrix!(
                 token: row.lease_token.unwrap(),
                 seen: row.payload_ref.clone(),
                 failed,
+                error_message: failed.then(|| "retry failed".to_string()),
                 next: now + Duration::hours(1),
                 now,
             }
@@ -1255,6 +1419,7 @@ store_matrix!(
                     token: row.lease_token.unwrap(),
                     seen: row.payload_ref.clone(),
                     failed: false,
+                    error_message: None,
                     next: hour,
                     now: NOW,
                 })

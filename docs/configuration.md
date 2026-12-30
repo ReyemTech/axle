@@ -600,9 +600,13 @@ workspace sync uses. No binding is needed: the project key names the repo.
   that never had a file stores nothing.
 - **A file that fails a check** is refused whole and the last good one stays; Settings lists it
   under **Config files** with its reasons and commit.
-- A repo the server cannot see (no App installation on it) is skipped quietly. Another forge
-  error is retried with the effects queue's backoff (kind `project_config_sync`) and, after 10
-  attempts, shows under **Engine → Effects**.
+- If the server cannot resolve or read a project repository, the read is retried with the
+  effects queue's backoff (kind `project_config_sync`) and, after 10 attempts, shows under
+  **Engine → Effects**. When a last good project config is still in force, project Settings
+  reports that Axle cannot currently read the repository, suggests checking GitHub App access,
+  names the retained commit and shows the forge error. A not-found or permission response does
+  not by itself prove that App access was revoked. A readable repository with no
+  `.axle/config.toml` clears the project file layer and does not show an access warning.
 - A monorepo key (`github.com/acme/mono/web`) reads the repo-root `.axle/config.toml`, like
   every other project in that repo.
 

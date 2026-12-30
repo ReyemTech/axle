@@ -146,6 +146,8 @@ pub struct ProjectConfigSyncFinish {
     pub seen: String,
     /// The read failed: `next` is a retry (after the attempts run out, the row is dead).
     pub failed: bool,
+    /// The human-readable forge failure, cleared by a successful read.
+    pub error_message: Option<String>,
     /// When to read again (unless a newer push asks for now).
     pub next: OffsetDateTime,
     pub now: OffsetDateTime,

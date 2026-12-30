@@ -4,6 +4,7 @@
 
 use super::*;
 use axle::settings::{KEYS, SettingScope};
+use axle::store::ProjectConfigSyncFinish;
 use serde_json::json;
 
 fn row(key: &str) -> String {
@@ -2964,6 +2965,139 @@ async fn a_refused_config_file_shows_its_reasons_and_what_stays() {
     )
     .await;
     let page = app.get("/ui/settings?scope=user", Some(&cookie)).await;
+    assert!(select_texts(&page, "[data-config-error]").is_empty());
+}
+
+#[tokio::test]
+async fn a_project_repo_read_failure_warns_only_when_a_good_config_is_retained() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let now = app.state.clock.now();
+    let p = app
+        .state
+        .store
+        .upsert_project("github.com/acme/with-config", "with-config", now)
+        .await
+        .unwrap()
+        .id;
+    config_file(
+        &app,
+        Some(p),
+        "good111111",
+        "version = 1\n[settings]\nwork.followup_owner_grace = 45\n",
+        false,
+    )
+    .await;
+    let row = app
+        .state
+        .store
+        .claim_project_config_syncs(
+            &[p],
+            10,
+            now + time::Duration::hours(1),
+            now + time::Duration::minutes(2),
+            now,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(
+        app.state
+            .store
+            .finish_project_config_sync(&ProjectConfigSyncFinish {
+                id: row.id,
+                token: row.lease_token.unwrap(),
+                seen: row.payload_ref,
+                failed: true,
+                error_message: Some("GitHub returned 502: upstream unavailable".into()),
+                next: now + time::Duration::minutes(5),
+                now,
+            })
+            .await
+            .unwrap()
+    );
+    let page = app
+        .get(&format!("/ui/settings?scope={p}"), Some(&cookie))
+        .await;
+    let warning = select_texts(&page, "[data-config-error]").join(" ");
+    assert!(warning.contains("Check GitHub App access"), "{warning}");
+    assert!(
+        warning.contains("GitHub returned 502: upstream unavailable"),
+        "{warning}"
+    );
+    assert!(warning.contains("good111"), "{warning}");
+
+    let retry_at = now + time::Duration::minutes(5);
+    let row = app
+        .state
+        .store
+        .claim_project_config_syncs(
+            &[p],
+            10,
+            retry_at + time::Duration::hours(1),
+            retry_at + time::Duration::minutes(2),
+            retry_at,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    app.state
+        .store
+        .finish_project_config_sync(&ProjectConfigSyncFinish {
+            id: row.id,
+            token: row.lease_token.unwrap(),
+            seen: row.payload_ref,
+            failed: false,
+            error_message: None,
+            next: retry_at + time::Duration::hours(1),
+            now: retry_at,
+        })
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/settings?scope={p}"), Some(&cookie))
+        .await;
+    assert!(select_texts(&page, "[data-config-error]").is_empty());
+
+    let no_config = app
+        .state
+        .store
+        .upsert_project("github.com/acme/no-config", "no-config", now)
+        .await
+        .unwrap()
+        .id;
+    let row = app
+        .state
+        .store
+        .claim_project_config_syncs(
+            &[no_config],
+            10,
+            now + time::Duration::hours(1),
+            now + time::Duration::minutes(2),
+            now,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    app.state
+        .store
+        .finish_project_config_sync(&ProjectConfigSyncFinish {
+            id: row.id,
+            token: row.lease_token.unwrap(),
+            seen: row.payload_ref,
+            failed: true,
+            error_message: Some("GitHub returned 404".into()),
+            next: now + time::Duration::minutes(5),
+            now,
+        })
+        .await
+        .unwrap();
+    let page = app
+        .get(&format!("/ui/settings?scope={no_config}"), Some(&cookie))
+        .await;
     assert!(select_texts(&page, "[data-config-error]").is_empty());
 }
 

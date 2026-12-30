@@ -42,6 +42,8 @@ pub enum ConfigSyncError {
     NotBound,
     #[error("reading the config repo: {0}")]
     Forge(#[from] ObserveError),
+    #[error("GitHub App access or repository read is unavailable: {0}")]
+    ProjectRepoUnreadable(String),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -53,6 +55,7 @@ impl ConfigSyncError {
             Self::BadSpec(_) => "bad_spec",
             Self::NotBound => "not_bound",
             Self::Forge(_) => "forge",
+            Self::ProjectRepoUnreadable(_) => "forge",
             Self::Store(_) => "store",
         }
     }
@@ -63,8 +66,7 @@ impl ConfigSyncError {
 pub struct SyncOutcome {
     pub commit: String,
     /// `unchanged`, `applied`, `refused`, `superseded` (rebound while it read), `busy`
-    /// (another sync holds the binding; `commit` is empty) or, for a project, `unreadable`
-    /// (the server cannot see its repo; `commit` is empty).
+    /// (another sync holds the binding; `commit` is empty).
     pub outcome: &'static str,
     /// Changes the sync left waiting for the owner.
     pub pending: usize,
@@ -277,6 +279,7 @@ impl ConfigSyncService {
             };
             let now = self.clock.now();
             let failed = result.is_err();
+            let error_message = result.as_ref().err().map(ToString::to_string);
             let next = if failed {
                 now + crate::service::effects::EffectsService::backoff(item.attempts)
             } else {
@@ -288,6 +291,7 @@ impl ConfigSyncService {
                     token,
                     seen: item.payload_ref.clone(),
                     failed,
+                    error_message,
                     next,
                     now,
                 })
@@ -319,10 +323,12 @@ impl ConfigSyncService {
         .await
         {
             Ok(c) => c,
-            // A repo the server cannot see (no App installation on it): nothing to read, and
-            // not an error to retry, so most projects without one stay quiet.
+            // A repo the server cannot see may have lost App access. Keep the last good
+            // snapshot and surface the read failure; a missing config file is handled below.
             Err(ObserveError::NotFound | ObserveError::MissingPermission { .. }) => {
-                return Ok(outcome(String::new(), "unreadable", 0, Vec::new()));
+                return Err(ConfigSyncError::ProjectRepoUnreadable(
+                    "GitHub returned a not-found or permission response. Check that the GitHub App can access this repository.".into(),
+                ));
             }
             Err(e) => return Err(e.into()),
         };
