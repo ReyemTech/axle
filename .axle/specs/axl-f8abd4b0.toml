@@ -1,0 +1,19 @@
+# .axle/specs/axl-f8abd4b0.toml: the rose chart colour is told apart from red
+
+# Given the Metrics page's multi-series charts, when two series touch (consecutive in
+# data-series) or one of them is red, then their colours are at least CIE76 deltaE 32
+# apart in the light, system dark and owner dark themes.
+[[spec]]
+name = "series-that-touch-are-told-apart"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::series_that_touch_are_told_apart/)'"
+
+# Given the new rose, when measured on the card and the ground, then every series colour
+# still meets 3:1 in every theme (a regression guard; passes before the change).
+[[spec]]
+name = "series-still-meet-three-to-one"
+run = "cargo nextest run --features pg-tests -E 'test(/^contrast::chart_series_meet_three_to_one_and_are_not_lines/)'"
+
+# Given the change, then the old rose hex values are gone from the CSS and DESIGN.md.
+[[spec]]
+name = "old-rose-is-gone"
+run = "! grep -rqiE 'b5345f|f07aa0' static/app.css DESIGN.md"

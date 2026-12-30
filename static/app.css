@@ -67,7 +67,7 @@
   --chart-1: #00739c;
   --chart-2: #66730a;
   --chart-3: #8c3aa0;
-  --chart-4: #b5345f;
+  --chart-4: #7a1f4d;
   --chart-5: #157a5a;
   --chart-6: #4b47c4;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -127,7 +127,7 @@
     --chart-1: #4fc3f0;
     --chart-2: #b8c64a;
     --chart-3: #d08ae6;
-    --chart-4: #f07aa0;
+    --chart-4: #f5a8c8;
     --chart-5: #4fd0a0;
     --chart-6: #a09ef5;
   }
@@ -179,7 +179,7 @@
   --chart-1: #4fc3f0;
   --chart-2: #b8c64a;
   --chart-3: #d08ae6;
-  --chart-4: #f07aa0;
+  --chart-4: #f5a8c8;
   --chart-5: #4fd0a0;
   --chart-6: #a09ef5;
   color-scheme: dark;

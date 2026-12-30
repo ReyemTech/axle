@@ -1397,3 +1397,61 @@ fn x_labels_wrap_and_thin_to_fit() {
     );
     assert!(!js.contains("/ 7), 6)"), "the 6-character floor is gone");
 }
+
+/// Series that touch are told apart: in every multi-series chart, each pair of series next
+/// to each other in `data-series` (neighbours in a stack, a legend and the end labels), and
+/// every pair with red (blocked or failed), differ by at least CIE76 deltaE 32 in the light
+/// and both dark themes. Rose once sat 30 from red.
+#[tokio::test]
+async fn series_that_touch_are_told_apart() {
+    use super::contrast::{delta_e, themes, token};
+    use axle::store::MergeQueueEventKind as K;
+    let app = app().await;
+    let alice = app.agent(INFRA, "mac", "codex").await;
+    let task = app.task(&alice, "In progress", None).await;
+    app.claim(&alice, task.id).await;
+    velocity_merge(&app, 1, 3, "feat: a").await;
+    velocity_merge(&app, 2, 10, "fix: b").await;
+    queue_event(&app, 1, K::Merged, None, 2).await;
+    queue_event(&app, 3, K::Dequeued, Some("FAILED_CHECKS"), 1).await;
+    app.clock.advance(time::Duration::hours(1));
+    let cookie = app.login().await;
+    let ui = app.get("/ui/metrics?days=30", Some(&cookie)).await;
+    assert_eq!(ui.status, StatusCode::OK, "{}", ui.body);
+    let html = ui.html();
+    let mut multi = 0;
+    for chart in html.select(&Selector::parse("[data-chart]").unwrap()) {
+        let Some(series) = chart.value().attr("data-series") else {
+            continue;
+        };
+        let series: Vec<serde_json::Value> = serde_json::from_str(series).unwrap();
+        let colours: Vec<&str> = series
+            .iter()
+            .map(|s| s["color"].as_str().unwrap())
+            .collect();
+        if colours.len() < 2 {
+            continue;
+        }
+        multi += 1;
+        let mut pairs: Vec<(&str, &str)> = colours.windows(2).map(|w| (w[0], w[1])).collect();
+        if colours.contains(&"sig-red") {
+            pairs.extend(
+                colours
+                    .iter()
+                    .filter(|c| **c != "sig-red")
+                    .map(|c| (*c, "sig-red")),
+            );
+        }
+        let label = chart.value().attr("aria-label").unwrap_or_default();
+        for (which, theme) in themes() {
+            for &(a, b) in &pairs {
+                let d = delta_e(token(&theme, a, which), token(&theme, b, which));
+                assert!(
+                    d >= 32.0,
+                    "{which}: --{a} next to --{b} is deltaE {d:.1}, needs 32 ({label})"
+                );
+            }
+        }
+    }
+    assert!(multi >= 6, "{multi} multi-series charts");
+}
