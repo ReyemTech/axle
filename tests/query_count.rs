@@ -845,9 +845,10 @@ async fn store_calls_per_route() {
     // the top bar, which includes the unread count (GitHub credentials moved to the Tokens
     // page). Config files: the open pending changes and the refused files, one read each.
     budget("settings", &settings, 4);
-    // A project's page also lists its standing jobs and reads approvals once to
-    // populate the risk-tier picker. Other settings consumers skip registry reads.
-    budget("settings, a project", &settings_project, 6);
+    // A project's page also lists its standing jobs, reads approvals once to populate the
+    // risk-tier picker, and reads its config sync diagnostic. Other settings consumers skip
+    // those project-scoped reads.
+    budget("settings, a project", &settings_project, 7);
     assert_eq!(
         settings_project.by_method.get("extension_approvals"),
         Some(&1)

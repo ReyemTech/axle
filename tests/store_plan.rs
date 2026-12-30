@@ -1844,6 +1844,35 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    plan_auto_gates_dotted_directories_against_wildcard_high_paths,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        env.auto("15m").await;
+        env.set(
+            "delivery.auto_merge_tiers",
+            serde_json::json!({
+                "high": ["**/*secret*"],
+                "low": ["vendor.v1/**"],
+                "default": "high"
+            }),
+        )
+        .await;
+        let lead = env.session("mac").await;
+        let task = env.small(&lead, &["vendor.v1"]).await;
+        let (_, message, state) = env
+            .submit(
+                &lead,
+                &task,
+                "Check the vendor package layout.",
+                Some("The current package directory needs validation."),
+            )
+            .await;
+        assert!(has(&manual(&state), "high-risk"), "{state:?}");
+        assert!(env.job(&message).await.is_none());
+    }
+);
+
 store_matrix!(plan_auto_gates_unrequested_plan_is_queued, |store: Arc<
     dyn Store,
 >| async move {

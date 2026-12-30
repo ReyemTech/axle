@@ -3021,7 +3021,7 @@ async fn a_project_repo_read_failure_warns_only_when_a_good_config_is_retained()
         .get(&format!("/ui/settings?scope={p}"), Some(&cookie))
         .await;
     let warning = select_texts(&page, "[data-config-error]").join(" ");
-    assert!(warning.contains("GitHub App access"), "{warning}");
+    assert!(warning.contains("Check GitHub App access"), "{warning}");
     assert!(
         warning.contains("GitHub returned 502: upstream unavailable"),
         "{warning}"

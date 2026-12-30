@@ -1053,7 +1053,7 @@ async fn page_with(
             file_errors.push(FileError {
                 head: "The project repository is currently unreadable:".into(),
                 reasons: vec![format!(
-                    "Axle cannot currently read this repository. Check that the GitHub App can access it. {message}"
+                    "Axle cannot currently read this repository. Check GitHub App access to this repository. {message}"
                 )],
                 in_use: format!(
                     "The last good project config, @ {}, is still in use until the repository can be read again.",
