@@ -1216,7 +1216,12 @@ impl GithubClient {
     }
 
     /// Replace a PR's body with the write-capable credential. `body` is JSON data.
-    pub async fn set_pr_body(&self, repo: &RepoRef, number: i64, body: &str) -> Result<(), GhError> {
+    pub async fn set_pr_body(
+        &self,
+        repo: &RepoRef,
+        number: i64,
+        body: &str,
+    ) -> Result<(), GhError> {
         if !plain_segment(&repo.owner) || !plain_segment(&repo.name) || number <= 0 {
             return Err(GhError::NotFound);
         }

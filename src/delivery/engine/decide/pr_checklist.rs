@@ -59,7 +59,10 @@ pub fn facts(
     let approved = specs::approved(events).map(specs::of).unwrap_or_default();
     let specs = (!approved.is_empty()).then(|| {
         let outcomes = specs::outcomes(&approved, &crate::domain::short_id(task), check);
-        (outcomes.iter().filter(|(_, s)| s.ok()).count(), outcomes.len())
+        (
+            outcomes.iter().filter(|(_, s)| s.ok()).count(),
+            outcomes.len(),
+        )
     });
     let receipt = receipts
         .iter()
@@ -107,7 +110,10 @@ pub fn render(s: &PrSnapshot, facts: &ChecklistFacts, ci: bool, marks: &[EngineM
     }
     out += &match facts.guardrails {
         Some(true) => item(true, format!("Guardrails: `axl check` passed at {at}")),
-        Some(false) => item(false, format!("Guardrails: `axl check` did not pass at {at}")),
+        Some(false) => item(
+            false,
+            format!("Guardrails: `axl check` did not pass at {at}"),
+        ),
         None => item(false, format!("Guardrails: no `axl check` at {at}")),
     };
     out += &match &facts.local_review {
@@ -255,10 +261,7 @@ mod tests {
     #[test]
     fn replaces_only_between_the_markers() {
         let body = format!("a\n{START}\nold\n{END}\nb");
-        assert_eq!(
-            replace_section(&body, "NEW").as_deref(),
-            Some("a\nNEW\nb")
-        );
+        assert_eq!(replace_section(&body, "NEW").as_deref(), Some("a\nNEW\nb"));
         assert_eq!(replace_section("plain", "NEW"), None);
         assert_eq!(replace_section(&format!("{END} {START}"), "NEW"), None);
         assert_eq!(append_section("", "S"), "S");

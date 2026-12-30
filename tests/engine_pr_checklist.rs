@@ -137,9 +137,7 @@ fn event(task: TaskId, kind: TaskEventKind, payload: serde_json::Value) -> TaskE
 fn renders_items_from_facts_at_the_head() {
     let task = TaskId::new();
     let spec = |n: &str| json!({"name": n, "given": "g", "when": "w", "then": "t", "run": format!("run {n}")});
-    let reported = |n: &str, passed: bool| {
-        json!({"name": n, "run": format!("run {n}"), "expect": "pass", "passed": passed})
-    };
+    let reported = |n: &str, passed: bool| json!({"name": n, "run": format!("run {n}"), "expect": "pass", "passed": passed});
     let events = vec![
         event(
             task,
@@ -158,11 +156,23 @@ fn renders_items_from_facts_at_the_head() {
     assert_eq!(f.specs, Some((2, 3)));
     let text = section(&acted(decide(&snapshot(HEAD_A, "passing"), &[], f)));
     assert!(text.starts_with(START) && text.ends_with(END), "{text}");
-    assert!(text.contains("- [ ] Specs: 2 of 3 pass at `aaaaaaa`"), "{text}");
-    assert!(text.contains("- [x] Guardrails: `axl check` passed at `aaaaaaa`"), "{text}");
-    assert!(text.contains("- [ ] Local review: none recorded at `aaaaaaa`"), "{text}");
+    assert!(
+        text.contains("- [ ] Specs: 2 of 3 pass at `aaaaaaa`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- [x] Guardrails: `axl check` passed at `aaaaaaa`"),
+        "{text}"
+    );
+    assert!(
+        text.contains("- [ ] Local review: none recorded at `aaaaaaa`"),
+        "{text}"
+    );
     assert!(text.contains("- [x] CI: green at `aaaaaaa`"), "{text}");
-    assert!(text.contains("- [x] Review threads: all resolved"), "{text}");
+    assert!(
+        text.contains("- [x] Review threads: all resolved"),
+        "{text}"
+    );
 
     // Step 2's recorded review on the checked event is read when present.
     let mut with_review = events.clone();
@@ -303,8 +313,11 @@ async fn rewrites_only_the_marked_section() {
         "/repos/acme/web/pulls/4",
         vec![StubResponse::ok(json!({"body": body}))],
     );
-    f.stub
-        .on("PATCH", "/repos/acme/web/pulls/4", vec![StubResponse::ok(json!({}))]);
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({}))],
+    );
     let a = acted(decide(&snapshot(HEAD_A, "passing"), &[], ticked()));
     assert_eq!(f.run(&a).await, HandlerOutcome::Done);
     let patches = f.patches();
@@ -334,8 +347,11 @@ async fn inserts_once_and_never_again() {
         "/repos/acme/web/pulls/4",
         vec![StubResponse::ok(json!({"body": "Summary of the change."}))],
     );
-    f.stub
-        .on("PATCH", "/repos/acme/web/pulls/4", vec![StubResponse::ok(json!({}))]);
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({}))],
+    );
     let first = acted(decide(&snapshot(HEAD_A, "pending"), &[], ticked()));
     assert_eq!(f.run(&first).await, HandlerOutcome::Done);
     assert_eq!(
@@ -348,7 +364,10 @@ async fn inserts_once_and_never_again() {
     let marks = f.store.engine_marks(&f.key).await.unwrap();
     let second = acted(decide(&snapshot(HEAD_A, "passing"), &marks, ticked()));
     assert_eq!(second.kind.detail()["inserted"], json!(true));
-    assert!(matches!(f.run(&second).await, HandlerOutcome::Skipped { .. }));
+    assert!(matches!(
+        f.run(&second).await,
+        HandlerOutcome::Skipped { .. }
+    ));
     assert_eq!(f.patches().len(), 1, "no second PATCH");
     let marks = f.store.engine_marks(&f.key).await.unwrap();
     let mark = marks.iter().find(|m| m.rule == "pr_checklist").unwrap();

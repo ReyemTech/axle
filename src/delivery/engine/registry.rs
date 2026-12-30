@@ -13,8 +13,8 @@ use uuid::Uuid;
 use super::decide::DequeueNote;
 use super::decide::{
     Action, AutoComplete, AutoMerge, BlockedCleanNote, CiNote, ConflictNote, Decision,
-    DeliveryContext, DeployStage, FindingsNote, PrChecklist, RegistryRule, ReleaseStage, ReviewRound,
-    RuleContext, StackOrder, StackRegister, StackRetarget, StageMerged, builtin_kind,
+    DeliveryContext, DeployStage, FindingsNote, PrChecklist, RegistryRule, ReleaseStage,
+    ReviewRound, RuleContext, StackOrder, StackRegister, StackRetarget, StageMerged, builtin_kind,
 };
 use super::labels::PullRequestLabels;
 use super::model::{FieldSet, PrSnapshot};
