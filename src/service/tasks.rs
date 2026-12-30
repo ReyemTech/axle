@@ -2834,10 +2834,8 @@ impl TaskService {
             )
             .await?;
         if let Some(order) = order {
-            // The plan is approved either way: a failed apply is logged, not undone.
-            // shortcut: not in the approval's transaction, so a crash or store error here
-            // loses the order (no order_applied event shows it); queue it as an effect if
-            // that is ever seen.
+            // The plan is approved either way: a failed apply is logged, not undone, and
+            // the task's completion applies it then (`apply_pending_order`).
             if let Err(e) = self.apply_order(&task, plan, &order).await {
                 eprintln!("axl: the approved order of task {id} was not applied: {e}");
             }
@@ -3642,6 +3640,7 @@ impl TaskService {
         )
         .await?;
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        self.apply_pending_order(&task).await?;
         let (enforce, gated, unchecked) = self.unchecked_head(&task, caller).await?;
         if enforce == "block"
             && let Some(head) = unchecked

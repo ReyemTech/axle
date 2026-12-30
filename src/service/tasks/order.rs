@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Caller, NewTask, TaskError, TaskService};
 use crate::domain::{
-    Actor, MessageId, Priority, ProjectId, Task, TaskEventKind, TaskId, TaskStatus,
+    Actor, MessageId, PlanState, Priority, ProjectId, Task, TaskEventKind, TaskId, TaskStatus,
 };
 use crate::events::Event;
 use crate::service::rank::{self, Group, ORDER_MAX, OrderEntry, OrderItem, REASON_MAX};
@@ -222,6 +222,43 @@ impl TaskService {
             .into_iter()
             .find(|e| e.payload.as_ref().and_then(|p| p.get("plan")) == Some(&plan))
             .and_then(|e| rank::order_of(&e)))
+    }
+
+    /// The recovery for an approved order that was not applied (the server stopped or a store
+    /// call failed right after the approval committed): before `task` completes, an approved
+    /// plan with an order and no `order_applied` event is applied now. One indexed read for a
+    /// task with an approved plan (its newest plan is the approved one: a claimed task's
+    /// later proposals are spec changes), a second only when that plan has an order.
+    pub(super) async fn apply_pending_order(&self, task: &Task) -> Result<(), TaskError> {
+        if task.plan_state != PlanState::Approved {
+            return Ok(());
+        }
+        let Some(submitted) = self
+            .store
+            .latest_task_events(&[task.id], TaskEventKind::PlanSubmitted)
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        let Some(order) = rank::order_of(&submitted) else {
+            return Ok(());
+        };
+        let plan = submitted
+            .payload
+            .as_ref()
+            .and_then(|p| serde_json::from_value::<MessageId>(p.get("plan")?.clone()).ok());
+        if let Some(plan) = plan
+            && self
+                .store
+                .latest_task_events(&[task.id], TaskEventKind::OrderApplied)
+                .await?
+                .is_empty()
+        {
+            self.apply_order(task, plan, &order).await?;
+        }
+        Ok(())
     }
 
     /// Applies the approved `order` of `carrier`'s plan `plan`. Tasks that left their group

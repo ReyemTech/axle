@@ -1220,7 +1220,9 @@ order at once, as you: changed priorities first (never urgent; an urgent task ke
 priority), then ranks, the named tasks in order and the rest below them. A task that left
 its group or was made urgent since the plan was written is skipped. Nothing else changes:
 ids, creation times and threads stay, and the plan's task records one `order_applied`
-event. Asking for changes or cancelling it applies nothing.
+event. Should the server stop between the approval and the order (no `order_applied`
+event), completing the task applies it then. Asking for changes or cancelling it applies
+nothing.
 
 ## Messages and delivery
 

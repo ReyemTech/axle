@@ -2540,6 +2540,12 @@ store_matrix!(approving_an_order_plan_applies_it, |store: Arc<
         m.body
             .contains("Axle applied the order; call task_complete")
     }));
+    // Completing finds the order applied and does not apply it again.
+    env.svc
+        .complete(&lead, carrier.id, Completion::default())
+        .await
+        .unwrap();
+    assert_eq!(order_applied(&env, &carrier).await.len(), 1);
 });
 
 store_matrix!(an_applied_order_skips_tasks_no_longer_open, |store: Arc<
