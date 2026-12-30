@@ -1,0 +1,33 @@
+# .axle/specs/axl-8b215945.toml: inbox generic-plan outlier
+
+# given: the investigation is written up
+# when: the finding doc is checked
+# then: it has a line naming the verdict
+[[spec]]
+name = "finding-doc-has-verdict"
+run = "grep -nE '^Verdict: ' docs/superpowers/specs/2026-12-30-inbox-generic-plan-outlier.md"
+expect = "fail"
+
+# given: the finding doc
+# when: it is checked for the measured modes
+# then: it cites the plan modes and the JIT threshold at least four times
+[[spec]]
+name = "finding-doc-has-evidence"
+run = "[ \"$(grep -cE 'force_generic_plan|force_custom_plan|jit_above_cost|plan_cache_mode = auto' docs/superpowers/specs/2026-12-30-inbox-generic-plan-outlier.md)\" -ge 4 ]"
+expect = "fail"
+
+# given: the watermark design doc
+# when: its open 31 ms remark is checked
+# then: it links the finding doc
+[[spec]]
+name = "watermark-doc-points-to-finding"
+run = "grep -n 'inbox-generic-plan-outlier' docs/superpowers/specs/2026-12-30-inbox-task-watermark-design.md"
+expect = "fail"
+
+# given: the task_history bench
+# when: its source is checked
+# then: it has a generic-plan pass with JIT off
+[[spec]]
+name = "bench-has-jit-off-pass"
+run = "grep -n 'jit = off' tests/bench_ui.rs"
+expect = "fail"
