@@ -492,6 +492,265 @@ store_matrix!(
     }
 );
 
+store_matrix!(owner_merge_refuses_untracked_repo, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let task = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+    let device = f.device().await;
+    let path = format!("/v1/operator/tasks/{task}/merge");
+    let (_, view) = f.call("GET", &path, &device, None).await;
+    let body = json!({"request_id": R2, "fingerprint": view["fingerprint"]});
+
+    let mut delivery = f
+        .state
+        .store
+        .get_project_delivery(f.project)
+        .await
+        .unwrap()
+        .unwrap();
+    delivery.github_enabled = false;
+    f.state
+        .store
+        .set_project_delivery(&delivery, None, None)
+        .await
+        .unwrap();
+    let (status, refused) = f.call("POST", &path, &device, Some(body.clone())).await;
+    assert_eq!(
+        (status, &refused["error"]),
+        (StatusCode::CONFLICT, &json!("merge_unavailable")),
+        "{refused}"
+    );
+    assert!(
+        refused["detail"].as_str().is_some_and(|m| !m.is_empty()),
+        "{refused}"
+    );
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: f.host(),
+        repo_path: "acme/web".into(),
+        number: 9,
+    };
+    assert!(f.state.store.engine_marks(&key).await.unwrap().is_empty());
+    assert!(f.state.store.list_engine_work(10).await.unwrap().is_empty());
+
+    delivery.github_enabled = true;
+    f.state
+        .store
+        .set_project_delivery(&delivery, None, None)
+        .await
+        .unwrap();
+    let (status, accepted) = f.call("POST", &path, &device, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+});
+
+store_matrix!(
+    owner_merge_wakes_idle_repo,
+    |store: Arc<dyn Store>| async move {
+        let f = fx(store).await;
+        let head = sha('a');
+        let task = f
+            .task(&[(9, "f9", "main", head.clone(), &["docs/a.md"])])
+            .await;
+        f.mergeable(9, &head);
+        f.stub.on(
+            "POST",
+            "/graphql",
+            vec![StubResponse::ok(json!({"data": {
+                "rateLimit": {"cost": 1, "remaining": 4999,
+                    "resetAt": "2026-12-29T10:00:00Z"},
+                "repository": {"defaultBranchRef": {"name": "main"},
+                    "pullRequests": {"pageInfo": {"hasNextPage": false, "endCursor": "c"},
+                        "nodes": [{
+                            "id": "PR_9", "number": 9, "title": "Change", "state": "OPEN",
+                            "isDraft": false, "author": {"__typename": "User", "login": "octo"},
+                            "headRefName": "f9", "headRefOid": head.clone(),
+                            "baseRefName": "main", "baseRefOid": "base",
+                            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+                        }]}
+                }
+            }}))],
+        );
+        let engine =
+            Arc::new(axle::delivery::engine::runner::Engine::from_state(&f.state).unwrap());
+        let shutdown = axle::http::Shutdown::new();
+        let runner = tokio::spawn(engine.run(shutdown.clone()));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if f.state.store.last_engine_pass().await.unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup reconciliation completes before the owner request");
+        let repo_key = axle::store::PrKey {
+            forge: "github".into(),
+            host: f.host(),
+            repo_path: "acme/web".into(),
+            number: axle::store::REPO_WORK,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if f.state
+                    .store
+                    .engine_work(&repo_key)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("startup reconciliation has drained its repo item");
+        assert!(f.puts().is_empty(), "startup reconciliation did not merge");
+
+        let device = f.device().await;
+        let path = format!("/v1/operator/tasks/{task}/merge");
+        let (_, view) = f.call("GET", &path, &device, None).await;
+        let (status, accepted) = f
+            .call(
+                "POST",
+                &path,
+                &device,
+                Some(json!({"request_id": R2, "fingerprint": view["fingerprint"]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if f.puts().len() == 1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the idle running engine observes and sends the approved head promptly");
+        assert_eq!(f.puts()[0]["sha"], head);
+        shutdown.trigger();
+        runner.await.unwrap();
+    }
+);
+
+store_matrix!(owner_merge_survives_engine_restart, |store: Arc<
+    dyn Store,
+>| async move {
+    let f = fx(store).await;
+    let task = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+    // GitHub repository paths are case insensitive. Project registration can retain the
+    // user's capitalization while task links and snapshots use normalized casing.
+    let mut delivery = f
+        .state
+        .store
+        .get_project_delivery(f.project)
+        .await
+        .unwrap()
+        .unwrap();
+    delivery.repo = Some("AcMe/Web".into());
+    f.state
+        .store
+        .set_project_delivery(&delivery, None, None)
+        .await
+        .unwrap();
+    let device = f.device().await;
+    let path = format!("/v1/operator/tasks/{task}/merge");
+    let (_, view) = f.call("GET", &path, &device, None).await;
+    let (status, accepted) = f
+        .call(
+            "POST",
+            &path,
+            &device,
+            Some(json!({"request_id": R2, "fingerprint": view["fingerprint"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let repo_key = axle::store::PrKey {
+        forge: "github".into(),
+        host: f.host(),
+        repo_path: "acme/web".into(),
+        number: axle::store::REPO_WORK,
+    };
+    assert!(
+        f.state
+            .store
+            .engine_work(&repo_key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A new worker process starts from persisted manual work; no periodic pass is due.
+    f.mergeable(9, &sha('a'));
+    f.stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {
+            "rateLimit": {"cost": 1, "remaining": 4999,
+                "resetAt": "2026-12-29T10:00:00Z"},
+            "repository": {"defaultBranchRef": {"name": "main"},
+                "pullRequests": {"pageInfo": {"hasNextPage": false, "endCursor": "c"},
+                    "nodes": [{
+                        "id": "PR_9", "number": 9, "title": "Change", "state": "OPEN",
+                        "isDraft": false, "author": {"__typename": "User", "login": "octo"},
+                        "headRefName": "f9", "headRefOid": sha('a'),
+                        "baseRefName": "main", "baseRefOid": "base",
+                        "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN"
+                    }]}
+            }
+        }}))],
+    );
+    let worker = axle::delivery::engine::runner::Engine::from_state(&f.state).unwrap();
+    let report = worker.tick_once(false).await;
+    assert_eq!(report.failed, 0, "{report:?}");
+    assert_eq!(f.puts().len(), 1, "the fresh worker sends one merge");
+    assert!(
+        f.state
+            .store
+            .engine_work(&repo_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+});
+
+store_matrix!(
+    owner_merge_enqueue_failure,
+    |store: Arc<dyn Store>| async move {
+        let failing = common::pausing_store::PausingStore::new(store);
+        let f = fx(failing.clone()).await;
+        let task = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+        let device = f.device().await;
+        let path = format!("/v1/operator/tasks/{task}/merge");
+        let (_, view) = f.call("GET", &path, &device, None).await;
+        let body = json!({"request_id": R2, "fingerprint": view["fingerprint"]});
+
+        failing.fail_once("put_engine_mark_and_enqueue");
+        let (status, failed) = f.call("POST", &path, &device, Some(body.clone())).await;
+        assert!(status.is_server_error(), "{status}: {failed}");
+        let key = axle::store::PrKey {
+            forge: "github".into(),
+            host: f.host(),
+            repo_path: "acme/web".into(),
+            number: 9,
+        };
+        assert!(f.state.store.engine_marks(&key).await.unwrap().is_empty());
+        assert!(f.state.store.list_engine_work(10).await.unwrap().is_empty());
+
+        let (status, accepted) = f.call("POST", &path, &device, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert_eq!(f.state.store.engine_marks(&key).await.unwrap().len(), 1);
+        let work = f.state.store.list_engine_work(10).await.unwrap();
+        assert_eq!(work.len(), 1, "one durable repo item after retry");
+        assert_eq!(work[0].key.number, axle::store::REPO_WORK);
+        assert_eq!(work[0].origin, axle::store::WorkOrigin::Manual);
+    }
+);
+
 store_matrix!(
     operator_merge_conflicts,
     |store: Arc<dyn Store>| async move {

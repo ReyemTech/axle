@@ -4643,6 +4643,18 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn put_engine_mark_and_enqueue(
+        &self,
+        m: &EngineMarkWrite<'_>,
+        w: &NewEngineWork<'_>,
+    ) -> StoreResult<()> {
+        self.timed(
+            "put_engine_mark_and_enqueue",
+            self.inner.put_engine_mark_and_enqueue(m, w),
+        )
+        .await
+    }
+
     async fn put_engine_mark_capped(
         &self,
         m: &EngineMarkWrite<'_>,

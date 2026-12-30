@@ -60,23 +60,6 @@ fn capitalise(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Nudges the delivery engine for the stack's repository, so the merge starts soon.
-async fn nudge(state: &AppState, status: &MergeStatus) -> UiResult<()> {
-    if state.engine_handle.is_some()
-        && let Some(repo) = status
-            .prs
-            .first()
-            .and_then(|p| crate::delivery::links::RepoRef::parse(&p.repo))
-    {
-        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-        state
-            .bus
-            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
-            .await?;
-    }
-    Ok(())
-}
-
 /// **Merge** on a ready-to-merge card: merges the stack's ready run while it is the one the
 /// card showed (409 otherwise). With htmx the card is answered by the run's progress.
 pub async fn merge(
@@ -102,7 +85,6 @@ pub async fn merge(
         )
         .await
         .map_err(refusal)?;
-    nudge(&state, &status).await?;
     state.ui.pulse.invalidate();
     if headers.contains_key("hx-request") {
         return html(&Progress {

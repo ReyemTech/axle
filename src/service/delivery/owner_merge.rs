@@ -28,7 +28,10 @@ use crate::delivery::engine::risk_tiers::{Tier, classify};
 use crate::delivery::github::client::GithubClient;
 use crate::delivery::links::RepoRef;
 use crate::domain::{PrState, ProjectId, Task, TaskEventKind, TaskId, TaskPr, TaskStatus};
-use crate::store::{EngineMark, EngineMarkWrite, PrKey, TaskFilter};
+use crate::store::{
+    EngineMark, EngineMarkWrite, NewEngineWork, PrKey, REPO_WORK, TaskFilter, WorkOrigin,
+    WorkReason,
+};
 
 /// The statuses whose tasks' open PRs can be part of a stack.
 pub const IN_FLIGHT: [TaskStatus; 3] = [
@@ -843,6 +846,23 @@ impl DeliveryService {
         if status.approval_required() && !approve_high_risk {
             return Err(OwnerMergeError::ApprovalRequired);
         }
+        let Some(repo) = status.prs.first().and_then(|p| RepoRef::parse(&p.repo)) else {
+            return Err(OwnerMergeError::Unavailable(
+                "the pull request repository is invalid".into(),
+            ));
+        };
+        let target = crate::delivery::engine::model::ForgeRepo {
+            forge: crate::delivery::engine::model::ForgeKind::Github,
+            host: self.engine_host.clone(),
+            path: repo.to_string(),
+        };
+        if !crate::delivery::engine::queue::repo_tracked(&*self.store, &target, self.clock.now())
+            .await?
+        {
+            return Err(OwnerMergeError::Unavailable(
+                "the repository is not tracked for delivery".into(),
+            ));
+        }
         let now = self.clock.now();
         let at = now.format(&Rfc3339).unwrap_or_default();
         let run: Vec<i64> = status.run().iter().map(|p| p.number).collect();
@@ -873,8 +893,37 @@ impl DeliveryService {
             writes.push((p.key(&self.engine_host), detail));
         }
         let mut written: Vec<&PrKey> = Vec::new();
-        for (key, detail) in writes.iter().rev() {
-            if let Err(e) = self.put_owner_mark(key, detail).await {
+        for (index, (key, detail)) in writes.iter().rev().enumerate() {
+            let result = if index + 1 == writes.len() {
+                let mark = EngineMarkWrite {
+                    key,
+                    head_sha: OWNER_MERGE_HEAD,
+                    rule: OWNER_MERGE_RULE,
+                    detail,
+                    now,
+                };
+                let repo_key = PrKey {
+                    forge: key.forge.clone(),
+                    host: key.host.clone(),
+                    repo_path: key.repo_path.clone(),
+                    number: REPO_WORK,
+                };
+                let work = NewEngineWork {
+                    key: &repo_key,
+                    reason: WorkReason::Nudge,
+                    origin: WorkOrigin::Manual,
+                    origin_detail: None,
+                    not_before: now,
+                    now,
+                };
+                self.store
+                    .put_engine_mark_and_enqueue(&mark, &work)
+                    .await
+                    .map_err(DeliveryError::from)
+            } else {
+                self.put_owner_mark(key, detail).await
+            };
+            if let Err(e) = result {
                 let withdrawn = serde_json::json!({ "intent": null, "at": at });
                 for k in written {
                     let _ = self.put_owner_mark(k, &withdrawn).await;
@@ -882,6 +931,13 @@ impl DeliveryService {
                 return Err(e.into());
             }
             written.push(key);
+        }
+        if let Some(events) = &self.events {
+            events
+                .emit(crate::events::Event::EngineNudge {
+                    repo: status.prs[0].repo.clone(),
+                })
+                .await;
         }
         if let Some(task) = self.store.get_task(status.task).await.ok().flatten() {
             let list = run

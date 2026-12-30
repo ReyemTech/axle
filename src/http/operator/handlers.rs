@@ -1325,7 +1325,9 @@ pub(super) async fn set_hidden(
 fn merge_err(e: crate::service::delivery::owner_merge::OwnerMergeError) -> ApiError {
     use crate::service::delivery::owner_merge::OwnerMergeError as E;
     match e {
-        E::Unavailable(_) => conflict("merge_unavailable"),
+        E::Unavailable(reason) => {
+            ApiError::new(StatusCode::CONFLICT, "merge_unavailable").with_detail(reason)
+        }
         E::InProgress => conflict("merge_in_progress"),
         E::CardChanged => conflict("card_changed"),
         E::NotReady(_) | E::NoStack => conflict("not_ready"),
@@ -1452,18 +1454,6 @@ pub(super) async fn merge(
     };
     let prs = status.run_numbers();
     settle_merge(&state, &op, request_id, &asked, &prs).await?;
-    if state.engine_handle.is_some()
-        && let Some(repo) = status
-            .prs
-            .first()
-            .and_then(|p| crate::delivery::links::RepoRef::parse(&p.repo))
-    {
-        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-        let _ = state
-            .bus
-            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
-            .await;
-    }
     Ok(accepted(prs))
 }
 

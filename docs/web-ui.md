@@ -1121,8 +1121,10 @@ CI escalation applies using the configured delay.
   confirm dialog naming the paths: pressing it also approves those changes. With htmx the card
   is replaced by "Merging 1 of 2 · Cancel the merge"; the card is gone while the run merges
   and comes back if it stops (a push beyond the PR's changes, a removal from the merge queue,
-  a failed merge), with the reason. With `delivery.allow_ui_merge` off or no merge credential
-  the button is disabled and the card says why. The task page's **Your merge request** shows
+  a failed merge), with the reason. The owner request and durable engine work are recorded
+  together, so the engine can pick it up after a restart. With `delivery.allow_ui_merge` off,
+  no merge credential, or a repository the engine cannot track, the button is disabled or the
+  press is refused with a reason. The task page's **Your merge request** shows
   "Merging 2 of 3" with **Cancel** while a run is under way. See
   [Merging a ready stack](delivery.md#merging-a-ready-stack).
 - **Repeated queue removals**: a claimed or delivering task's open linked PR was removed from
