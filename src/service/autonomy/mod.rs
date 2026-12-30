@@ -527,7 +527,8 @@ impl AutonomyService {
     /// idle minutes ([`crate::service::wake::IDLE_SETTLE`] for an urgent task). Only sessions
     /// whose target check passes are routed to, the one with the most subscription headroom
     /// first, and never one with its own work waiting (a deferred wake about a task it holds:
-    /// finish before start). Returns how many were routed.
+    /// finish before start). A task that needs a plan skips the build and subagent caps, as
+    /// in `route()`, which caps it by `work.max_parallel_plans`. Returns how many were routed.
     async fn pickup_pass(
         &self,
         project: &crate::domain::Project,
@@ -563,10 +564,20 @@ impl AutonomyService {
             .filter(|w| w.task.is_some() && own_fix(w.trigger))
             .map(|w| w.session)
             .collect();
+        // A session at its subagent cap may still draft a plan: a plan takes no build slot.
+        let plans_only: HashSet<SessionId> = status
+            .sessions
+            .iter()
+            .filter(|g| {
+                g.target == GateVerdict::Hold(Hold::SubagentWorking) && g.verdict == GateVerdict::Ok
+            })
+            .map(|g| g.session)
+            .collect();
         let mut allow: Vec<Candidate<SessionId>> = status
             .sessions
             .iter()
-            .filter(|g| g.target == GateVerdict::Ok && !own_work.contains(&g.session))
+            .filter(|g| g.target == GateVerdict::Ok || plans_only.contains(&g.session))
+            .filter(|g| !own_work.contains(&g.session))
             .filter(|g| load.get(&g.host).copied().unwrap_or(0) < limit)
             .map(|g| Candidate {
                 item: g.session,
@@ -615,7 +626,10 @@ impl AutonomyService {
             }
         }
         let fit_for = |task: &Task, session: SessionId| {
-            if builds.count(session, task) >= limit as usize {
+            // A plan takes no build slot; `route()` applies `work.max_parallel_plans` to it.
+            if !task.needs_plan()
+                && (plans_only.contains(&session) || builds.count(session, task) >= limit as usize)
+            {
                 return None;
             }
             let (host, harness) = who.get(&session)?;

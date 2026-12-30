@@ -1378,11 +1378,13 @@ impl WakeService {
                         .as_ref()
                         .expect("autonomy candidate policy was captured");
                 // A new job: the session may run up to `work.max_parallel_builds` subagents.
-                let at_subagent_cap = delegations
-                    .iter()
-                    .filter(|delegation| delegation.session_id == session.id)
-                    .count()
-                    >= *build_cap;
+                // A plan takes no build slot, so the subagent cap does not hold it back.
+                let at_subagent_cap = !needs_plan
+                    && delegations
+                        .iter()
+                        .filter(|delegation| delegation.session_id == session.id)
+                        .count()
+                        >= *build_cap;
                 let decision = decide::decide_intent(
                     intent.clone(),
                     decide::Snapshot {

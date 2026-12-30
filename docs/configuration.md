@@ -98,10 +98,10 @@ fewer open subagents) than this; a plan being drafted (`planning`) does not coun
 `work.max_parallel_plans` (default 2) is enforced too: the wake router gives a task that needs a
 plan (`requires_plan` without an approved plan, or the human's Plan this) to a session only
 while it drafts fewer plans (live `planning` leases; a submitted plan waiting on you does not
-count) than this, and to the one drafting the fewest. The build cap does not apply to those, so
-a busy coordinator still writes plans. Approving a plan turns it into a build the session
-already holds, which can take it one past `work.max_parallel_builds`. Autonomy's pick up still
-passes over a session at its build cap.
+count) than this, and to the one drafting the fewest. The build cap does not apply to those, nor
+autonomy's open-subagent cap, so a busy coordinator still writes plans; autonomy's pick up and
+chain offer them the same way. Approving a plan turns it into a build the session
+already holds, which can take it one past `work.max_parallel_builds`.
 
 **Settings are cached for up to 30 seconds.** The server keeps the settings it read for 30
 seconds (and each machine's harness limit readings for 60). A change made through the server
