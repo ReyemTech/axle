@@ -75,7 +75,7 @@ impl SqliteStore {
         let queue_id = uuid::Uuid::now_v7();
         sqlx::query("INSERT OR IGNORE INTO effects_queue (scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES (?1,?2,'engine_send',?3,?4,?5,?6,?6,?6)")
             .bind(in_scope).bind(queue_id.to_string()).bind(c.send_key).bind(format!("engine_send:{}", c.send_key)).bind(c.max_attempts).bind(&now).execute(&mut *tx).await?;
-        let queued = sqlx::query("SELECT state,attempts,max_attempts,next_attempt_at,lease_token,lease_until FROM effects_queue WHERE scope_id = ?1 AND kind='engine_send' AND effect_key=?2")
+        let queued = sqlx::query("SELECT state,attempts,max_attempts,next_attempt_at,lease_token,lease_until,last_error_class FROM effects_queue WHERE scope_id = ?1 AND kind='engine_send' AND effect_key=?2")
             .bind(in_scope).bind(c.send_key).fetch_one(&mut *tx).await?;
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -93,10 +93,20 @@ impl SqliteStore {
         let max_attempts: i64 = queued.try_get("max_attempts")?;
         let next_attempt_at = ts::dec(queued.try_get("next_attempt_at")?)?;
         let lease_until = opt_ts(&queued, "lease_until")?;
-        let out = if state == "done"
-            || row
-                .as_ref()
-                .is_some_and(|r| matches!(r.state, SendState::Sent | SendState::Skipped))
+        // The effect and ledger are locked together. Reuse the normal lease and
+        // attempt counter so a concurrent decision observes the winning claim.
+        let last_error: Option<String> = queued.try_get("last_error_class")?;
+        let recover = state == "done"
+            && lease_until.is_none()
+            && attempts < max_attempts
+            && row.as_ref().is_some_and(|r| {
+                r.attempts == attempts && r.error_class == last_error && c.recovers_admission(r)
+            });
+        let out = if !recover
+            && (state == "done"
+                || row
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.state, SendState::Sent | SendState::Skipped)))
         {
             let row = row.ok_or_else(|| {
                 crate::store::StoreError::Corrupt("engine send queue has no ledger row".into())
@@ -148,8 +158,9 @@ impl SqliteStore {
             let claimed_at = row
                 .as_ref()
                 .and_then(|r| (state == "leased").then_some(r.claimed_at).flatten());
-            let attempt: i64 = sqlx::query_scalar("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?3,lease_until=?4,updated_at=?5 WHERE scope_id=?1 AND kind='engine_send' AND effect_key=?2 AND state IN ('pending','leased') AND (lease_until IS NULL OR lease_until<=?5) AND next_attempt_at<=?5 AND attempts<max_attempts RETURNING attempts")
-                .bind(in_scope).bind(c.send_key).bind(token.to_string()).bind(&lease).bind(&now).fetch_optional(&mut *tx).await?
+            let attempt: i64 = sqlx::query_scalar("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?3,lease_until=?4,updated_at=?5 WHERE scope_id=?1 AND kind='engine_send' AND effect_key=?2 AND (state IN ('pending','leased') OR (state='done' AND ?6)) AND (lease_until IS NULL OR lease_until<=?5) AND next_attempt_at<=?5 AND attempts<max_attempts RETURNING attempts")
+                .bind(in_scope).bind(c.send_key).bind(token.to_string()).bind(&lease).bind(&now).bind(recover)
+                .fetch_optional(&mut *tx).await?
                 .ok_or_else(|| crate::store::StoreError::Conflict("engine send queue claim lost".into()))?;
             if row.is_some() {
                 let n = sqlx::query("UPDATE engine_sends SET state='sending',attempts=?3,lease_token=?4,lease_until=?5,next_attempt_at=NULL,claimed_at=?6,finished_at=NULL,updated_at=?6 WHERE scope_id=?1 AND send_key=?2")

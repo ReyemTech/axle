@@ -1146,8 +1146,10 @@ CI escalation applies using the configured delay.
 - **Ready to merge**: one card per stack (its open PRs across tasks, bottom first) whose
   bottom PRs are ready and that auto-merge won't take: auto-merge off, in shadow or paused, a
   high-risk PR, a release PR, or auto-merge gave up for now on the bottom PR at its head (its
-  merge was refused, or the merge queue would not take it, three times; it tries again after
-  30 minutes). That last card leads its summary with the failure. The card lists every PR with its state in words ("#12 ready
+  merge was refused or it reached `delivery.merge_queue_attempts`, three total attempts by
+  default). The card leads with the failure and GitHub’s final reason when available.
+  Explicit permission, rule or configuration refusals appear immediately. Auto-merge
+  checks again after 30 minutes. The card lists every PR with its state in words ("#12 ready
   · low risk", "#14 · CI is failing"), "2 of 4 ready", the risk word, what holds the next PR
   and the high-risk paths with the globs they matched. **Merge 2 PRs** merges only the ready
   bottom PRs, the ones you saw; **Merge stack (4 PRs)** when all are. A high-risk run opens a

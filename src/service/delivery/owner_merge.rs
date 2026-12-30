@@ -613,18 +613,30 @@ impl DeliveryService {
         }
         let on = settings.auto_merge() == "on" && !settings.auto_merge_paused();
         let gave_up = match prs.first() {
-            Some(p) if on && state == MergeState::Ready && ready > 0 => self
-                .newest_auto_merge(&keys, p)
-                .await?
-                .filter(|a| matches!(a.action_kind.as_deref(), Some("merge_pr" | "merge_stack")))
-                .and_then(|a| {
-                    let at = a.reason.find(GAVE_UP_FOR_NOW)?;
-                    Some(format!(
-                        "auto-merge of PR #{} {}",
-                        p.number,
-                        &a.reason[at..]
-                    ))
-                }),
+            Some(p)
+                if on
+                    && matches!(state, MergeState::Ready | MergeState::Unavailable)
+                    && ready > 0 =>
+            {
+                self.newest_auto_merge(&keys, p)
+                    .await?
+                    .filter(|a| {
+                        matches!(a.action_kind.as_deref(), Some("merge_pr" | "merge_stack"))
+                    })
+                    .and_then(|a| {
+                        // A GitHub message may itself contain the cooldown marker.
+                        // Only the executor's prefix signals an exhausted attempt.
+                        let rest = a.reason.strip_prefix("attempt ")?;
+                        let (attempt, reason) = rest.split_once(" failed")?;
+                        attempt.parse::<i64>().ok()?;
+                        let reason = reason
+                            .strip_prefix(": ")
+                            .or_else(|| reason.strip_prefix(" ("))?;
+                        reason
+                            .starts_with(GAVE_UP_FOR_NOW)
+                            .then(|| format!("auto-merge of PR #{} {reason}", p.number))
+                    })
+            }
             _ => None,
         };
         if let Some(why) = &gave_up {

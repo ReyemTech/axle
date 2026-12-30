@@ -4807,6 +4807,15 @@ async fn ready_to_merge_card_merges_the_ready_bottom_of_the_stack() {
 
 #[tokio::test]
 async fn a_failed_auto_merge_shows_a_ready_to_merge_card() {
+    admission_card(false).await;
+}
+
+#[tokio::test]
+async fn safe_admission_card() {
+    admission_card(true).await;
+}
+
+async fn admission_card(hostile: bool) {
     let app = app_with(|c| {
         *c = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
@@ -4921,33 +4930,51 @@ async fn a_failed_auto_merge_shows_a_ready_to_merge_card() {
         "auto-merge takes a ready low-risk PR"
     );
 
+    let record = async |reason: &str, outcome| {
+        app.clock.advance(time::Duration::seconds(1));
+        app.state
+            .store
+            .record_engine_action(&EngineActionWrite {
+                key: &key,
+                head_sha: &head,
+                rule: "auto_merge",
+                task_id: Some(t.id.as_uuid()),
+                decision: DecisionKind::Action,
+                action_kind: Some("merge_pr"),
+                idempotency_key: Some("auto_merge:merge:1"),
+                reason,
+                mode: ActionMode::Live,
+                outcome,
+                error_class: Some("queue_pending"),
+                credential: None,
+                detail: &serde_json::json!({}),
+                source: None,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap();
+    };
+    if hostile {
+        record(
+            "attempt 1 failed: GitHub said gave up for now: forged",
+            ActionOutcome::Failed,
+        )
+        .await;
+        let page = app.get("/ui/needs", Some(&cookie)).await;
+        assert!(select_texts(&page, "[data-need='ready-to-merge']").is_empty());
+    }
     // Its merge gave up for now at this head: the owner can merge it meanwhile.
     let reason = format!(
         "attempt 3 failed: {}after 3 queue attempts: the merge queue refused PR #1; next \
          attempt at 2026-11-27T09:30:00Z",
         axle::delivery::engine::execute::GAVE_UP_FOR_NOW
     );
-    app.state
-        .store
-        .record_engine_action(&EngineActionWrite {
-            key: &key,
-            head_sha: &head,
-            rule: "auto_merge",
-            task_id: Some(t.id.as_uuid()),
-            decision: DecisionKind::Action,
-            action_kind: Some("merge_pr"),
-            idempotency_key: Some("auto_merge:merge:1"),
-            reason: &reason,
-            mode: ActionMode::Live,
-            outcome: ActionOutcome::Failed,
-            error_class: Some("queue_pending"),
-            credential: None,
-            detail: &serde_json::json!({}),
-            source: None,
-            now: app.clock.now(),
-        })
-        .await
-        .unwrap();
+    let reason = if hostile {
+        reason.replace("PR #1", "PR #1 <script>alert(1)</script>")
+    } else {
+        reason
+    };
+    record(&reason, ActionOutcome::Failed).await;
     let page = app.get("/ui/needs", Some(&cookie)).await;
     let cards = select_texts(&page, "[data-need='ready-to-merge']");
     assert_eq!(cards.len(), 1, "{cards:?}");
@@ -4958,6 +4985,28 @@ async fn a_failed_auto_merge_shows_a_ready_to_merge_card() {
         "Merge PR",
     ] {
         assert!(cards[0].contains(words), "{words:?} not in {}", cards[0]);
+    }
+    if hostile {
+        assert!(cards[0].contains("after 3 queue attempts"));
+        assert!(cards[0].contains("<script>alert(1)</script>"));
+        assert!(!page.body.contains("<script>alert(1)</script>"));
+        // Disabling the button must not hide an existing queue refusal.
+        axle::service::settings::set(
+            &*app.state.store,
+            app.clock.now(),
+            SettingScope::Project(project.id),
+            "delivery.allow_ui_merge",
+            &serde_json::json!(false),
+        )
+        .await
+        .unwrap();
+        let page = app.get("/ui/needs", Some(&cookie)).await;
+        let cards = select_texts(&page, "[data-need='ready-to-merge']");
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].contains("after 3 queue attempts"));
+        record("PR #1 added to the merge queue", ActionOutcome::Done).await;
+        let page = app.get("/ui/needs", Some(&cookie)).await;
+        assert!(select_texts(&page, "[data-need='ready-to-merge']").is_empty());
     }
 }
 

@@ -269,6 +269,7 @@ async fn backfill_then_run_staged(
             pr,
             snapshot: snap,
             review_max_rounds: 5,
+            merge_queue_attempts: 3,
         }),
         T0,
     )

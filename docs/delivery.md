@@ -1464,15 +1464,22 @@ Never as an admin. Each run of heads is requested once; a refusal that can clear
 push (GitHub not reading the PR as ready yet, a draft), or a GitHub that could not be
 reached, is tried again with the engine's backoff (doubling up to an hour) for as long as the
 gates still pass, without a cap on attempts; a retry that finds the merge done records it.
-An enqueue the merge queue refuses, with a reason Axle knows as passing ("still processing",
-"was not added") or with no reason it knows, is tried again with that backoff up to three
-times; GitHub's own words go to the server log (`axl: enqueue of … refused: …`). Any other
-refusal (forbidden, a merge method GitHub refuses, a base whose rules require a queue Axle
-cannot use), and the third refused enqueue, give up for now: the Engine page says "gave up for
-now: …" with the next attempt time, auto-merge tries the same heads again after a 30-minute
-cool-down (the queue count starts over), and meanwhile the PR's **Ready to merge** card in
-Needs you offers **Merge** (see [Merging a ready stack](#merging-a-ready-stack)). A push
-decides again on the new head at once.
+
+**Queue admission attempts.** Set `delivery.merge_queue_attempts` per project from 1 to 20.
+The default of 3 includes the first enqueue. Auto-merge retries temporary or unexplained
+refusals with backoff while the same PR or stack stays eligible. Other readiness checks
+neither count as admissions nor reset the count. Set the limit to 1 to see the first refusal.
+An explicit permission, branch rule or queue configuration refusal needs attention immediately.
+
+At the limit or on a definitive refusal, the Engine page shows the next attempt time.
+One **Ready to merge** card in Needs you shows the failure and offers **Merge** when enabled
+(see [Merging a ready stack](#merging-a-ready-stack)). Axle includes a shortened, sanitized
+GitHub reason when available. After 30 minutes, auto-merge checks eligibility again and
+starts a new count. A push gets a fresh decision at once.
+
+After an upgrade, a previously skipped automatic enqueue refusal or exhausted pending
+enqueue can resume when the same PR or stack is eligible again. Axle checks the recorded
+failure and current heads before sending. Manual merge requests stay closed.
 
 **Merge queues.** A merge queue takes no custom merge parameters: GitHub fails an async
 request that carries `sha` or `merge_method` with "Custom merge params are not supported when

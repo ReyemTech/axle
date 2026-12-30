@@ -492,3 +492,134 @@ store_matrix!(send_refund_keeps_a_stale_attempt_out, |store: Arc<
     );
     assert!(finish(&store, "t/s", next, SendState::Sent, None, later).await);
 });
+
+store_matrix!(legacy_admission_claim, |store: Arc<dyn Store>| async move {
+    let k = key();
+    let refused = "failed for good: GitHub did not add the pull request to its merge queue. Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
+    let pending = "gave up after 3 queue attempts: GitHub is still processing the pull request's merge queue request. Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
+    let required = "failed for good: GitHub says the base branch requires its merge queue. Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
+    for (suffix, rule, class, reason, state, recover) in [
+        (
+            ":owner:r1",
+            "auto_merge",
+            "queue_refused",
+            refused,
+            SendState::Skipped,
+            false,
+        ),
+        (
+            "manual",
+            "manual",
+            "queue_refused",
+            refused,
+            SendState::Skipped,
+            false,
+        ),
+        (
+            "required",
+            "auto_merge",
+            "queue_refused",
+            required,
+            SendState::Skipped,
+            false,
+        ),
+        (
+            "sent",
+            "auto_merge",
+            "queue_refused",
+            refused,
+            SendState::Sent,
+            false,
+        ),
+        (
+            "wrong",
+            "auto_merge",
+            "queue_pending",
+            refused,
+            SendState::Skipped,
+            false,
+        ),
+        (
+            "",
+            "auto_merge",
+            "queue_refused",
+            refused,
+            SendState::Skipped,
+            true,
+        ),
+        (
+            "pending",
+            "auto_merge",
+            "queue_pending",
+            pending,
+            SendState::Skipped,
+            true,
+        ),
+    ] {
+        let send_key = format!("auto_merge:github.com/acme/web#7@aaa{suffix}");
+        let c = EngineSendClaim {
+            rule,
+            action_kind: "merge_pr",
+            task_id: Some(uuid::Uuid::now_v7()),
+            max_attempts: i64::MAX,
+            ..claim(&k, &send_key, T0)
+        };
+        let SendClaim::Claimed {
+            attempt,
+            lease_token,
+            ..
+        } = store.claim_engine_send(&c).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(
+            store
+                .finish_engine_send(&EngineSendFinish {
+                    send_key: &send_key,
+                    attempt,
+                    lease_token,
+                    state,
+                    error_class: Some(class),
+                    reason,
+                    next_attempt_at: None,
+                    refund: false,
+                    now: T0
+                })
+                .await
+                .unwrap()
+        );
+        for mismatch in [
+            EngineSendClaim {
+                head_sha: "bbb",
+                ..c.clone()
+            },
+            EngineSendClaim {
+                task_id: None,
+                ..c.clone()
+            },
+        ] {
+            assert!(matches!(
+                store.claim_engine_send(&mismatch).await.unwrap(),
+                SendClaim::Finished(_)
+            ));
+        }
+        let (a, b) = tokio::join!(store.claim_engine_send(&c), store.claim_engine_send(&c));
+        let outcomes = [a.unwrap(), b.unwrap()];
+        if recover {
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|r| matches!(r, SendClaim::Claimed { attempt: 2, .. }))
+                    .count(),
+                1,
+                "{outcomes:?}"
+            );
+            assert!(outcomes.iter().any(|r| matches!(r, SendClaim::Busy(_))));
+        } else {
+            assert!(
+                outcomes.iter().all(|r| matches!(r, SendClaim::Finished(_))),
+                "{outcomes:?}"
+            );
+        }
+    }
+});

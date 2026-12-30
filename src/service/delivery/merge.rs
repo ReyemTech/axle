@@ -191,7 +191,10 @@ fn refusal_hint(r: &MergeRefused) -> std::borrow::Cow<'static, str> {
             "open the PR on GitHub to see what it needs."
         }
         MergeRefused::MethodNotAllowed => "check the repository's enabled merge methods on GitHub.",
-        MergeRefused::QueueRequired | MergeRefused::QueueRefused | MergeRefused::QueuePending => {
+        MergeRefused::QueueRequired
+        | MergeRefused::QueueRefused
+        | MergeRefused::QueuePending(_)
+        | MergeRefused::QueueBlocked(_) => {
             "open the PR on GitHub to see what its merge queue needs."
         }
         MergeRefused::Forbidden => {

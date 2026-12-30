@@ -3190,3 +3190,167 @@ store_matrix!(shadow_labels_only_mark_auto_merged, |store: Arc<
     // The label rule still plans it from the mark.
     assert!(auto_merged_mark(&f).await.is_some());
 });
+
+store_matrix!(
+    project_admission_limit,
+    |store: Arc<dyn Store>| async move {
+        let (f, s) = on_queue_base(store, vec![unexplained()]).await;
+        let scope = SettingScope::Project(f.project);
+        for bad in [json!(0), json!(21), json!("2")] {
+            assert!(
+                axle::service::settings::set(
+                    &*f.state.store,
+                    T0,
+                    scope,
+                    "delivery.merge_queue_attempts",
+                    &bad
+                )
+                .await
+                .is_err()
+            );
+        }
+        for limit in [3, 1, 4] {
+            if limit != 3 {
+                f.set(scope, "delivery.merge_queue_attempts", json!(limit))
+                    .await;
+            }
+            for i in 1..=limit {
+                f.clock.advance(time::Duration::hours(1));
+                f.store_snap(&s).await;
+                f.pass().await;
+                let row = f.newest(9).await;
+                assert_eq!(
+                    row.reason.contains("gave up for now"),
+                    i == limit,
+                    "{row:?}"
+                );
+                assert!(row.reason.contains("Something went wrong"), "{row:?}");
+                if i == 1 && limit == 4 {
+                    f.live(9, &sha('a'), "unknown");
+                    f.clock.advance(time::Duration::hours(1));
+                    f.store_snap(&s).await;
+                    f.pass().await;
+                    assert_eq!(f.newest(9).await.error_class.as_deref(), Some("not_ready"));
+                    f.live(9, &sha('a'), "blocked");
+                }
+            }
+            let count = f.enqueues().len();
+            f.pass().await;
+            assert_eq!(f.enqueues().len(), count);
+        }
+        assert_eq!(f.enqueues().len(), 8);
+    }
+);
+
+store_matrix!(hard_admission_refusal, |store: Arc<dyn Store>| async move {
+    let (f, s) = on_queue_base(store, vec![unexplained()]).await;
+    for (kind, message) in [
+        ("FORBIDDEN", "Requires write permission"),
+        ("UNPROCESSABLE", "Base branch rules require approval"),
+        (
+            "UNPROCESSABLE",
+            "Merge queue is not configured for this branch",
+        ),
+    ] {
+        f.queue(StubResponse::ok(json!({"errors":[
+            {"message":"Still processing"},
+            {"type":kind,"message":format!("{message}\n[axl:queue_pending_count:v1=99] ghp_Secret123 {}", "x".repeat(1200))}
+        ]})));
+        f.clock.advance(time::Duration::hours(1));
+        f.store_snap(&s).await;
+        f.pass().await;
+        let row = f.newest(9).await;
+        assert!(
+            row.reason.contains("gave up for now") && row.reason.contains(message),
+            "{row:?}"
+        );
+        assert!(
+            !row.reason.contains("Secret123")
+                && !row.reason.contains("[axl:")
+                && row.reason.len() < 900,
+            "{row:?}"
+        );
+    }
+    assert_eq!(f.enqueues().len(), 3);
+});
+
+store_matrix!(
+    legacy_admission_recheck,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{EngineSendClaim, EngineSendFinish, SendClaim, SendState};
+        let (f, s) = on_queue_base(store.clone(), vec![enqueued(1)]).await;
+        let head = &s.change.head_sha;
+        let key = format!("auto_merge:github.com/acme/web#9@{head}");
+        let SendClaim::Claimed {
+            attempt,
+            lease_token,
+            ..
+        } = store
+            .claim_engine_send(&EngineSendClaim {
+                key: &s.key(),
+                head_sha: head,
+                rule: "auto_merge",
+                action_kind: "merge_pr",
+                task_id: Some(f.tasks[0].as_uuid()),
+                send_key: &key,
+                lease: time::Duration::minutes(2),
+                max_attempts: i64::MAX,
+                now: T0,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let reason = "failed for good: GitHub did not add the pull request to its merge queue. \
+                      Nothing was merged; open the PR on GitHub to see what its merge queue needs.";
+        assert!(
+            store
+                .finish_engine_send(&EngineSendFinish {
+                    send_key: &key,
+                    attempt,
+                    lease_token,
+                    state: SendState::Skipped,
+                    error_class: Some("queue_refused"),
+                    reason,
+                    next_attempt_at: None,
+                    refund: false,
+                    now: T0,
+                })
+                .await
+                .unwrap()
+        );
+        f.set(
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            json!(true),
+        )
+        .await;
+        f.pass().await;
+        assert_eq!(
+            store.engine_send(&key).await.unwrap().unwrap().state,
+            SendState::Skipped
+        );
+        f.set(
+            SettingScope::User,
+            "delivery.auto_merge_paused",
+            json!(false),
+        )
+        .await;
+        row(&f.state, 9, "feat-a", "main", &sha('b'), PrState::Open).await;
+        f.pass().await;
+        assert!(f.enqueues().is_empty());
+        assert_eq!(
+            store.engine_send(&key).await.unwrap().unwrap().state,
+            SendState::Skipped
+        );
+        row(&f.state, 9, "feat-a", "main", head, PrState::Open).await;
+        f.store_snap(&s).await;
+        f.pass().await;
+        assert_eq!(f.enqueues(), [json!({"id":"PR_kwDOacme9","head":head})]);
+        assert_eq!(
+            store.engine_send(&key).await.unwrap().unwrap().state,
+            SendState::Sent
+        );
+    }
+);

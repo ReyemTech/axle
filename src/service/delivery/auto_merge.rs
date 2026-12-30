@@ -19,7 +19,7 @@
 //! `expectedHeadOid`, so the head stays guarded), and a request whose parameters the queue
 //! refused anyway is followed by that enqueue, once. An enqueue the queue refuses for a
 //! reason Axle does not know reads as `queue_pending`: tried again, up to
-//! `execute::MAX_QUEUE_PENDING_ATTEMPTS`, then given up for now (the executor's cool-down).
+//! `delivery.merge_queue_attempts`, then given up for now (the executor's cool-down).
 //!
 //! The `auto-merged` label: the request first writes its mark unconfirmed
 //! (`labels::AUTO_MERGED_CONFIRMED` false), so the label rule plans no label for it; once
@@ -146,11 +146,12 @@ fn failed(e: MergeError) -> MergeEffect {
             MergeRefused::NotMergeable => ("not_mergeable".to_string(), true),
             MergeRefused::Invalid => ("invalid".to_string(), false),
             MergeRefused::MethodNotAllowed => ("method_not_allowed".to_string(), false),
-            MergeRefused::QueueRequired => ("queue_refused".to_string(), false),
-            MergeRefused::QueuePending => ("queue_pending".to_string(), true),
-            // GitHub gave no reason the enqueue cannot go (its words are logged): tried
-            // again like a pending queue, up to `MAX_QUEUE_PENDING_ATTEMPTS`.
-            MergeRefused::QueueRefused => ("queue_pending".to_string(), true),
+            MergeRefused::QueueRequired | MergeRefused::QueueBlocked(_) => {
+                ("queue_refused".to_string(), false)
+            }
+            MergeRefused::QueuePending(_) | MergeRefused::QueueRefused => {
+                ("queue_pending".to_string(), true)
+            }
             MergeRefused::NoAccess => ("no_access".to_string(), false),
             MergeRefused::HeadMoved => unreachable!("handled above"),
             MergeRefused::Gh(g) => (gh_class(g), true),
