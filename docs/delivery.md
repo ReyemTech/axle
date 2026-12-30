@@ -1278,7 +1278,21 @@ effect while requests are off; its saved value is retained for when requests are
   reviewed: the commit of one of its reviews, or one its receipt or summary in the
   conversation names. Reviews and receipts from any other account are not rounds. A request Axle posted that Codex has
   not answered yet counts as one more. The count never goes down; a PR linked again starts
-  from zero. When an open PR's rounds reach its project's `review.max_rounds`, the task
+  from zero.
+- **Re-checks.** Only rounds that follow real findings count toward `review.max_rounds`.
+  A round counts when it is the first, or when the round before it found valid blocking
+  findings: it was not clean, and a thread the reviewer opened in that round's window (after
+  the round before, up to its own time, with two minutes of slack for GitHub stamping inline
+  comments a second after the review) has a finding at or above `review.blocking_severity`
+  that was not rejected. A finding is rejected when its thread's last reply, by someone other
+  than the reviewer, carries a verdict from [`pr_thread_reply`](mcp-tools.md#pr_thread_reply)
+  (`invalid` or `stale`). Every other round, for example the review after a CI fix pushed on a
+  clean-reviewed head, is a re-check: it is requested as usual, its comment says
+  `re-check (not counted; 2 of 5 rounds used)` instead of `round 3 of 5`, and it does not
+  count. When a round's time or threads are unknown, it counts. Re-checks are bounded too:
+  once the reviewer reviewed twice `review.max_rounds` commits (counted rounds and re-checks
+  together), Axle stops as at the cap and says "Review re-check ceiling reached (10 reviews, 2
+  of 5 counted rounds)". PRs already open when this shipped keep their earlier, higher count. When an open PR's rounds reach its project's `review.max_rounds`, the task
   shows in **Needs you** as "Review cap reached" until the setting is raised above the
   count, the PR closes or merges, or the task ends. The task page's status line shows "2 of
   5 review rounds".
@@ -1377,7 +1391,8 @@ effect while requests are off; its saved value is retained for when requests are
   rounds, Axle stops and
   never auto-completes the task (with or without a write token): the owner decides. With
   `AXL_GITHUB_MERGE_TOKEN` it also posts one comment on the PR, "Review cap reached (5 of 5
-  rounds): Axle stops requesting reviews; the owner decides."
+  rounds): Axle stops requesting reviews; the owner decides." The re-check ceiling (above)
+  stops it the same way.
 - **Findings.** A review comment that starts a thread and carries a severity badge
   (`![P1 Badge](…)`, P0 to P3) is a finding, kept with its severity, title, file and line.
   It stays open until someone other than its author replies in its thread (answered) or

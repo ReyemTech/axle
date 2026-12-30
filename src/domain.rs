@@ -1562,6 +1562,12 @@ impl ReviewMarks {
         sha_listed(&self.codex_clean_commits, sha)
     }
 
+    /// Whether the reviewer reviewed `review_ceiling(max)` commits or more: re-checks don't
+    /// count toward `review.max_rounds`, but Axle stops requesting there anyway.
+    pub fn ceiling_reached(&self, max: i64) -> bool {
+        max > 0 && self.codex_commits.len() as i64 >= review_ceiling(max)
+    }
+
     /// `codex_commits` as stored: space-separated.
     pub fn codex_text(&self) -> String {
         self.codex_commits.join(" ")
@@ -1571,6 +1577,12 @@ impl ReviewMarks {
     pub fn parse_codex(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
     }
+}
+
+/// How many reviews (counted rounds and re-checks together) a PR gets at most under
+/// `review.max_rounds = max`: twice the cap.
+pub fn review_ceiling(max: i64) -> i64 {
+    max.saturating_mul(2)
 }
 
 /// Whether `sha` is in `list`, a prefix of either side matching (receipts may give 7+ chars).

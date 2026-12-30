@@ -4,7 +4,6 @@
 [[spec]]
 name = "recheck-after-clean-round-is-not-counted"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_review_request::recheck_after_clean_round_is_not_counted/)'"
-expect = "fail"
 
 # given: an open PR whose last reviewer round left a resolved P1 thread and a new head with a changed patch
 # when: Axle requests the next review
@@ -12,7 +11,6 @@ expect = "fail"
 [[spec]]
 name = "round-after-blocking-findings-is-counted"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_review_request::round_after_blocking_findings_is_counted/)'"
-expect = "fail"
 
 # given: a PR snapshot with three reviewer rounds: P1 finding, clean, then (after a push) a P3-only finding, with blocking severity P2
 # when: the engine projects the snapshot's review facts onto the task's PR
@@ -20,4 +18,3 @@ expect = "fail"
 [[spec]]
 name = "stored-rounds-skip-rechecks"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_project::stored_rounds_skip_rechecks/)'"
-expect = "fail"

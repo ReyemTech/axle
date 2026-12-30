@@ -198,8 +198,13 @@ pub fn review_state_of(s: &PrSnapshot) -> ReviewState {
 
 /// The review facts of `s`: findings are review threads whose first comment carries a
 /// severity badge (any author); one is answered once someone other than its author replied,
-/// outdated once the forge no longer places it on a line.
-pub fn review_facts(s: &PrSnapshot, reviewer: &dyn ReviewService) -> ReviewFacts {
+/// outdated once the forge no longer places it on a line. `cutoff` (`review.blocking_severity`)
+/// tells which rounds were re-checks (`review::blocking_rounds`).
+pub fn review_facts(
+    s: &PrSnapshot,
+    reviewer: &dyn ReviewService,
+    cutoff: crate::domain::Severity,
+) -> ReviewFacts {
     let mut findings = Vec::new();
     let mut settled = Vec::new();
     let mut present = Vec::new();
@@ -232,7 +237,10 @@ pub fn review_facts(s: &PrSnapshot, reviewer: &dyn ReviewService) -> ReviewFacts
         }
     }
     let rounds = reviewer.rounds(s);
+    let blocking = super::review::blocking_rounds(&rounds, s, reviewer, cutoff);
     ReviewFacts {
+        rechecks: super::review::rechecks(&blocking),
+        next_counted: blocking.last().copied().unwrap_or(true),
         state: review_state_of(s),
         codex_clean_commits: rounds
             .iter()
@@ -1381,7 +1389,11 @@ impl Projector {
         let reviewer: &dyn ReviewService = configured.as_deref().unwrap_or(&*self.reviewer);
         if fresh(SnapField::Reviews) {
             self.delivery
-                .record_reviews(&task, &pr, review_facts(snap, reviewer))
+                .record_reviews(
+                    &task,
+                    &pr,
+                    review_facts(snap, reviewer, settings.blocking_severity()),
+                )
                 .await?;
         }
         self.settle_followups(&task, Some(&pr), snap).await;

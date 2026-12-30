@@ -2225,6 +2225,7 @@ impl RulePass {
                 specs_pending,
             }),
             review_max_rounds: max,
+            review_blocking_severity: settings.blocking_severity(),
             review_timeout: REVIEW_REQUEST_TIMEOUT,
             first_round_wait: settings.review_first_round_wait(),
             can_write: credential.is_some(),

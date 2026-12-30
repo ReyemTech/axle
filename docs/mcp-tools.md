@@ -1104,9 +1104,18 @@ posting identity; `agent` mode and missing App write permission return a CLI fal
 | `thread` | yes | GitHub GraphQL review-thread node id. |
 | `body` | yes | Reply text, at most 10,000 bytes. |
 | `resolve` | no | Resolve after replying (default false). |
+| `verdict` | no | `invalid` (the reviewer was wrong) or `stale` (the finding no longer applies), when you reject the finding rather than fix it. Omit it after a fix. |
 
 The result reports `reply_as`, `replied`, `resolved`, `fallback`, and `partial`. If reply
 succeeds but resolve fails, `replied` is true and `partial` is true.
+
+With `verdict`, the reply carries a hidden marker, `<!-- axl:verdict=invalid -->` (or
+`stale`), and the result's `verdict_marker` gives it. Under a fallback (`reply_as: agent`, or
+the App cannot write) you post the reply yourself: end it with that marker, which the
+`fallback` text repeats. A round whose blocking findings were all rejected this way does not
+make the next round count toward `review.max_rounds`; it is a
+[re-check](delivery.md#review-rounds-and-findings). The marker is read from the thread's last
+reply, so a later reply without it (from the reviewer or anyone) undoes it.
 
 ### `task_update`
 

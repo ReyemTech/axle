@@ -347,6 +347,45 @@ store_matrix!(review_state_rounds_and_codex_commits, |store| async move {
     assert_eq!(pr.review_marks.codex_commits.len(), 2);
 });
 
+store_matrix!(stored_rounds_skip_rechecks, |store| async move {
+    let f = fx(store).await;
+    let review = |head: &str, at: &str, comments: i64| {
+        serde_json::from_value(serde_json::json!({
+            "reviewer": {"login": CODEX, "bot": true}, "access": "none",
+            "verdict": "commented", "head_sha": head,
+            "submitted_at": at, "comments": comments
+        }))
+        .unwrap()
+    };
+    let finding = |id: i64, sev: &str, at: &str| {
+        let mut t = thread(
+            id,
+            CODEX,
+            &format!("![{sev} Badge](https://img.shields.io/badge/{sev}-orange) **Fix it**"),
+        );
+        t.resolved = true;
+        t.first.as_mut().unwrap().created_at =
+            OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap();
+        t
+    };
+    // Round 1 has a P1 (counted), round 2 is clean (counted: it follows findings), and
+    // round 3, after a push, has only a P3 (a re-check: it follows a clean round).
+    let mut s = snap(9, "cccc3333");
+    s.reviews.items = vec![
+        review("aaaa1111", "2026-12-09T08:00:00Z", 1),
+        review("bbbb2222", "2026-12-09T08:30:00Z", 0),
+        review("cccc3333", "2026-12-09T08:50:00Z", 1),
+    ];
+    s.threads.items = vec![
+        finding(101, "P1", "2026-12-09T08:00:01Z"),
+        finding(102, "P3", "2026-12-09T08:50:00Z"),
+    ];
+    f.projector().project(&s, None).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.review_marks.codex_commits.len(), 3);
+    assert_eq!(pr.review_rounds, 2);
+});
+
 store_matrix!(
     findings_recorded_answered_outdated_and_gone,
     |store| async move {

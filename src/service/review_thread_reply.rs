@@ -21,6 +21,8 @@ pub enum ReplyError {
     ThreadMismatch,
     #[error("reply body must contain between 1 and 10000 bytes")]
     InvalidBody,
+    #[error("verdict must be `invalid` or `stale`")]
+    InvalidVerdict,
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
     #[error(transparent)]
@@ -34,6 +36,10 @@ pub struct ReplyOutcome {
     pub resolved: bool,
     pub fallback: Option<String>,
     pub partial: bool,
+    /// With a verdict: the hidden marker the reply carries. Under a fallback, end the reply
+    /// you post with it, so Axle reads the verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict_marker: Option<String>,
 }
 
 pub struct ReviewThreadReplyService {
@@ -58,10 +64,23 @@ impl ReviewThreadReplyService {
         thread: &str,
         body: &str,
         resolve: bool,
+        verdict: Option<&str>,
     ) -> Result<ReplyOutcome, ReplyError> {
         if body.trim().is_empty() || body.len() > 10_000 {
             return Err(ReplyError::InvalidBody);
         }
+        let marker = match verdict {
+            None => None,
+            Some(v) if crate::delivery::engine::review::VERDICTS.contains(&v) => {
+                Some(crate::delivery::engine::review::verdict_marker(v))
+            }
+            Some(_) => return Err(ReplyError::InvalidVerdict),
+        };
+        // A fallback reply is posted by the caller: it must carry the marker itself.
+        let fallback = |text: &str| match &marker {
+            Some(m) => format!("{text} End the reply with this line: {m}"),
+            None => text.to_string(),
+        };
         let task = self
             .store
             .get_task(task_id)
@@ -98,13 +117,19 @@ impl ReviewThreadReplyService {
                 reply_as: "agent",
                 replied: false,
                 resolved: false,
-                fallback: Some("Reply and resolve with your GitHub login.".into()),
+                fallback: Some(fallback("Reply and resolve with your GitHub login.")),
                 partial: false,
+                verdict_marker: marker.clone(),
             });
         }
+        // The verdict sits above the attribution line, which must stay last before Axle's
+        // reply marker (`engine::review::is_axle_reply`).
         let attributed = format!(
-            "{}\n\n— {}/{} · {}\n{}",
+            "{}{}\n\n— {}/{} · {}\n{}",
             body.trim(),
+            marker
+                .as_deref()
+                .map_or_else(String::new, |m| format!("\n\n{m}")),
             me.agent.host,
             me.agent.harness,
             crate::domain::short_id(task_id),
@@ -139,9 +164,9 @@ impl ReviewThreadReplyService {
             return Err(ReplyError::NotOwner);
         }
         match self.github.reply_review_thread(&repo, thread, &attributed, resolve, poster).await {
-            Ok(resolved) => Ok(ReplyOutcome { reply_as, replied: true, resolved, fallback: None, partial: false }),
-            Err(GhError::MissingPullRequestWrite) if reply_as == "app" => Ok(ReplyOutcome { reply_as: "agent", replied: false, resolved: false, fallback: Some("The GitHub App lacks Pull requests: write; reply and resolve with your GitHub login.".into()), partial: false }),
-            Err(GhError::ReplyPostedResolveFailed) => Ok(ReplyOutcome { reply_as, replied: true, resolved: false, fallback: Some("The reply was posted, but resolving the thread failed.".into()), partial: true }),
+            Ok(resolved) => Ok(ReplyOutcome { reply_as, replied: true, resolved, fallback: None, partial: false, verdict_marker: marker.clone() }),
+            Err(GhError::MissingPullRequestWrite) if reply_as == "app" => Ok(ReplyOutcome { reply_as: "agent", replied: false, resolved: false, fallback: Some(fallback("The GitHub App lacks Pull requests: write; reply and resolve with your GitHub login.")), partial: false, verdict_marker: marker.clone() }),
+            Err(GhError::ReplyPostedResolveFailed) => Ok(ReplyOutcome { reply_as, replied: true, resolved: false, fallback: Some("The reply was posted, but resolving the thread failed.".into()), partial: true, verdict_marker: marker.clone() }),
             Err(e) => Err(e.into()),
         }
     }

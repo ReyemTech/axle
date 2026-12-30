@@ -187,6 +187,74 @@ pub fn distinct_rounds(rounds: &[ReviewRound], extra: &[String]) -> usize {
     seen.len()
 }
 
+/// The verdicts `pr_thread_reply` takes: the finding was wrong, or no longer applied.
+pub const VERDICTS: &[&str] = &["invalid", "stale"];
+
+/// The hidden marker a reply carries for `verdict` (one of `VERDICTS`).
+pub fn verdict_marker(verdict: &str) -> String {
+    format!("<!-- axl:verdict={verdict} -->")
+}
+
+/// The verdict a reply's `body` carries (`verdict_marker`), if any.
+pub fn reply_verdict(body: &str) -> Option<&'static str> {
+    VERDICTS
+        .iter()
+        .copied()
+        .find(|v| body.contains(&verdict_marker(v)))
+}
+
+/// How long after a review's submitted time GitHub may stamp its inline comments (seen: 1s
+/// later on Codex reviews), so a thread still falls in its round's window.
+const FINDING_SLACK: time::Duration = time::Duration::minutes(2);
+
+/// For each of `rounds` (oldest first), whether it left valid blocking findings: it was not
+/// clean, and a thread the reviewer opened in its window (after the round before it, up to
+/// its own time) has a finding at or above `cutoff` whose last reply is no rejection by
+/// someone else (`reply_verdict`). A round whose window or threads are unknown (no time, not
+/// every thread read) is blocking: unknown data counts.
+pub fn blocking_rounds(
+    rounds: &[ReviewRound],
+    s: &PrSnapshot,
+    reviewer: &dyn ReviewService,
+    cutoff: Severity,
+) -> Vec<bool> {
+    rounds
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            if r.clean {
+                return false;
+            }
+            let Some(at) = r.at else { return true };
+            if !s.threads.complete {
+                return true;
+            }
+            let after = i
+                .checked_sub(1)
+                .and_then(|p| rounds[p].at)
+                .map(|p| p + FINDING_SLACK);
+            s.threads.items.iter().any(|t| {
+                let Some(first) = &t.first else { return false };
+                let in_window = first.created_at <= at + FINDING_SLACK
+                    && after.is_none_or(|a| first.created_at > a);
+                let rejected = t.last.as_ref().is_some_and(|l| {
+                    !l.author.as_ref().is_some_and(|a| reviewer.is_reviewer(a))
+                        && reply_verdict(&l.body).is_some()
+                });
+                in_window
+                    && !rejected
+                    && reviewer.finding(first).is_some_and(|sev| sev.blocks(cutoff))
+            })
+        })
+        .collect()
+}
+
+/// How many of `rounds` were re-checks: a round after one that was not blocking
+/// (`blocking_rounds`) does not count toward `review.max_rounds`.
+pub fn rechecks(blocking: &[bool]) -> usize {
+    blocking.windows(2).filter(|w| !w[0]).count()
+}
+
 /// A review bot on GitHub as `cfg` names it: its account's reviews and receipts are its
 /// rounds, a request is Axle's marker or its request words, a finding is its comment with a
 /// P-badge. Codex by default (`ReviewerConfig::default`).
@@ -484,6 +552,92 @@ pub(crate) mod tests {
 
     pub(crate) fn codex() -> Person {
         person("chatgpt-codex-connector[bot]", true)
+    }
+
+    #[test]
+    fn reply_verdict_reads_the_marker() {
+        assert_eq!(verdict_marker("invalid"), "<!-- axl:verdict=invalid -->");
+        assert_eq!(
+            reply_verdict("Not a bug: the lock is held.\n\n<!-- axl:verdict=invalid -->"),
+            Some("invalid")
+        );
+        assert_eq!(reply_verdict("<!-- axl:verdict=stale -->"), Some("stale"));
+        assert_eq!(reply_verdict("<!-- axl:verdict=bogus -->"), None);
+        assert_eq!(reply_verdict("fixed in abc1234"), None);
+    }
+
+    fn finding_thread(sev: &str, at: OffsetDateTime, last: Option<Comment>) -> Thread {
+        Thread {
+            resolved: true,
+            outdated: false,
+            path: None,
+            line: None,
+            side: None,
+            first: Some(comment(
+                "f",
+                codex(),
+                &format!("![{sev} Badge](https://img.shields.io/badge/{sev}-orange) fix"),
+                at,
+            )),
+            number: None,
+            repliers: Vec::new(),
+            last,
+        }
+    }
+
+    #[test]
+    fn rounds_whose_findings_were_all_rejected_are_not_blocking() {
+        let t1 = datetime!(2026-12-09 10:00 UTC);
+        let t2 = datetime!(2026-12-09 11:00 UTC);
+        let mut s = snapshot("cccccccc3");
+        s.reviews.items.push(review(codex(), "aaaaaaaa1", Some(1), t1));
+        s.reviews.items.push(review(codex(), "bbbbbbbb2", Some(2), t2));
+        let reject = |v: &str| {
+            Some(comment(
+                "r",
+                person("mario", false),
+                &format!("Wrong.\n\n{}", verdict_marker(v)),
+                t2 + time::Duration::minutes(5),
+            ))
+        };
+        // Round 1: a P1 (its comment a second after the review, as GitHub stamps them).
+        s.threads.items.push(finding_thread(
+            "P1",
+            t1 + time::Duration::seconds(1),
+            None,
+        ));
+        // Round 2: two P1s, both rejected.
+        s.threads
+            .items
+            .push(finding_thread("P1", t2, reject("invalid")));
+        s.threads.items.push(finding_thread(
+            "P1",
+            t2 - time::Duration::seconds(3),
+            reject("stale"),
+        ));
+        let rounds = Codex.rounds(&s);
+        let blocking = blocking_rounds(&rounds, &s, &Codex, Severity::P2);
+        assert_eq!(blocking, [true, false]);
+        // A third round after round 2 would be a re-check; so far none was.
+        assert_eq!(rechecks(&blocking), 0);
+        assert_eq!(rechecks(&[true, false, true, false, false]), 2);
+        // The reviewer's own reply with the marker is no rejection.
+        s.threads.items[1].last.as_mut().unwrap().author = Some(codex());
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2),
+            [true, true]
+        );
+        // Below the cutoff a finding does not block.
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P0),
+            [false, false]
+        );
+        // Threads not all read: unknown, so blocking.
+        s.threads.complete = false;
+        assert_eq!(
+            blocking_rounds(&rounds, &s, &Codex, Severity::P0),
+            [true, true]
+        );
     }
 
     #[test]

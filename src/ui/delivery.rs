@@ -453,6 +453,12 @@ pub fn review_status(pr: &TaskPr, max_rounds: i64) -> Option<ReviewStatus> {
             "review cap reached ({} of {max_rounds} rounds)",
             pr.review_rounds
         )
+    } else if pr.review_marks.ceiling_reached(max_rounds) {
+        format!(
+            "review re-check ceiling reached ({} reviews, {} of {max_rounds} counted rounds)",
+            pr.review_marks.codex_commits.len(),
+            pr.review_rounds
+        )
     } else {
         format!("{} of {max_rounds} review rounds", pr.review_rounds)
     };

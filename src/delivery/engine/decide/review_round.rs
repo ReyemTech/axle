@@ -23,7 +23,10 @@ use super::marks::{
 };
 use super::{Action, ActionKind, Decision, RuleContext, RuleId, pr_label, short};
 use crate::delivery::engine::model::{CheckRollup, PrSnapshot};
-use crate::delivery::engine::review::{ReviewRound as Round, distinct_rounds, reviewed};
+use crate::delivery::engine::review::{
+    ReviewRound as Round, blocking_rounds, distinct_rounds, rechecks, reviewed,
+};
+use crate::domain::review_ceiling;
 use crate::service::delivery::review_rounds::{REQUEST_MARKER, request_head};
 use crate::store::EngineMark;
 
@@ -433,6 +436,7 @@ fn first_round(
                 ActionKind::RequestReview {
                     service: ctx.reviewer.id(),
                     round: 1,
+                    counted: true,
                 },
                 format!("{what}; request round 1 of {max} on head {}", short(head)),
             )
@@ -440,6 +444,7 @@ fn first_round(
             (
                 ActionKind::NoteReviewWanted {
                     round: 1,
+                    counted: true,
                     ignored_at: None,
                 },
                 format!(
@@ -505,6 +510,7 @@ fn first_round(
                 ),
                 kind: ActionKind::NoteReviewWanted {
                     round: 1,
+                    counted: true,
                     ignored_at: Some(at),
                 },
             });
@@ -688,8 +694,14 @@ pub fn rule(
     let ignored = asked
         .filter(|(_, bot)| *bot && asked_here)
         .map(|(at, _)| at);
-    let count = distinct_rounds(&rounds, &extra) as i64;
+    // Every review (counted or a re-check), and the counted ones: a round after one without
+    // valid blocking findings is a re-check. Commits known only from marks count.
+    let reviews = distinct_rounds(&rounds, &extra) as i64;
+    let blocking = blocking_rounds(&rounds, s, ctx.reviewer, ctx.review_blocking_severity);
+    let count = reviews - rechecks(&blocking) as i64;
+    let counted = blocking.last().copied().unwrap_or(true);
     let max = ctx.review_max_rounds;
+    let ceiling = review_ceiling(max);
     let pr = pr_label(s);
     let suffix = lapsed.map_or_else(String::new, |at| {
         format!(
@@ -699,36 +711,48 @@ pub fn rule(
         )
     });
     let key_tail = lapsed.map_or_else(String::new, |at| format!(":after:{}", at.unix_timestamp()));
-    if count >= max {
+    let capped = counted && count >= max;
+    if capped || reviews >= ceiling {
+        let what = if capped {
+            format!("review cap reached ({count} of {max} rounds)")
+        } else {
+            format!("review re-check ceiling reached ({reviews} reviews, {count} of {max} counted rounds)")
+        };
         if s.conversation
             .comments
             .iter()
             .any(|c| ctx.reviewer.is_cap_note(&c.body))
         {
-            return skip(format!(
-                "review cap reached ({count} of {max} rounds); the cap note is on the PR"
-            ));
+            return skip(format!("{what}; the cap note is on the PR"));
         }
         if !ctx.can_write {
             return skip(format!(
-                "review cap reached ({count} of {max} rounds); no write credential to post the \
-                 cap note, so the owner decides"
+                "{what}; no write credential to post the cap note, so the owner decides"
             ));
         }
         return Decision::Act(Action {
             rule: RuleId::REVIEW_ROUND,
             idempotency_key: format!("review_round:{pr}@{head}:note_review_cap"),
             reason: format!(
-                "a round is due on head {} but the PR has {count} of {max} rounds: post the cap note",
+                "a round is due on head {} but the {what}: post the cap note",
                 short(head)
             ),
-            kind: ActionKind::NoteReviewCap { rounds: count, max },
+            kind: ActionKind::NoteReviewCap {
+                rounds: count,
+                max,
+                reviews: (!capped).then_some(reviews),
+            },
         });
     }
-    let round = count + 1;
+    let round = if counted { count + 1 } else { count };
+    let label = if counted {
+        format!("round {round} of {max}")
+    } else {
+        format!("re-check (not counted; {round} of {max} rounds used)")
+    };
     let why = format!(
         "{name}'s last round on {} is not carried to head {}, every thread is settled and the \
-         head is not reviewed: round {round} of {max}",
+         head is not reviewed: {label}",
         short(&last.sha),
         short(head)
     );
@@ -740,13 +764,19 @@ pub fn rule(
             idempotency_key: format!("review_round:{pr}@{head}:note_review_wanted"),
             reason: format!(
                 "{name} did not answer Axle's request at {} in {}m (it answers only requests \
-                 from people): tell the owner to ask for round {round} on head {}; {why}",
+                 from people): tell the owner to ask for {} on head {}; {why}",
                 when(at),
                 ctx.review_timeout.whole_minutes(),
+                if counted {
+                    format!("round {round}")
+                } else {
+                    format!("a {label}")
+                },
                 short(head)
             ),
             kind: ActionKind::NoteReviewWanted {
                 round,
+                counted,
                 ignored_at: Some(at),
             },
         });
@@ -755,10 +785,12 @@ pub fn rule(
         ActionKind::RequestReview {
             service: ctx.reviewer.id(),
             round,
+            counted,
         }
     } else {
         ActionKind::NoteReviewWanted {
             round,
+            counted,
             ignored_at: None,
         }
     };
@@ -880,7 +912,8 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::RequestReview {
                 service: "codex",
-                round: 2
+                round: 2,
+                counted: true,
             }
         );
         assert_eq!(
@@ -950,7 +983,8 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::RequestReview {
                 service: "codex",
-                round: 1
+                round: 1,
+                counted: true,
             }
         );
         assert_eq!(
@@ -972,6 +1006,7 @@ pub(crate) mod tests {
             act(rule(&s, &[], &c, NOW)).kind,
             ActionKind::NoteReviewWanted {
                 round: 1,
+                counted: true,
                 ignored_at: None
             }
         );
@@ -1004,7 +1039,8 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::RequestReview {
                 service: "codex",
-                round: 1
+                round: 1,
+                counted: true,
             }
         );
         assert_eq!(
@@ -1183,6 +1219,7 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::NoteReviewWanted {
                 round: 1,
+                counted: true,
                 ignored_at: Some(datetime!(2026-12-09 11:50 UTC))
             }
         );
@@ -1227,12 +1264,21 @@ pub(crate) mod tests {
         s.change.patch_hash = Some("new-patch".into());
         let prior_patch = seen("aaaaaaaa1", "old-patch");
         let action = act(rule(&s, &[prior_patch], &c, NOW));
+        // After a clean round it is a re-check: requested, not counted.
         assert_eq!(
             action.kind,
             ActionKind::RequestReview {
                 service: "codex",
-                round: 2
+                round: 1,
+                counted: false,
             }
+        );
+        assert!(
+            action
+                .reason
+                .contains("re-check (not counted; 1 of 3 rounds used)"),
+            "{}",
+            action.reason
         );
         let mut s = due();
         s.threads.items[0].resolved = false;
@@ -1275,7 +1321,8 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::RequestReview {
                 service: "codex",
-                round: 2
+                round: 2,
+                counted: true,
             }
         );
         assert!(!a.reason.contains("went unanswered"), "{}", a.reason);
@@ -1454,7 +1501,7 @@ pub(crate) mod tests {
         let mut c = ctx(TaskStatus::Claimed);
         c.review_max_rounds = 1;
         let a = act(rule(&due(), &[], &c, NOW));
-        assert_eq!(a.kind, ActionKind::NoteReviewCap { rounds: 1, max: 1 });
+        assert_eq!(a.kind, ActionKind::NoteReviewCap { rounds: 1, max: 1, reviews: None });
         let mut s = due();
         s.conversation.comments.push(comment(
             "c1",
@@ -1478,7 +1525,7 @@ pub(crate) mod tests {
         let seen = mark(json!({"codex_commits": ["9999999"]}));
         assert!(matches!(
             act(rule(&due(), &[seen], &c, NOW)).kind,
-            ActionKind::NoteReviewCap { rounds: 2, max: 2 }
+            ActionKind::NoteReviewCap { rounds: 2, max: 2, reviews: None }
         ));
     }
 
@@ -1491,6 +1538,7 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: None
             }
         );
@@ -1639,7 +1687,33 @@ pub(crate) mod tests {
             Some(1),
             datetime!(2026-12-09 11:00 UTC),
         ));
+        let mut finding = s.threads.items[0].clone();
+        finding.first.as_mut().unwrap().created_at = datetime!(2026-12-09 11:00 UTC);
+        s.threads.items.push(finding);
         let marks = [seen("aaaaaaaa1", "hash-1"), seen("ccccccc3", "hash-3")];
+        // The re-check ceiling: 6 reviews (3 counted, 3 re-checks) stop requests.
+        let mut many = s.clone();
+        for (i, sha) in ["dddddddd4", "eeeeeeee5", "ffffffff6", "99999999a"]
+            .iter()
+            .enumerate()
+        {
+            many.reviews.items.push(review(
+                codex(),
+                sha,
+                Some(0),
+                datetime!(2026-12-09 11:10 UTC) + time::Duration::minutes(i as i64),
+            ));
+        }
+        let cap = act(rule(&many, &[], &c, NOW));
+        assert_eq!(
+            cap.kind,
+            ActionKind::NoteReviewCap {
+                rounds: 3,
+                max: 3,
+                reviews: Some(6),
+            }
+        );
+        assert!(cap.reason.contains("re-check ceiling reached (6 reviews"));
         assert!(matches!(
             act(rule(&s, &marks, &c, NOW)).kind,
             ActionKind::RequestReview { round: 3, .. }
@@ -1952,6 +2026,7 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: Some(asked)
             }
         );
@@ -2035,6 +2110,7 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: Some(asked)
             }
         );
@@ -2089,6 +2165,7 @@ pub(crate) mod tests {
             act(rule(&s, &[timed], &c, later)).kind,
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: Some(asked)
             }
         );
@@ -2145,6 +2222,7 @@ pub(crate) mod tests {
             a.kind,
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: Some(asked2)
             }
         );

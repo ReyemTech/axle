@@ -66,6 +66,7 @@ fn decide(s: &PrSnapshot, marks: &[EngineMark], checklist: ChecklistFacts) -> De
         review_max_rounds: 0,
         review_timeout: time::Duration::minutes(30),
         first_round_wait: time::Duration::minutes(15),
+        review_blocking_severity: axle::domain::Severity::P2,
         can_write: true,
         reviewer: &Codex,
         auto_complete: false,

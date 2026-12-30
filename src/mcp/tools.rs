@@ -451,6 +451,27 @@ pub struct PrThreadReplyParams {
     pub body: String,
     /// Resolve the thread after posting the reply (default false).
     pub resolve: Option<bool>,
+    /// Your verdict on the finding when you reject it: `invalid` (the reviewer was wrong) or
+    /// `stale` (it no longer applies). Written as a hidden marker in the reply, so a round
+    /// whose blocking findings were all rejected does not count toward `review.max_rounds`.
+    /// Omit it when you fixed the finding.
+    pub verdict: Option<ReplyVerdictParam>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyVerdictParam {
+    Invalid,
+    Stale,
+}
+
+impl ReplyVerdictParam {
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Invalid => "invalid",
+            Self::Stale => "stale",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -2499,7 +2520,14 @@ impl AxleMcp {
             self.state.clock.clone(),
         );
         let outcome = service
-            .reply(me, task, &p.thread, &p.body, p.resolve.unwrap_or(false))
+            .reply(
+                me,
+                task,
+                &p.thread,
+                &p.body,
+                p.resolve.unwrap_or(false),
+                p.verdict.map(ReplyVerdictParam::word),
+            )
             .await
             .map_err(|e| ToolError::invalid(e.to_string()))?;
         Ok(serde_json::to_value(outcome)

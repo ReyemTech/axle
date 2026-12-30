@@ -329,6 +329,7 @@ store_matrix!(backfill_prevents_a_second_review_request, |store: Arc<
             ActionKind::RequestReview {
                 service: "codex",
                 round: 2,
+                counted: true,
             },
         ),
         &[],
@@ -629,6 +630,7 @@ store_matrix!(
                 ActionKind::RequestReview {
                     service: "codex",
                     round: 2,
+                    counted: true,
                 },
                 T0 - Duration::hours(1),
             ),

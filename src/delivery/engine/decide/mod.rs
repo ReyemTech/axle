@@ -121,17 +121,29 @@ pub enum ActionKind {
         items: usize,
         changes_requested: bool,
     },
-    /// A comment on the PR asking the review service for round `round`.
-    RequestReview { service: &'static str, round: i64 },
-    /// The owner's agent is told to ask for round `round` itself: Axle has no write
-    /// credential, or (`ignored_at`) the reviewer left Axle's own request at that time
-    /// unanswered (Codex answers only requests from people).
+    /// A comment on the PR asking the review service for round `round`. `counted: false`:
+    /// a re-check after a round without valid blocking findings, which does not count
+    /// toward `review.max_rounds`; `round` is then the rounds used so far.
+    RequestReview {
+        service: &'static str,
+        round: i64,
+        counted: bool,
+    },
+    /// The owner's agent is told to ask for round `round` itself (`counted` as for
+    /// `RequestReview`): Axle has no write credential, or (`ignored_at`) the reviewer left
+    /// Axle's own request at that time unanswered (Codex answers only requests from people).
     NoteReviewWanted {
         round: i64,
+        counted: bool,
         ignored_at: Option<time::OffsetDateTime>,
     },
-    /// The "review cap reached" comment on the PR.
-    NoteReviewCap { rounds: i64, max: i64 },
+    /// The "review cap reached" comment on the PR. `reviews`: the re-check ceiling
+    /// (`domain::review_ceiling`) was reached at that many reviews, under the cap.
+    NoteReviewCap {
+        rounds: i64,
+        max: i64,
+        reviews: Option<i64>,
+    },
     /// Retarget the PR onto `base` after its stacked parent `parent` merged.
     RetargetPr { parent: i64, base: String },
     /// No retarget is sent (setting off or no write credential): the owner is told the
@@ -548,15 +560,43 @@ impl ActionKind {
                 items,
                 changes_requested,
             } => json!({ "items": items, "changes_requested": changes_requested }),
-            Self::RequestReview { service, round } => json!({ "service": service, "round": round }),
-            Self::NoteReviewWanted { round, ignored_at } => match ignored_at {
-                Some(at) => json!({
-                    "round": round,
-                    "ignored_at": at.format(&time::format_description::well_known::Rfc3339).ok(),
-                }),
-                None => json!({ "round": round }),
-            },
-            Self::NoteReviewCap { rounds, max } => json!({ "rounds": rounds, "max": max }),
+            Self::RequestReview {
+                service,
+                round,
+                counted,
+            } => {
+                let mut v = json!({ "service": service, "round": round });
+                if !counted {
+                    v["counted"] = json!(false);
+                }
+                v
+            }
+            Self::NoteReviewWanted {
+                round,
+                counted,
+                ignored_at,
+            } => {
+                let mut v = json!({ "round": round });
+                if let Some(at) = ignored_at {
+                    v["ignored_at"] =
+                        json!(at.format(&time::format_description::well_known::Rfc3339).ok());
+                }
+                if !counted {
+                    v["counted"] = json!(false);
+                }
+                v
+            }
+            Self::NoteReviewCap {
+                rounds,
+                max,
+                reviews,
+            } => {
+                let mut v = json!({ "rounds": rounds, "max": max });
+                if let Some(n) = reviews {
+                    v["reviews"] = json!(n);
+                }
+                v
+            }
             Self::RetargetPr { parent, base } | Self::NoteRetargetCommand { parent, base } => {
                 json!({ "parent": parent, "base": base })
             }
@@ -987,6 +1027,9 @@ pub struct RuleContext<'a> {
     pub task: Option<TaskLink>,
     /// `review.max_rounds`, or 0 when `review.request_as = none`.
     pub review_max_rounds: i64,
+    /// `review.blocking_severity`: a round counts toward `review_max_rounds` only after a
+    /// round with findings at or above it.
+    pub review_blocking_severity: crate::domain::Severity,
     pub review_timeout: time::Duration,
     /// `review.first_round_wait`: how long after a PR became ready for review the reviewer
     /// has for its own first round before Axle requests it.
@@ -1295,6 +1338,7 @@ pub(crate) mod tests {
                 specs_pending: None,
             }),
             review_max_rounds: 3,
+            review_blocking_severity: crate::domain::Severity::P2,
             review_timeout: REVIEW_REQUEST_TIMEOUT,
             first_round_wait: time::Duration::minutes(15),
             can_write: true,
@@ -1474,12 +1518,18 @@ pub(crate) mod tests {
             ActionKind::RequestReview {
                 service: "codex",
                 round: 2,
+                counted: true,
             },
             ActionKind::NoteReviewWanted {
                 round: 2,
+                counted: true,
                 ignored_at: None,
             },
-            ActionKind::NoteReviewCap { rounds: 3, max: 3 },
+            ActionKind::NoteReviewCap {
+                rounds: 3,
+                max: 3,
+                reviews: None,
+            },
             ActionKind::RetargetPr {
                 parent: 5,
                 base: "main".into(),
@@ -1582,11 +1632,16 @@ pub(crate) mod tests {
             rule: RuleId::REVIEW_ROUND,
             idempotency_key: "k".into(),
             reason: "r".into(),
-            kind: ActionKind::NoteReviewCap { rounds: 3, max: 3 },
+            kind: ActionKind::NoteReviewCap {
+                rounds: 3,
+                max: 3,
+                reviews: None,
+            },
         };
         assert!(forge.kind.forge_write(), "the PR comment is keyed per PR");
         forge.kind = ActionKind::NoteReviewWanted {
             round: 2,
+            counted: true,
             ignored_at: None,
         };
         assert!(
