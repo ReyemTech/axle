@@ -801,6 +801,33 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
+
+    let other_task = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: caller.project_id.unwrap(),
+                title: "keep another task's review separate".into(),
+                requires_plan: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.state.tasks.claim(&caller, other_task.id).await.unwrap();
+    app.state
+        .tasks
+        .capture_workspace(
+            &caller,
+            &axle::service::tasks::WorkspaceInput {
+                path: "/w/axle-other".into(),
+                branch: Some("feat/review-check".into()),
+            },
+        )
+        .await
+        .unwrap();
     let (status, response) = app.post(&token, "/v1/checks", body(None)).await;
     assert_eq!(status, StatusCode::OK, "{response}");
 
@@ -821,6 +848,20 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
             "reviewer": "codex",
             "outcome": "clean"
         })
+    );
+    let other_events = app
+        .state
+        .store
+        .task_events_page(other_task.id, Some(TaskEventKind::Checked), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(other_events.len(), 1);
+    assert!(
+        other_events[0]
+            .payload
+            .as_ref()
+            .is_none_or(|payload| !payload.contains_key("review")),
+        "a previous task's review must not leak into this check"
     );
 }
 

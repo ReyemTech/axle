@@ -4148,7 +4148,8 @@ impl TaskService {
                 continue;
             }
             let pr = self.store.task_pr(task.id).await?;
-            payload["current"] = serde_json::json!(pr.as_ref().is_some_and(|pr| {
+            let mut task_payload = payload.clone();
+            task_payload["current"] = serde_json::json!(pr.as_ref().is_some_and(|pr| {
                 pr.state == crate::domain::PrState::Open
                     && pr.head_ref.as_deref() == Some(branch)
                     && pr
@@ -4160,14 +4161,14 @@ impl TaskService {
                 .review_for_check(task.id, pr.as_ref(), &head, review)
                 .await?
             {
-                payload["review"] = review;
+                task_payload["review"] = review;
             }
             let event = self.event(
                 task.id,
                 actor_of(caller),
                 TaskEventKind::Checked,
                 Some(g::note(&head, report, dirty)),
-                Some(payload.clone()),
+                Some(task_payload),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {
@@ -4301,8 +4302,9 @@ impl TaskService {
             if !linked && short_task != Some(task.id) {
                 continue;
             }
+            let mut task_payload = payload.clone();
             if let Some(review) = self.review_for_check(task.id, pr, &head, review).await? {
-                payload["review"] = review;
+                task_payload["review"] = review;
             }
             let current = pr.as_ref().is_some_and(|p| {
                 p.state == crate::domain::PrState::Open
@@ -4312,7 +4314,7 @@ impl TaskService {
                         .as_deref()
                         .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
             });
-            payload["current"] = serde_json::json!(current);
+            task_payload["current"] = serde_json::json!(current);
             let note = format!(
                 "{} (checked by {} / {})",
                 g::note(&head, report, dirty),
@@ -4324,7 +4326,7 @@ impl TaskService {
                 Actor::Human,
                 TaskEventKind::Checked,
                 Some(note),
-                Some(payload.clone()),
+                Some(task_payload),
             );
             self.store.append_task_event(&event).await?;
             for (rule, reason) in g::reasons(report) {
