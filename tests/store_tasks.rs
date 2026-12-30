@@ -5550,3 +5550,33 @@ store_matrix!(
         }
     }
 );
+
+// A newer release's event kind (mid-rollout) reads as `Unknown`, not a corrupt row.
+store_matrix_raw!(
+    unknown_event_kind_reads,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let env = Env::new(store);
+        let creator = env.session("creator", "claude-code").await;
+        let task = env.task(&creator, Eligibility::default()).await;
+        raw.execute(&format!(
+            "INSERT INTO task_events (id, task_id, kind, created_at)
+             VALUES ('{}', '{}', 'from_the_future', '2030-01-01T00:00:00.000000Z')",
+            uuid::Uuid::now_v7(),
+            task.id
+        ))
+        .await;
+        let detail = env.svc.get(task.id).await.unwrap();
+        let page = env
+            .store
+            .task_events_page(task.id, None, None, 50)
+            .await
+            .unwrap();
+        for events in [&detail.events, &page] {
+            let unknown = events
+                .iter()
+                .find(|e| matches!(e.kind, TaskEventKind::Unknown(_)))
+                .expect("the unknown row is read");
+            assert_eq!(unknown.kind.as_str(), "from_the_future");
+        }
+    }
+);

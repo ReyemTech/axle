@@ -937,6 +937,8 @@ on; payload `session_id`, `nudge`, `of`), and the spec change events `spec_chang
 order was applied; see `task_propose_plan`'s `order`), and `wake_forced` (the owner forced a
 wake of one session about the task without reassigning it; payload `session_id`,
 `agent_id`, `chosen_by`, `outcome`).
+During a rolling upgrade a replica can read an event kind a newer release wrote: it returns
+the kind as stored and ignores it otherwise, and the task page shows it as "Unknown event".
 A `backlogged` event's payload `reason` is `human` (Move to backlog), `plan_approved` (a
 plan-only task's plan was approved) or `fruitless`: Axle parked the task because agents
 released it [`work.fruitless_release_limit`](configuration.md#fruitless-releases) times with

@@ -2564,3 +2564,31 @@ async fn the_board_waits_on_the_corrected_spec_after_an_approved_change() {
         "{wait}"
     );
 }
+
+#[tokio::test]
+async fn unknown_event_kind_renders_neutral() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "from a newer release", None).await;
+    // A kind only a newer release writes, as during a rolling upgrade.
+    sqlx::query(
+        "INSERT INTO task_events (id, scope_id, task_id, kind, created_at)
+         SELECT ?, scope_id, id, 'from_the_future', '2026-11-27T09:00:00.000000Z'
+           FROM tasks WHERE id = ?",
+    )
+    .bind(uuid::Uuid::now_v7().to_string())
+    .bind(task.id.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(
+        page.body.contains("Unknown event (from_the_future)"),
+        "{}",
+        page.body
+    );
+}

@@ -279,12 +279,21 @@ pub struct TokenInfo {
 }
 
 /// Generates `as_str` / `FromStr` / `Display` for a fieldless enum stored as text.
+/// With `else Variant`, that tuple variant holds a stored string no `$text` matches: `as_str`
+/// returns it, `FromStr` still refuses it.
 macro_rules! text_enum {
     ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
+        text_enum!(@impl $name { $($variant => $text),+ } {});
+    };
+    ($name:ident { $($variant:ident => $text:literal),+ $(,)? } else $unknown:ident) => {
+        text_enum!(@impl $name { $($variant => $text),+ } { Self::$unknown(s) => s, });
+    };
+    (@impl $name:ident { $($variant:ident => $text:literal),+ } { $($extra:tt)* }) => {
         impl $name {
             pub fn as_str(&self) -> &'static str {
                 match self {
-                    $(Self::$variant => $text),+
+                    $(Self::$variant => $text,)+
+                    $($extra)*
                 }
             }
         }
@@ -1703,8 +1712,8 @@ pub fn short_id_in(text: &str) -> Option<&str> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Serialised as its `as_str` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TaskEventKind {
     Created,
     Claimed,
@@ -1877,9 +1886,18 @@ pub enum TaskEventKind {
     /// `agent_id`, `chosen_by` (`holder`, `available` or `you`) and `outcome` (`sent`,
     /// `deferred` or `held_offline`)). It never reassigns the task.
     WakeForced,
+    /// A kind this release does not know, written by a newer one mid-rollout: kept as its
+    /// raw text (interned) so history still reads; it carries no meaning here.
+    Unknown(&'static str),
 }
 
 impl TaskEventKind {
+    /// Parses a stored kind, never failing: an unknown text becomes [`Self::Unknown`].
+    pub fn from_stored(s: &str) -> Self {
+        s.parse()
+            .unwrap_or_else(|_| Self::Unknown(intern_unknown_kind(s)))
+    }
+
     /// Needs you's own bookkeeping (a card hidden or restored): not work on the task, so not
     /// activity for a stall nor a reason to route it.
     pub fn is_needs_you(self) -> bool {
@@ -1959,7 +1977,35 @@ text_enum!(TaskEventKind {
     SpecChangeRejected => "spec_change_rejected",
     OrderApplied => "order_applied",
     WakeForced => "wake_forced",
-});
+} else Unknown);
+
+/// Leaks each distinct unknown kind once so `TaskEventKind` stays `Copy`; past 64 distinct
+/// kinds (never expected: only a newer release's few) every other one reads as `unknown`.
+fn intern_unknown_kind(s: &str) -> &'static str {
+    static SEEN: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&k) = seen.iter().find(|&&k| k == s) {
+        return k;
+    }
+    if seen.len() >= 64 {
+        return "unknown";
+    }
+    let k: &'static str = Box::leak(s.to_owned().into_boxed_str());
+    seen.push(k);
+    k
+}
+
+impl Serialize for TaskEventKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskEventKind {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Self::from_stored(&String::deserialize(d)?))
+    }
+}
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
 /// and the git branch, as the session holding it last reported or as set with `task_update`.
@@ -2768,6 +2814,29 @@ text_enum!(ResetMode {
 #[cfg(test)]
 mod handoff_tests {
     use super::*;
+
+    #[test]
+    fn unknown_task_event_kind_round_trips() {
+        let k = TaskEventKind::from_stored("from_the_future");
+        assert_eq!(k, TaskEventKind::Unknown("from_the_future"));
+        assert_eq!(k.as_str(), "from_the_future");
+        assert!(std::ptr::eq(
+            k.as_str(),
+            TaskEventKind::from_stored("from_the_future").as_str()
+        ));
+        assert!("from_the_future".parse::<TaskEventKind>().is_err());
+        assert_eq!(
+            TaskEventKind::from_stored("claimed"),
+            TaskEventKind::Claimed
+        );
+        let json = serde_json::to_value(k).unwrap();
+        assert_eq!(json, serde_json::json!("from_the_future"));
+        assert_eq!(serde_json::from_value::<TaskEventKind>(json).unwrap(), k);
+        assert_eq!(
+            serde_json::to_value(TaskEventKind::LeaseExpiredTakeover).unwrap(),
+            serde_json::json!("lease_expired_takeover")
+        );
+    }
 
     #[test]
     fn handoff_enums_round_trip() {

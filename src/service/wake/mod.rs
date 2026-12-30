@@ -5249,6 +5249,7 @@ fn ignored_for_routing(kind: TaskEventKind) -> bool {
             | TaskEventKind::SpecChangeRejected
             | TaskEventKind::OrderApplied
             | TaskEventKind::WakeForced
+            | TaskEventKind::Unknown(_)
     )
 }
 
