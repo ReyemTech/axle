@@ -97,6 +97,7 @@ pub(crate) fn task_error(e: TaskError) -> UiError {
         | TaskError::WaitCycle(_)
         | TaskError::EmptyPlan
         | TaskError::InvalidSpecs(_)
+        | TaskError::InvalidOrder(_)
         | TaskError::NoteRequired
         | TaskError::UnknownProject
         | TaskError::InvalidLeaseTtl

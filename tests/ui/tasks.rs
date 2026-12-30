@@ -2514,6 +2514,7 @@ async fn the_board_waits_on_the_corrected_spec_after_an_approved_change() {
             None,
             vec![spec("reads-bucket")],
             None,
+            Vec::new(),
         )
         .await
         .unwrap()

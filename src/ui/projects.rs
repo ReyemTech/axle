@@ -499,6 +499,58 @@ struct ProjectDetailPage {
     sources: super::task_sources::SourceView,
     findings: super::knowledge::FindingsPanel,
     docs: Vec<super::knowledge::DocRow>,
+    reorder: Reorder,
+}
+
+/// The Summary's Reprioritize backlog button.
+struct Reorder {
+    /// At least `REPRIORITIZE_MIN` open and backlog tasks: the button shows (a live
+    /// reprioritize task is opened by the button itself, not looked up here).
+    enough: bool,
+}
+
+impl Reorder {
+    /// One capped read of the open tasks, and of the backlog only when they are too few.
+    async fn of(state: &AppState, project: ProjectId) -> UiResult<Self> {
+        let min = crate::service::tasks::REPRIORITIZE_MIN;
+        let mut n = 0;
+        for status in [TaskStatus::Open, TaskStatus::Backlog] {
+            if n >= min {
+                break;
+            }
+            n += state
+                .store
+                .list_tasks(&crate::store::TaskFilter {
+                    project: Some(project),
+                    status: Some(status),
+                    limit: Some((min - n) as u32),
+                    ..Default::default()
+                })
+                .await?
+                .len();
+        }
+        Ok(Self { enough: n >= min })
+    }
+}
+
+/// `POST /ui/projects/{id}/reprioritize`: files the project's reprioritize task (a
+/// plan-first task whose plan is a new order) and opens it; a live one is opened instead.
+/// With too few tasks to order, back to the project.
+pub async fn reprioritize(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> UiResult<Response> {
+    let p = project_of(&state, &id).await?;
+    let done = state
+        .tasks
+        .reprioritize(p.id)
+        .await
+        .map_err(super::actions::task_error)?;
+    let to = match done.task() {
+        Some(t) => format!("/ui/tasks/{}", t.id),
+        None => format!("/ui/projects/{}", p.id),
+    };
+    Ok(axum::response::Redirect::to(&to).into_response())
 }
 
 pub(super) async fn project_of(state: &AppState, id: &str) -> UiResult<Project> {
@@ -681,6 +733,7 @@ pub async fn render_detail(
         )
         .await?,
         docs: super::knowledge::docs(&*state.store, p.id, now).await?,
+        reorder: Reorder::of(state, p.id).await?,
     })
 }
 

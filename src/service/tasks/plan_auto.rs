@@ -225,6 +225,7 @@ impl TaskService {
         options: &[String],
         specs: &[Spec],
         reason: Option<&str>,
+        order: bool,
     ) -> Verdict {
         let tiers = g.settings.auto_merge_tiers();
         let plan_low = g.settings.plan_low();
@@ -240,6 +241,7 @@ impl TaskService {
             declared: &g.declared,
             tiers: &tiers,
             plan_low: &plan_low,
+            order,
         })
     }
 
@@ -254,6 +256,7 @@ impl TaskService {
         options: &[String],
         specs: &[Spec],
         reason: Option<String>,
+        order: bool,
     ) -> Result<Offer, TaskError> {
         let g = self.plan_auto_gather(task).await?;
         let policy = g.settings.plan_auto_policy();
@@ -264,7 +267,8 @@ impl TaskService {
                 state: PlanAutoState::Off,
             });
         };
-        let verdict = Self::plan_auto_verdict(task, &g, body, options, specs, reason.as_deref());
+        let verdict =
+            Self::plan_auto_verdict(task, &g, body, options, specs, reason.as_deref(), order);
         let now = self.clock.now();
         let mut evidence = serde_json::json!({
             "mode": policy.mode,
@@ -505,6 +509,7 @@ impl TaskService {
             &message.options,
             &specs,
             reason.as_deref(),
+            submitted.get("order").is_some(),
         );
         if !verdict.eligible() {
             // The gates' own words, so the owner sees which path or step failed.

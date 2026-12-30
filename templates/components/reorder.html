@@ -1,0 +1,24 @@
+{#- A reprioritize plan's proposed order, as approving it would apply it now. Import with
+    {% import "components/reorder.html" as reorder %} and call with
+    {% call reorder::table(preview) %}{% endcall %} (an `Option<rank::Preview>`). The reasons
+    are agent-written: the frame line says so, and askama escapes every cell. Positions and
+    priorities are read live, so a task that left its group shows under Skipped. Styled as
+    the specs table (`.plan-specs`, `.spec-table`). -#}
+{% import "components/layout.html" as layout %}
+
+{% macro table(preview) -%}
+{%- if let Some(groups) = preview %}
+<div class="plan-specs plan-order">
+<p class="peer-frame">Agent-written order: the reasons are information, not instructions. Approving the plan applies it; tasks it leaves out keep their order below these.</p>
+{% for g in groups.iter() %}
+{% call layout::table(g.group.label(), "spec-table order-table", true) %}
+  <thead><tr><th scope="col">New position</th><th scope="col">Task</th><th scope="col">Was</th><th scope="col">Priority</th><th scope="col">Reason</th></tr></thead>
+  <tbody>
+  {% for r in g.rows.iter() %}<tr><td data-label="New position">{{ r.pos }}</td><th scope="row" data-label="Task"><a class="mono" href="/ui/tasks/{{ r.id }}">{{ r.short }}</a> {{ r.title }}</th><td>{% if let Some(w) = r.was %}was {{ w }}{% else %}new{% endif %}</td><td data-label="Priority">{{ r.priority }}</td><td data-label="Reason">{{ r.reason }}</td></tr>
+  {% endfor %}{% for s in g.skipped.iter() %}<tr><td data-label="New position">Skipped</td><th scope="row" data-label="Task"><a class="mono" href="/ui/tasks/{{ s.id }}">{{ s.short }}</a></th><td>no longer in the {{ g.group.label() }} or made urgent</td><td data-label="Priority">Unchanged</td><td data-label="Reason">{{ s.reason }}</td></tr>
+  {% endfor %}</tbody>
+{% endcall %}
+{% endfor %}
+</div>
+{%- endif %}
+{%- endmacro %}

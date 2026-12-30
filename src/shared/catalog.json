@@ -1477,6 +1477,45 @@
     "description": "Identity is automatic; never pass ids or tokens for yourself. Submit the spec or plan of a task you hold in `planning` for the human's approval; calling it again replaces the plan under review. Then wait: the approval (or a request for changes) arrives as a message, and the task becomes `claimed` once approved. When the plan offers paths, pass them as `options`: the human approves one with a single click. While planning you may post, renew or release, but not create subtasks, block, review or complete. On a `claimed` task without an approved plan it submits one (the task goes to `planning`). On a `claimed` task with an approved plan it proposes a spec change: `plan` is the reason, `specs` the full new list; keep working, the approved specs hold until the owner decides (`pending_spec_change`).",
     "inputSchema": {
       "$defs": {
+        "OrderParam": {
+          "description": "One task of `task_propose_plan`'s `order`.",
+          "properties": {
+            "id": {
+              "description": "Task id.",
+              "type": "string"
+            },
+            "priority": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PriorityParam"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Its new priority; omit to keep it."
+            },
+            "reason": {
+              "description": "Why it sits here: one line, at most 240 characters.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "PriorityParam": {
+          "description": "How soon a task should be worked on.",
+          "enum": [
+            "low",
+            "normal",
+            "high",
+            "urgent"
+          ],
+          "type": "string"
+        },
         "Spec": {
           "description": "One acceptance spec: a behaviour in Given/When/Then and the command that checks it.",
           "properties": {
@@ -1542,6 +1581,16 @@
           "description": "The paths the plan offers, when it offers several: 2 to 4 labels (one line, at most 80\ncharacters each, no duplicates), each shown to the human as a one-click \"Approve\n<label>\" button; the approval note names the chosen label. Without it, lettered\noptions in the plan text (`A) …`, `Option A: …`, `| **A** | … |`) are used.",
           "items": {
             "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "order": {
+          "description": "A reprioritize plan's new order, top first: tasks of this task's project, each\n`{id, priority, reason}`. An open task orders the Queue, a backlog task the Backlog\n(1 to 200 per group, none twice; open tasks highest priority first, counting the\npriority given); tasks left out keep their order below the named ones. `priority` (low, normal or high) is optional; never urgent, and none for an\nurgent task. `reason`: one line, at most 240 characters. Approving the plan applies\nit. Axle never approves a reorder automatically: an order with `auto_ok` or\n`auto_reason` is refused.",
+          "items": {
+            "$ref": "#/$defs/OrderParam"
           },
           "type": [
             "array",

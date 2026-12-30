@@ -946,6 +946,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
         "device",
     ),
     ("post", "/v1/operator/projects/{id}/released/off", "device"),
+    ("post", "/v1/operator/projects/{id}/reprioritize", "device"),
     ("get", "/v1/operator/devices", "owner"),
     ("post", "/v1/operator/devices/{id}/revoke", "owner"),
     ("post", "/v1/operator/projects/{id}/rename", "owner"),
@@ -2810,3 +2811,53 @@ stream_matrix!(bulk_request_id_acts_once, untuned, |app: App| async move {
     assert_eq!(body["outcomes"][0]["outcome"], "plan_requested");
     assert_eq!(app.count_events(c, TaskEventKind::PlanRequested).await, 1);
 });
+
+#[tokio::test]
+async fn reprioritize_files_one_task() {
+    let app = app().await;
+    let device = app.paired("pixel").await;
+    let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+    let lead = app.agent(INFRA, "mac").await;
+    let project = lead.agent.project_id.unwrap();
+    for title in ["Rotate the certs", "Patch the kernel"] {
+        app.state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: project,
+                    title: title.into(),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let path = format!("/v1/operator/projects/{project}/reprioritize");
+    let body = json!({ "request_id": uuid::Uuid::now_v7().to_string() });
+    let (status, first) = app
+        .call("POST", &path, Some(&device), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["title"], "Reprioritize the backlog");
+    let (status, again) = app
+        .call("POST", &path, Some(&device), Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["id"], first["id"]);
+    let filed = app
+        .state
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(project),
+            title: Some("Reprioritize the backlog".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(filed.len(), 1);
+
+    let (status, refused) = app.call("POST", &path, Some(&viewer), Some(body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert_eq!(refused["error"], "insufficient_role");
+}

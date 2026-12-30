@@ -1503,6 +1503,7 @@ impl Env {
                 None,
                 Vec::new(),
                 Some("Corrects one example in docs/cli.md.".into()),
+                Vec::new(),
             )
             .await
             .unwrap()

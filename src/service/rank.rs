@@ -328,6 +328,229 @@ pub async fn clear(store: &dyn Store, id: TaskId) -> Result<Task, RankError> {
     store.get_task(id).await?.ok_or(RankError::NotFound)
 }
 
+/// `n` ascending rank keys of one width, spread evenly with room between them and none
+/// ending in `0`: the keys an approved order (`task_propose_plan`'s `order`) writes, top first.
+pub fn spread(n: usize) -> Vec<String> {
+    let mut width = 1u32;
+    while 62usize.pow(width) < 4 * (n + 1) {
+        width += 1;
+    }
+    let total = 62usize.pow(width);
+    (1..=n)
+        .map(|i| {
+            let mut v = i * total / (n + 1);
+            // The step is at least 4, so the next key stays above.
+            if v % 62 == 0 {
+                v += 1;
+            }
+            (0..width)
+                .rev()
+                .map(|d| DIGITS[(v / 62usize.pow(d)) % 62] as char)
+                .collect()
+        })
+        .collect()
+}
+
+/// Which list an order entry reorders: the Queue (open tasks) or the Backlog (parked ones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Group {
+    Queue,
+    Backlog,
+}
+
+impl Group {
+    /// The group of a task in `status`, if it is ordered at all.
+    pub fn of(status: TaskStatus) -> Option<Self> {
+        match status {
+            TaskStatus::Open => Some(Self::Queue),
+            TaskStatus::Backlog => Some(Self::Backlog),
+            _ => None,
+        }
+    }
+
+    pub fn status(self) -> TaskStatus {
+        match self {
+            Self::Queue => TaskStatus::Open,
+            Self::Backlog => TaskStatus::Backlog,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queue => "Queue",
+            Self::Backlog => "Backlog",
+        }
+    }
+}
+
+/// One task of a proposed order as the planner sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrderItem {
+    pub id: TaskId,
+    /// The new priority tier; `None` keeps it.
+    pub priority: Option<Priority>,
+    /// Why it sits here: one line.
+    pub reason: String,
+}
+
+/// One task of a validated order, as the `plan_submitted` payload stores it (`order`): its
+/// group and priority when it was proposed, so approval can tell what moved since.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderEntry {
+    pub id: TaskId,
+    pub group: Group,
+    pub was: Priority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    pub reason: String,
+}
+
+/// At most this many tasks per group in one order, and in the reprioritize brief.
+pub const ORDER_MAX: usize = 200;
+/// The longest reason, in characters.
+pub const REASON_MAX: usize = 240;
+
+/// The order stored with a `plan_submitted` event (`None`: a plan without one).
+pub fn order_of(e: &crate::domain::TaskEvent) -> Option<Vec<OrderEntry>> {
+    let order = e.payload.as_ref()?.get("order")?;
+    serde_json::from_value(order.clone()).ok()
+}
+
+/// Whether an order entry no longer applies to `t` as it is now: it left its group, or it
+/// was made urgent since (only the human sets urgent, and that stands).
+pub fn moved(e: &OrderEntry, t: &Task) -> bool {
+    Group::of(t.status) != Some(e.group)
+        || (t.priority == Priority::Urgent && e.was != Priority::Urgent)
+}
+
+/// One task's line in an order's preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRow {
+    /// Its new place, from 1.
+    pub pos: usize,
+    pub id: TaskId,
+    /// `short_id` of `id`.
+    pub short: String,
+    pub title: String,
+    /// Its place before, from 1 (`None`: it was not in the list).
+    pub was: Option<usize>,
+    /// The priority change in words: "Raised from normal to high", "Stays normal".
+    pub priority: String,
+    /// Agent-written.
+    pub reason: String,
+}
+
+/// One group of an order's preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewGroup {
+    pub group: Group,
+    pub rows: Vec<PreviewRow>,
+    /// Tasks the order names that left the group or were made urgent: left as they are.
+    pub skipped: Vec<PreviewSkip>,
+}
+
+/// A task an order names that approving it would leave as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSkip {
+    pub id: TaskId,
+    pub short: String,
+    /// Agent-written.
+    pub reason: String,
+}
+
+/// What approving an order would do, per group (groups it does not touch left out).
+pub type Preview = Vec<PreviewGroup>;
+
+/// The priority change in words.
+pub fn priority_words(from: Priority, to: Option<Priority>) -> String {
+    match to {
+        Some(to) if to.rank() > from.rank() => format!("Raised from {from} to {to}"),
+        Some(to) if to.rank() < from.rank() => format!("Lowered from {from} to {to}"),
+        _ => format!("Stays {from}"),
+    }
+}
+
+/// The preview of `order` against the groups as they are now: `current` holds each
+/// group's tasks in their present order. Pure.
+pub fn preview(order: &[OrderEntry], current: &[(Group, Vec<Task>)]) -> Preview {
+    current
+        .iter()
+        .filter_map(|(group, tasks)| {
+            let entries: Vec<&OrderEntry> = order.iter().filter(|e| e.group == *group).collect();
+            if entries.is_empty() {
+                return None;
+            }
+            let mut rows = Vec::new();
+            let mut skipped = Vec::new();
+            for e in entries {
+                match tasks.iter().position(|t| t.id == e.id) {
+                    Some(i) if !moved(e, &tasks[i]) => rows.push(PreviewRow {
+                        pos: rows.len() + 1,
+                        id: e.id,
+                        short: crate::domain::short_id(e.id),
+                        title: tasks[i].title.clone(),
+                        was: Some(i + 1),
+                        priority: priority_words(tasks[i].priority, e.priority),
+                        reason: e.reason.clone(),
+                    }),
+                    _ => skipped.push(PreviewSkip {
+                        id: e.id,
+                        short: crate::domain::short_id(e.id),
+                        reason: e.reason.clone(),
+                    }),
+                }
+            }
+            Some(PreviewGroup {
+                group: *group,
+                rows,
+                skipped,
+            })
+        })
+        .collect()
+}
+
+/// The live preview of the order submitted with plan message `plan` (`event`: the task's
+/// latest `plan_submitted`); `None` when that plan carries no order.
+pub async fn preview_of(
+    store: &dyn Store,
+    project: ProjectId,
+    event: Option<&crate::domain::TaskEvent>,
+    plan: crate::domain::MessageId,
+) -> Result<Option<Preview>, StoreError> {
+    let Some(order) = event
+        .filter(|e| {
+            e.payload.as_ref().and_then(|p| p.get("plan")) == Some(&serde_json::json!(plan))
+        })
+        .and_then(order_of)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(preview(&order, &groups(store, project).await?)))
+}
+
+/// The open tasks of `project` in Queue order (priority, then pick order) and its backlog
+/// in rank order: what an order reorders.
+pub async fn groups(
+    store: &dyn Store,
+    project: ProjectId,
+) -> Result<Vec<(Group, Vec<Task>)>, StoreError> {
+    let queue: Vec<Task> = queue(store, Some(project))
+        .await?
+        .into_iter()
+        .flat_map(|g| g.picks.into_iter().map(|p| p.task))
+        .collect();
+    let mut backlog = store
+        .list_tasks(&TaskFilter {
+            project: Some(project),
+            status: Some(TaskStatus::Backlog),
+            ..TaskFilter::default()
+        })
+        .await?;
+    backlog_order(&mut backlog);
+    Ok(vec![(Group::Queue, queue), (Group::Backlog, backlog)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +666,20 @@ mod tests {
         // Nothing ranked yet: the first move to the top is one write.
         let group = vec![(a, None), (b, None)];
         assert_eq!(placement(&group, 0, m), vec![(m, between(None, None))]);
+    }
+    #[test]
+    fn spread_is_ascending_fixed_width_and_never_ends_in_zero() {
+        for n in [0, 1, 2, 3, 15, 61, 200, 1000] {
+            let keys = spread(n);
+            assert_eq!(keys.len(), n);
+            keys.iter().for_each(|k| ok(k));
+            assert!(keys.windows(2).all(|w| w[0] < w[1]), "{n}: {keys:?}");
+            assert!(keys.iter().all(|k| k.len() == keys[0].len()));
+            // Room stays between neighbours for a later manual move.
+            if let [a, b, ..] = &keys[..] {
+                let m = between(Some(a), Some(b));
+                assert!(a < &m && &m < b);
+            }
+        }
     }
 }

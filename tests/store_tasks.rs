@@ -3680,6 +3680,7 @@ async fn set_priority(
                 note: None,
                 payload: None,
             },
+            only: None,
         })
         .await
         .unwrap()

@@ -1210,6 +1210,119 @@ pub(super) async fn autonomy_off(
     Ok(Json(Done { ok: true }))
 }
 
+/// `POST /v1/operator/projects/{id}/reprioritize`, idempotent on `request_id` through the
+/// operator request ledger (the dispatch's): files the project's reprioritize task, or
+/// returns the live one; a retry answers the same task. A request still under way is a 409
+/// `reprioritize_in_progress`, one with too few tasks to order a 409 `too_few_tasks`.
+pub(super) async fn reprioritize(
+    State(state): State<AppState>,
+    Extension(op): Extension<Operator>,
+    Path(id): Path<String>,
+    b: Result<Json<Reprioritize>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let p = project(&state, &id).await?;
+    let b = body(b)?;
+    let request_id = b
+        .request_id
+        .parse::<uuid::Uuid>()
+        .map_err(|_| invalid("request_id must be a UUID"))?;
+    let asked = serde_json::json!(p.id);
+    let answer = async |task: TaskId| -> ApiResult<TaskView> {
+        let t = state
+            .store
+            .get_task(task)
+            .await
+            .map_err(ApiError::internal)?
+            .ok_or_else(|| not_found("task"))?;
+        Ok(Json(TaskView::from(&t)))
+    };
+    // The ledger's task column names a task that exists only once it is filed: the
+    // reservation holds the project's id there, and the filed task is in the payload.
+    let reserved = crate::store::OperatorTaskDispatch {
+        token: op.token,
+        request_id,
+        task: TaskId::from(p.id.as_uuid()),
+        payload: serde_json::json!({ "reprioritize": asked }).to_string(),
+        completed: false,
+        created_at: state.clock.now(),
+    };
+    let mut row = state
+        .store
+        .operator_task_dispatch(op.token, request_id)
+        .await
+        .map_err(ApiError::internal)?;
+    if row.is_none()
+        && !state
+            .store
+            .insert_operator_task_dispatch(&reserved)
+            .await
+            .map_err(ApiError::internal)?
+    {
+        row = state
+            .store
+            .operator_task_dispatch(op.token, request_id)
+            .await
+            .map_err(ApiError::internal)?;
+    }
+    if let Some(r) = row {
+        let stored: serde_json::Value =
+            serde_json::from_str(&r.payload).unwrap_or(serde_json::Value::Null);
+        if stored.get("reprioritize") != Some(&asked) {
+            return Err(conflict("request_id_reused"));
+        }
+        if r.completed {
+            if stored["too_few"] == true {
+                return Err(conflict("too_few_tasks"));
+            }
+            let task = stored["task"]
+                .as_str()
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| ApiError::internal("reprioritize ledger row without a task"))?;
+            return answer(task).await;
+        }
+        // Abandoned (the server stopped mid-request): taken over only while it is still
+        // the reservation read, so of two retries one goes on.
+        let now = state.clock.now();
+        if !(r.created_at + MERGE_RESERVATION_TTL < now
+            && state
+                .store
+                .take_over_operator_task_dispatch(op.token, request_id, r.created_at, now)
+                .await
+                .map_err(ApiError::internal)?)
+        {
+            return Err(conflict("reprioritize_in_progress"));
+        }
+    }
+    let done = match state.tasks.reprioritize(p.id).await {
+        Ok(done) => done,
+        Err(e) => {
+            state
+                .store
+                .settle_operator_task_dispatch(op.token, request_id, None)
+                .await
+                .map_err(ApiError::internal)?;
+            return Err(task_err(e));
+        }
+    };
+    let Some(task) = done.task() else {
+        // Settled, so a retry of this id answers the same, even once the project has more.
+        let payload = serde_json::json!({ "reprioritize": asked, "too_few": true }).to_string();
+        state
+            .store
+            .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
+            .await
+            .map_err(ApiError::internal)?;
+        return Err(conflict("too_few_tasks"));
+    };
+    let payload = serde_json::json!({ "reprioritize": asked, "task": task.id }).to_string();
+    state
+        .store
+        .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(TaskView::from(task)))
+}
+
 /// Turns the project's Released stage off (the No releases card); already off, nothing
 /// changes.
 pub(super) async fn released_off(

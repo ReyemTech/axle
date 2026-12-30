@@ -1323,3 +1323,70 @@ async fn source_form_names_the_real_probe_failure() {
     let r = enable(&app, &cookie, &csrf, &url).await;
     assert!(r.status.is_redirection(), "{} {}", r.status, r.body);
 }
+
+#[tokio::test]
+async fn reprioritize_files_one_plan_first_task() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.project_id.unwrap();
+
+    // One task is nothing to order: text, no button.
+    let first = app.task(&infra, "Rotate the certs", None).await;
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    assert!(
+        page.html()
+            .select(&sel(".project-reorder"))
+            .next()
+            .is_none()
+    );
+    assert!(page.text().contains("Reprioritizing needs at least 2"));
+
+    let second = app.task(&infra, "Patch the kernel", None).await;
+    let page = app.get(&detail(id), Some(&cookie)).await;
+    assert!(
+        page.text().contains("Reprioritize backlog"),
+        "{}",
+        page.body
+    );
+    let path = format!("/ui/projects/{id}/reprioritize");
+    let res = app
+        .post_form(&path, Some(&cookie), &form(&csrf_of(&page), &[]))
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let to = res.location.clone().unwrap();
+    let again = app
+        .post_form(&path, Some(&cookie), &form(&csrf_of(&page), &[]))
+        .await;
+    assert_eq!(
+        again.location.as_deref(),
+        Some(to.as_str()),
+        "the same task"
+    );
+
+    let filed: Vec<Task> = app
+        .state
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(id),
+            title: Some(axle::service::tasks::REPRIORITIZE_TITLE.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(filed.len(), 1);
+    let t = &filed[0];
+    assert_eq!(to, format!("/ui/tasks/{}", t.id));
+    assert_eq!(t.created_by, axle::domain::Actor::Human);
+    assert!(t.requires_plan);
+    assert_eq!(t.priority, axle::domain::Priority::High);
+    for listed in [&first, &second] {
+        assert!(t.body.contains(&listed.id.to_string()), "{}", t.body);
+        assert!(t.body.contains(&listed.title));
+    }
+    assert!(t.body.contains("task_propose_plan"));
+}
+
+fn sel(css: &str) -> Selector {
+    Selector::parse(css).unwrap()
+}

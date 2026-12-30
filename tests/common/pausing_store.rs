@@ -967,10 +967,12 @@ impl Store for PausingStore {
         priority: Option<axle::domain::Priority>,
     ) -> StoreResult<bool> {
         self.before("set_task_ranks").await;
+        self.maybe_fail("set_task_ranks")?;
         self.inner.set_task_ranks(writes, expect, priority).await
     }
     async fn set_task_priority(&self, req: &PriorityRequest) -> StoreResult<PriorityOutcome> {
         self.before("set_task_priority").await;
+        self.maybe_fail("set_task_priority")?;
         self.inner.set_task_priority(req).await
     }
 

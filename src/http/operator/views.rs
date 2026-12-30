@@ -740,6 +740,15 @@ pub struct PublicEvent {
 
 // ---------------------------------------------------------------- merge from the app
 
+/// `POST /v1/operator/projects/{id}/reprioritize`: file (or return) the project's
+/// reprioritize task, whose plan an agent writes as a new order for the Queue and Backlog.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct Reprioritize {
+    /// UUID generated once by the client and kept across retries: a retry answers the same
+    /// task, and the id named again for another project is a 409 `request_id_reused`.
+    pub request_id: String,
+}
+
 /// `POST /v1/operator/tasks/{id}/merge`: merge the ready run of the stack holding the task's
 /// PR, as the card (or `GET …/merge`) showed it.
 #[derive(Debug, Deserialize, JsonSchema)]

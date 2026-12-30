@@ -2485,6 +2485,7 @@ impl SqliteStore {
               WHERE scope_id = ?1 AND id = ?4
                 AND status NOT IN ('done', 'cancelled')
                 AND priority = ?7
+                AND (?8 IS NULL OR (status = ?8 AND priority <> 'urgent'))
                 AND (?5 IS NULL
                      OR ((created_by_agent_id = ?5
                           OR (owner_session_id = ?6
@@ -2500,6 +2501,7 @@ impl SqliteStore {
         .bind(agent.map(|a| a.to_string()))
         .bind(session.map(|s| s.to_string()))
         .bind(old.as_str())
+        .bind(req.only.map(|s| s.as_str()))
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()

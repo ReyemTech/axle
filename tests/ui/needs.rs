@@ -4256,6 +4256,7 @@ async fn a_spec_change_card_approves_in_one_click() {
                 spec("writes", "cargo test bucket_writes"),
             ],
             None,
+            Vec::new(),
         )
         .await
         .unwrap()
@@ -4958,4 +4959,117 @@ async fn a_failed_auto_merge_shows_a_ready_to_merge_card() {
     ] {
         assert!(cards[0].contains(words), "{words:?} not in {}", cards[0]);
     }
+}
+
+#[tokio::test]
+async fn an_order_plan_card_previews_and_applies_in_one_click() {
+    let app = app().await;
+    let lead = app.agent(INFRA, "mac", "claude-code").await;
+    let project = lead.agent.project_id.unwrap();
+    let a = app.task(&lead, "Write the runbook", None).await;
+    app.clock.advance(time::Duration::minutes(1));
+    let b = app.task(&lead, "Fix the login bug", None).await;
+    let carrier = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "Reprioritize the backlog".into(),
+                requires_plan: Some(true),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    app.claim(&lead, carrier.id).await;
+    let item = |t: &Task, priority, reason: &str| axle::service::rank::OrderItem {
+        id: t.id,
+        priority,
+        reason: reason.into(),
+    };
+    app.state
+        .tasks
+        .propose_plan_auto(
+            &lead,
+            carrier.id,
+            "The bug first.".into(),
+            None,
+            None,
+            Vec::new(),
+            None,
+            vec![
+                item(
+                    &b,
+                    Some(axle::domain::Priority::High),
+                    "users cannot sign in",
+                ),
+                item(&a, None, "<b>docs</b> can wait"),
+            ],
+        )
+        .await
+        .unwrap();
+    let cookie = app.login().await;
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let rows: Vec<String> = page
+        .html()
+        .select(&Selector::parse(".need-card .plan-order tbody tr").unwrap())
+        .map(|r| shown_text(r, " | ").trim().to_string())
+        .collect();
+    assert_eq!(rows.len(), 2, "{}", page.body);
+    assert!(rows[0].starts_with("1 | "), "{rows:?}");
+    assert!(rows[0].contains(&axle::domain::short_id(b.id)), "{rows:?}");
+    assert!(rows[0].contains("was 2"), "{rows:?}");
+    assert!(rows[0].contains("Raised from normal to high"), "{rows:?}");
+    assert!(rows[0].contains("users cannot sign in"), "{rows:?}");
+    assert!(
+        rows[1].contains("was 1") && rows[1].contains("Stays normal"),
+        "{rows:?}"
+    );
+    assert!(!page.body.contains("<b>docs</b>"), "escaped");
+    assert!(
+        rows[1].contains("<b>docs</b> can wait"),
+        "shown as text: {rows:?}"
+    );
+    let frame = page.body.find("Agent-written order").unwrap();
+    assert!(frame < page.body.find("users cannot sign in").unwrap());
+    let button = page
+        .html()
+        .select(&Selector::parse(".need-card form[action$='/plan/approve'] button").unwrap())
+        .map(|b| shown_text(b, ""))
+        .collect::<Vec<_>>();
+    assert!(
+        button.iter().any(|b| b == "Approve and apply order"),
+        "{button:?}"
+    );
+
+    let res = app
+        .post_form(
+            &format!("/ui/tasks/{}/plan/approve", carrier.id),
+            Some(&cookie),
+            &form(
+                &csrf_of(&page),
+                &[
+                    ("back", "/ui/needs"),
+                    ("plan", &input_value(&page, ".need-card input[name=plan]")),
+                ],
+            ),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::SEE_OTHER, "{}", res.body);
+    let queue: Vec<TaskId> = axle::service::rank::queue(&*app.state.store, Some(project))
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|g| g.picks.into_iter().map(|p| p.task.id))
+        .collect();
+    assert_eq!(queue, [b.id, a.id]);
+    let board = app.get("/ui/board/queue", Some(&cookie)).await;
+    let text = board.text();
+    let (bp, ap) = (
+        text.find("Fix the login bug"),
+        text.find("Write the runbook"),
+    );
+    assert!(bp.is_some() && ap.is_some() && bp < ap, "{text}");
 }

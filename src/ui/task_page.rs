@@ -266,6 +266,8 @@ pub struct PlanView {
     pub model: String,
     /// Its acceptance specs (agent-written), shown as a table under it.
     pub specs: Vec<crate::service::specs::Spec>,
+    /// A reprioritize plan's order as approving would apply it now.
+    pub order: Option<crate::service::rank::Preview>,
 }
 
 /// Approved acceptance specs with their latest check report, when one exists.
@@ -1758,6 +1760,13 @@ pub(super) async fn render_task_page_with(
             Some(PlanView {
                 model: super::needs::plan_model_words(submitted.first(), &m),
                 specs: crate::service::specs::of_plan(submitted.first(), m.id),
+                order: crate::service::rank::preview_of(
+                    &*state.store,
+                    task.project_id,
+                    submitted.first(),
+                    m.id,
+                )
+                .await?,
                 id: m.id.to_string(),
                 from: labels.actor_label(m.from).await?,
                 at: Stamp::new(now, m.created_at),

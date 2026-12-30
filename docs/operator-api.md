@@ -104,6 +104,7 @@ RFC 3339.
 | `POST /v1/operator/settings/reset` | `device` | `SettingReset` (`project`, `key`) | `SettingWritten` |
 | `POST /v1/operator/projects/{id}/autonomy/off` | `device` | none | `Done` |
 | `POST /v1/operator/projects/{id}/autonomy/wake-now` | `device` | none | `Done` |
+| `POST /v1/operator/projects/{id}/reprioritize` | `device` | `request_id` (a UUID kept across retries): file the project's [reprioritize task](concepts.md#reprioritize-plans), or return the live one; see [below](#reprioritize-a-project) | `TaskView` |
 | `POST /v1/operator/projects/{id}/released/off` | `device` | none: Turn off Released (the `no-releases` card); already off, nothing changes | `Done` |
 | `GET /v1/operator/devices` | `owner` | | `Devices`: every paired device |
 | `POST /v1/operator/devices/{id}/revoke` | `owner` | none | `Done`; only an operator token, never an agent's (404) |
@@ -144,6 +145,17 @@ retrying. The same operator token, task, request id and target returns the same
 409 `request_id_reused`. The acknowledgment means Axle accepted a wake or queued a fleet
 run; it does not promise that the target will execute the task. A selected agent may defer a
 wake when its session becomes busy or unavailable after the target check.
+
+## Reprioritize a project
+
+`POST /v1/operator/projects/{id}/reprioritize` with `{"request_id": "<uuid>"}` is the project
+page's **Reprioritize backlog** button: it files one plan-first, high-priority task created
+by the human, whose plan an agent writes as a new order for the Queue and the Backlog, or
+returns the project's live one. It is idempotent on `request_id` through the same request
+ledger as dispatch: a retry answers the same task, the id reused for another project is a
+409 `request_id_reused`, and a retry while the first is still under way is a 409
+`reprioritize_in_progress`. With fewer than 2 open or backlog tasks it is a 409
+`too_few_tasks` and nothing is filed.
 
 ## Merge a ready stack
 
