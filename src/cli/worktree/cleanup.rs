@@ -273,11 +273,20 @@ fn decide(e: &Entry, cx: &Context<'_>) -> Decision {
         }
     };
     d.task = Some(task.short_id.clone());
-    // On this host the task's workspace must be this worktree; elsewhere it is another
-    // machine's checkout and says nothing about this one.
+    let repo = ev.repository.as_deref();
+    let pr_on_branch = |t: &EvidenceTask| {
+        t.prs.iter().any(|p| {
+            p.branch.as_deref() == Some(&branch)
+                && repo.is_some_and(|r| p.repository.eq_ignore_ascii_case(r))
+        })
+    };
+    // On this host the task's workspace must be this worktree, unless one of the task's own
+    // PRs has this branch as its head (stacked branches, each in its own worktree); elsewhere
+    // it is another machine's checkout and says nothing about this one.
     if let Some(w) = &task.workspace
         && w.host == cx.host
         && (w.path != path || w.branch.as_deref() != Some(&branch))
+        && !pr_on_branch(task)
     {
         return keep(
             d,
@@ -289,13 +298,6 @@ fn decide(e: &Entry, cx: &Context<'_>) -> Decision {
             ),
         );
     }
-    let repo = ev.repository.as_deref();
-    let pr_on_branch = |t: &EvidenceTask| {
-        t.prs.iter().any(|p| {
-            p.branch.as_deref() == Some(&branch)
-                && repo.is_some_and(|r| p.repository.eq_ignore_ascii_case(r))
-        })
-    };
     let others: Vec<&str> = ev
         .tasks
         .iter()
