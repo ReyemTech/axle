@@ -753,7 +753,7 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         .create(
             Caller::Human,
             NewTask {
-                project_id: caller.project_id.unwrap(),
+                project_id: caller.agent.project_id.unwrap(),
                 title: "record a review result".into(),
                 requires_plan: Some(false),
                 ..Default::default()
@@ -780,10 +780,11 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         "changed_files": [],
         "rules": []
     });
-    let body = |review: Option<Value>| {
+    let body = |review: Option<Value>, dirty: bool| {
         let mut body = json!({
             "session_id": session,
-            "branch": "feat/review-check"
+            "branch": "feat/review-check",
+            "dirty": dirty
         });
         if let Some(review) = review {
             body["review"] = review;
@@ -797,7 +798,7 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         .post(
             &token,
             "/v1/checks",
-            body(Some(json!({"reviewer":"codex","outcome":"clean"}))),
+            body(Some(json!({"reviewer":"codex","outcome":"clean"})), false),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -808,7 +809,7 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         .create(
             Caller::Human,
             NewTask {
-                project_id: caller.project_id.unwrap(),
+                project_id: caller.agent.project_id.unwrap(),
                 title: "keep another task's review separate".into(),
                 requires_plan: Some(false),
                 ..Default::default()
@@ -828,7 +829,7 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         )
         .await
         .unwrap();
-    let (status, response) = app.post(&token, "/v1/checks", body(None)).await;
+    let (status, response) = app.post(&token, "/v1/checks", body(None, false)).await;
     assert_eq!(status, StatusCode::OK, "{response}");
 
     let events = app
@@ -860,9 +861,43 @@ async fn check_review_is_recorded_and_carried_at_the_same_head() {
         other_events[0]
             .payload
             .as_ref()
-            .is_none_or(|payload| !payload.contains_key("review")),
+            .is_none_or(|payload| payload.get("review").is_none()),
         "a previous task's review must not leak into this check"
     );
+
+    let (status, response) = app
+        .post(
+            &token,
+            "/v1/checks",
+            body(Some(json!({"reviewer":"claude","outcome":"clean"})), true),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let (status, response) = app.post(&token, "/v1/checks", body(None, false)).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
+    for id in [task.id, other_task.id] {
+        let events = app
+            .state
+            .store
+            .task_events_page(id, Some(TaskEventKind::Checked), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), if id == other_task.id { 3 } else { 4 });
+        let dirty_event = &events[events.len() - 2];
+        let dirty_payload = dirty_event.payload.as_ref().unwrap();
+        assert_eq!(dirty_payload["dirty"], true);
+        assert!(!dirty_payload.contains_key("review"));
+        assert!(
+            events
+                .last()
+                .unwrap()
+                .payload
+                .as_ref()
+                .is_none_or(|payload| { !payload.contains_key("review") }),
+            "a dirty local review must not carry forward to a later clean check"
+        );
+    }
 }
 
 #[tokio::test]

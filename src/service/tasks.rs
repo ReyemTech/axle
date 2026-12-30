@@ -4020,6 +4020,7 @@ impl TaskService {
         pr: Option<&TaskPr>,
         head: &str,
         requested: Option<&serde_json::Value>,
+        dirty: bool,
     ) -> Result<Option<serde_json::Value>, TaskError> {
         if let Some(pr) = pr
             && let Some(number) = pr.number
@@ -4035,15 +4036,31 @@ impl TaskService {
                 })));
             }
         }
+        // A local review run against an uncommitted tree does not review this PR head. Do not
+        // record it or carry a previous local review into this dirty check. The checked event
+        // still records `dirty`, so a later clean check will not revive a dirty review.
+        if dirty {
+            return Ok(None);
+        }
         if let Some(requested) = requested {
             return Ok(Some(requested.clone()));
         }
-        Ok(self
+        let Some(payload) = self
             .store
             .latest_check(task, head)
             .await?
             .and_then(|event| event.payload)
-            .and_then(|payload| payload.get("review").cloned()))
+        else {
+            return Ok(None);
+        };
+        if payload
+            .get("dirty")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        Ok(payload.get("review").cloned())
     }
 
     /// Records an `axl check` run (`POST /v1/checks`): a `checked` event on every task the
@@ -4158,7 +4175,7 @@ impl TaskService {
                         .is_some_and(|sha| sha.eq_ignore_ascii_case(&head))
             }));
             if let Some(review) = self
-                .review_for_check(task.id, pr.as_ref(), &head, review)
+                .review_for_check(task.id, pr.as_ref(), &head, review, dirty)
                 .await?
             {
                 task_payload["review"] = review;
@@ -4303,7 +4320,10 @@ impl TaskService {
                 continue;
             }
             let mut task_payload = payload.clone();
-            if let Some(review) = self.review_for_check(task.id, pr, &head, review).await? {
+            if let Some(review) = self
+                .review_for_check(task.id, pr, &head, review, dirty)
+                .await?
+            {
                 task_payload["review"] = review;
             }
             let current = pr.as_ref().is_some_and(|p| {
