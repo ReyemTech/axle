@@ -12,6 +12,7 @@
 //! first. A run takes only the PRs that were ready when the owner pressed. Nothing new is
 //! stored: progress is the run's PRs that are no longer open.
 
+use crate::delivery::engine::execute::GAVE_UP_FOR_NOW;
 use time::format_description::well_known::Rfc3339;
 
 use super::{DeliveryError, DeliveryService};
@@ -140,8 +141,12 @@ pub struct MergeStatus {
     pub progress: Option<Progress>,
     /// The run's request id while one is under way (or stopped).
     pub intent: Option<String>,
-    /// Auto-merge takes the ready run itself (on, not paused, low risk or approved).
+    /// Auto-merge takes the ready run itself (on, not paused, low risk or approved, and it
+    /// has not given up for now on the bottom PR at its head).
     pub auto_takes: bool,
+    /// Why auto-merge gave up for now on the bottom PR at its head (`GAVE_UP_FOR_NOW`): the
+    /// card's preview leads with it, and Merge is the owner's way through meanwhile.
+    pub gave_up: Option<String>,
     /// What the owner saw: Merge applies only while it is unchanged.
     pub fingerprint: String,
 }
@@ -607,7 +612,26 @@ impl DeliveryService {
             }
         }
         let on = settings.auto_merge() == "on" && !settings.auto_merge_paused();
+        let gave_up = match prs.first() {
+            Some(p) if on && state == MergeState::Ready && ready > 0 => self
+                .newest_auto_merge(&keys, p)
+                .await?
+                .filter(|a| matches!(a.action_kind.as_deref(), Some("merge_pr" | "merge_stack")))
+                .and_then(|a| {
+                    let at = a.reason.find(GAVE_UP_FOR_NOW)?;
+                    Some(format!(
+                        "auto-merge of PR #{} {}",
+                        p.number,
+                        &a.reason[at..]
+                    ))
+                }),
+            _ => None,
+        };
+        if let Some(why) = &gave_up {
+            reasons.insert(0, why.clone());
+        }
         let auto_takes = on
+            && gave_up.is_none()
             && prs[..ready].iter().all(|p| {
                 !p.high
                     && !p.paused
@@ -633,6 +657,7 @@ impl DeliveryService {
             progress,
             intent,
             auto_takes,
+            gave_up,
         })
     }
 
@@ -640,17 +665,7 @@ impl DeliveryService {
     /// auto-merge decision at its head: a removal from the merge queue, or a merge that
     /// failed for good. `None`: it is still under way.
     async fn stopped(&self, keys: &[PrKey], p: &StackPr) -> Result<Option<String>, DeliveryError> {
-        let Some(key) = keys.iter().find(|k| k.number == p.number) else {
-            return Ok(None);
-        };
-        let newest = self
-            .store
-            .latest_engine_actions_of_rule("auto_merge", std::slice::from_ref(key))
-            .await?
-            .into_iter()
-            .filter(|a| a.head_sha.eq_ignore_ascii_case(&p.head))
-            .max_by_key(|a| a.last_seen_at);
-        let Some(a) = newest else {
+        let Some(a) = self.newest_auto_merge(keys, p).await? else {
             return Ok(None);
         };
         if a.reason
@@ -669,6 +684,24 @@ impl DeliveryService {
             )));
         }
         Ok(None)
+    }
+
+    /// The newest `auto_merge` decision on PR `p` at its head.
+    async fn newest_auto_merge(
+        &self,
+        keys: &[PrKey],
+        p: &StackPr,
+    ) -> Result<Option<crate::store::EngineAction>, DeliveryError> {
+        let Some(key) = keys.iter().find(|k| k.number == p.number) else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .latest_engine_actions_of_rule("auto_merge", std::slice::from_ref(key))
+            .await?
+            .into_iter()
+            .filter(|a| a.head_sha.eq_ignore_ascii_case(&p.head))
+            .max_by_key(|a| a.last_seen_at))
     }
 
     /// Why Merge cannot be offered for a stack whose bottom is `bottom`: the project's
@@ -765,6 +798,7 @@ impl DeliveryService {
             }),
             intent: Some(run.intent.clone()),
             auto_takes: false,
+            gave_up: None,
             fingerprint: crate::ui::needs::fingerprint(&["merged", &run.intent]),
         }))
     }

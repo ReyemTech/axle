@@ -2138,7 +2138,10 @@ async fn ready_to_merge_needs(
             .map(|p| format!("#{}", p.number))
             .collect::<Vec<_>>()
             .join(" → ");
-        let preview = format!("{} · {} · {chain}", s.ready_words(), s.risk_word());
+        let mut preview = format!("{} · {} · {chain}", s.ready_words(), s.risk_word());
+        if let Some(why) = &s.gave_up {
+            preview = format!("{why} · {preview}");
+        }
         let pr_url = s.prs.first().map(|p| p.url.clone());
         let fingerprint = s.fingerprint.clone();
         cards.push(NeedCard {

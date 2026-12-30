@@ -53,6 +53,10 @@ const QUEUE_PENDING_COUNT_MARKER: &str = "\n[axl:queue_pending_count:v1=";
 /// Shared effects-queue retry limits (kept here for decision documentation).
 pub const FIRST_BACKOFF: time::Duration = time::Duration::seconds(5);
 pub const MAX_BACKOFF: time::Duration = time::Duration::minutes(30);
+/// How the reason of a merge (`merge_pr`, `merge_stack`) that ran out of tries starts: its
+/// send stays failed and is tried again after `MAX_BACKOFF` at the same head, its queue
+/// count restarted, rather than finished for good.
+pub const GAVE_UP_FOR_NOW: &str = "gave up for now: ";
 
 /// The wait before attempt `attempt + 1` after attempt `attempt` failed.
 pub fn backoff(attempt: i64) -> time::Duration {
@@ -577,6 +581,10 @@ impl Executor {
                 0
             };
         let refund = matches!(performed, Performed::Deferred(_));
+        let merge = matches!(
+            a.kind,
+            ActionKind::MergePr { .. } | ActionKind::MergeStack { .. }
+        );
         let (state, class, reason, next, outcome) = match &performed {
             Performed::Deferred(why) => (
                 SendState::Failed,
@@ -599,6 +607,30 @@ impl Executor {
                 None,
                 ActionOutcome::Skipped,
             ),
+            // A merge that ran out of tries (a refusal, or the queue's bounded retries)
+            // cools down instead: tried again after `MAX_BACKOFF`, as GitHub may take it then.
+            Performed::Failed {
+                class,
+                message,
+                retry,
+            } if merge
+                && (!retry
+                    || (class == "queue_pending"
+                        && queue_pending_attempts >= MAX_QUEUE_PENDING_ATTEMPTS)) =>
+            {
+                let why = if *retry {
+                    format!("after {queue_pending_attempts} queue attempts: {message}")
+                } else {
+                    message.clone()
+                };
+                (
+                    SendState::Failed,
+                    Some(class.clone()),
+                    format!("{GAVE_UP_FOR_NOW}{why}"),
+                    Some(now + MAX_BACKOFF),
+                    ActionOutcome::Failed,
+                )
+            }
             Performed::Failed {
                 class,
                 message,
@@ -638,7 +670,11 @@ impl Executor {
                 ActionOutcome::Failed,
             ),
         };
-        let ledger_reason = if state == SendState::Failed && queue_pending_attempts > 0 {
+        // A merge given up for now restarts its queue count after the cool-down.
+        let ledger_reason = if state == SendState::Failed
+            && queue_pending_attempts > 0
+            && !reason.starts_with(GAVE_UP_FOR_NOW)
+        {
             reason_with_queue_pending_count(&reason, queue_pending_attempts)
         } else {
             reason.clone()

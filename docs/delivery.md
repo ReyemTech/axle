@@ -1461,8 +1461,15 @@ Never as an admin. Each run of heads is requested once; a refusal that can clear
 push (GitHub not reading the PR as ready yet, a draft), or a GitHub that could not be
 reached, is tried again with the engine's backoff (doubling up to an hour) for as long as the
 gates still pass, without a cap on attempts; a retry that finds the merge done records it.
-Any other refusal (forbidden, a merge method or queue GitHub refuses) is not tried again at
-those heads.
+An enqueue the merge queue refuses, with a reason Axle knows as passing ("still processing",
+"was not added") or with no reason it knows, is tried again with that backoff up to three
+times; GitHub's own words go to the server log (`axl: enqueue of … refused: …`). Any other
+refusal (forbidden, a merge method GitHub refuses, a base whose rules require a queue Axle
+cannot use), and the third refused enqueue, give up for now: the Engine page says "gave up for
+now: …" with the next attempt time, auto-merge tries the same heads again after a 30-minute
+cool-down (the queue count starts over), and meanwhile the PR's **Ready to merge** card in
+Needs you offers **Merge** (see [Merging a ready stack](#merging-a-ready-stack)). A push
+decides again on the new head at once.
 
 **Merge queues.** A merge queue takes no custom merge parameters: GitHub fails an async
 request that carries `sha` or `merge_method` with "Custom merge params are not supported when
@@ -1495,10 +1502,14 @@ with the globs that matched and the stack range, and an `auto_merged` or `auto_q
 history event. A refused merge is recorded on the Engine page with its class (`forbidden`
 names the credential). While auto-merge is on, a delivering PR that does not clear a later
 gate gets a quiet note in its task's thread, once per distinct reason. With
-`delivery.pr_labels` live, auto-merge also adds the `auto-merged` label to each PR just before
-it merges or enqueues it, so merged PRs show which ones Axle merged; a PR that leaves the merge
-queue without merging loses it again, and gets the `dequeued` label (see
-[Pull-request labels](#pull-request-labels)).
+`delivery.pr_labels` live, auto-merge also adds the `auto-merged` label to each PR once GitHub
+merged it or put it in the merge queue (not when the request goes: a refused request leaves no
+label), so merged PRs show which ones Axle merged; a PR that leaves the merge queue without
+merging loses it again, and gets the `dequeued` label (see
+[Pull-request labels](#pull-request-labels)). Axle takes a label off only when it carries
+Axle's description, "Managed by Axle (delivery engine).": an `auto-merged` label made by hand
+before Axle made it stays on until you give it that description
+(`gh label edit auto-merged --description "Managed by Axle (delivery engine)."`).
 
 **Out of the queue while threads are open.** While auto-merge is `on` (and nothing pauses
 it), a PR that sits in the merge queue with review threads at or above

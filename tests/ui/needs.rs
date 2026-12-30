@@ -4803,3 +4803,159 @@ async fn ready_to_merge_card_merges_the_ready_bottom_of_the_stack() {
         ["Merging 1 of 2"]
     );
 }
+
+#[tokio::test]
+async fn a_failed_auto_merge_shows_a_ready_to_merge_card() {
+    let app = app_with(|c| {
+        *c = ServerConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("sqlite::memory:".into()),
+            "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+            "AXL_GITHUB_TOKEN" => Some("r0k".into()),
+            "AXL_GITHUB_MERGE_TOKEN" => Some("w0k".into()),
+            _ => None,
+        })
+        .unwrap();
+    })
+    .await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let project = infra.project.clone().unwrap();
+    app.state
+        .delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    for (k, v) in [
+        ("delivery.allow_ui_merge", serde_json::json!(true)),
+        ("delivery.auto_merge", serde_json::json!("on")),
+        (
+            "delivery.auto_merge_tiers",
+            serde_json::json!({"high": ["src/store/**"], "low": ["docs/**"], "default": "high"}),
+        ),
+    ] {
+        axle::service::settings::set(
+            &*app.state.store,
+            app.clock.now(),
+            SettingScope::Project(project.id),
+            k,
+            &v,
+        )
+        .await
+        .unwrap();
+    }
+    let host = axle::delivery::engine::github::github_host(&app.state.config.github.api_url);
+    let t = app.task(&infra, "Docs change", None).await;
+    app.claim(&infra, t.id).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Human,
+            t.id,
+            "https://github.com/acme/platform-infra/pull/1",
+        )
+        .await
+        .unwrap();
+    let head = format!("{:0>40}", 1);
+    app.state
+        .store
+        .update_pr_snapshot(
+            &PrSnapshot {
+                repo: "acme/platform-infra".into(),
+                number: 1,
+                state: PrState::Open,
+                title: "PR 1".into(),
+                head_ref: "f1".into(),
+                head_sha: head.clone(),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: Some("clean".into()),
+                opened_at: None,
+            },
+            app.clock.now(),
+        )
+        .await
+        .unwrap();
+    let key = PrKey {
+        forge: "github".into(),
+        host: host.clone(),
+        repo_path: "acme/platform-infra".into(),
+        number: 1,
+    };
+    let snapshot = merge_snapshot(&host, 1, "f1", "main", "passing", "docs/a.md");
+    app.state
+        .store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &key,
+            head_sha: &head,
+            base_sha: "base",
+            state: "open",
+            draft: false,
+            ci: "passing",
+            merge_state: "clean",
+            patch_hash: None,
+            snapshot: &snapshot,
+            credential: "env:AXL_GITHUB_TOKEN",
+            taken_at: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    app.state
+        .tasks
+        .complete(&infra, t.id, Completion::default())
+        .await
+        .unwrap();
+
+    // Auto-merge takes it: no card.
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert!(
+        select_texts(&page, "[data-need='ready-to-merge']").is_empty(),
+        "auto-merge takes a ready low-risk PR"
+    );
+
+    // Its merge gave up for now at this head: the owner can merge it meanwhile.
+    let reason = format!(
+        "attempt 3 failed: {}after 3 queue attempts: the merge queue refused PR #1; next \
+         attempt at 2026-11-27T09:30:00Z",
+        axle::delivery::engine::execute::GAVE_UP_FOR_NOW
+    );
+    app.state
+        .store
+        .record_engine_action(&EngineActionWrite {
+            key: &key,
+            head_sha: &head,
+            rule: "auto_merge",
+            task_id: Some(t.id.as_uuid()),
+            decision: DecisionKind::Action,
+            action_kind: Some("merge_pr"),
+            idempotency_key: Some("auto_merge:merge:1"),
+            reason: &reason,
+            mode: ActionMode::Live,
+            outcome: ActionOutcome::Failed,
+            error_class: Some("queue_pending"),
+            credential: None,
+            detail: &serde_json::json!({}),
+            source: None,
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    let cards = select_texts(&page, "[data-need='ready-to-merge']");
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    for words in [
+        "auto-merge of PR #1 gave up for now",
+        "the merge queue refused PR #1",
+        "1 of 1 ready",
+        "Merge PR",
+    ] {
+        assert!(cards[0].contains(words), "{words:?} not in {}", cards[0]);
+    }
+}

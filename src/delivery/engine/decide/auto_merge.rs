@@ -6,9 +6,12 @@
 //! run is one GitHub-registered stack (one request on its top PR merges it up to there),
 //! else [`ActionKind::MergePr`] for the bottom alone; the next cleared PR is then merged on
 //! a later pass, once it is the bottom (its head, and so its review, are unchanged). The
-//! action is keyed by the top PR and every head, so each set of heads gets one attempt. With
+//! action is keyed by the top PR and every head, so each set of heads has one send. With
 //! `on`, a delivering PR that does not clear a later gate gets a quiet note in its task's
 //! thread, once per distinct reason ([`ActionKind::NoteAutoMergeBlocked`]).
+//! A send that runs out of tries is not finished for good: the executor keeps it failed for
+//! `execute::MAX_BACKOFF` (its reason starts with `execute::GAVE_UP_FOR_NOW`), and the same
+//! heads are tried again once that cool-down passes, while the rule still decides them.
 //!
 //! **Per-PR gates**, in order; the first that fails is the PR's reason:
 //! 1. `delivery.auto_merge` is not off, `delivery.auto_merge_paused` is off, and the PR

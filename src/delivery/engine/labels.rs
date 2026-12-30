@@ -47,6 +47,10 @@ pub const AUTO_MERGED_MARK_HEAD: &str = "any";
 pub const AUTO_MERGED_PENDING: &str = "pending";
 /// The PR's head the request was for: [`AUTO_MERGED_PENDING`] holds only at that head.
 pub const AUTO_MERGED_HEAD: &str = "head";
+/// False on the mark from the request until GitHub merged or queued the PR (then true): an
+/// unconfirmed request never plans the label, so a refused enqueue leaves none behind. A
+/// mark without the field (written before it existed) keeps the older reading.
+pub const AUTO_MERGED_CONFIRMED: &str = "confirmed";
 
 fn latest_auto_merged(marks: &[EngineMark]) -> Option<&EngineMark> {
     marks
@@ -65,8 +69,9 @@ fn auto_merged_request(marks: &[EngineMark]) -> Option<&serde_json::Value> {
 /// Whether `snapshot` is auto-merge's: its queue entry was made by the request on its
 /// latest [`AUTO_MERGED_MARK_RULE`] mark, the snapshot was read before that request (so
 /// it cannot show the entry yet), or the request is still unanswered
-/// ([`AUTO_MERGED_PENDING`]). A PR out of the queue after it, a definite refusal, or a PR
-/// queued by a human, is not.
+/// ([`AUTO_MERGED_PENDING`]). A PR out of the queue after it, a definite refusal, a request
+/// GitHub has not confirmed ([`AUTO_MERGED_CONFIRMED`] false), or a PR queued by a human, is
+/// not.
 fn auto_merged(snapshot: &PrSnapshot, marks: &[EngineMark]) -> bool {
     let Some(mark) = latest_auto_merged(marks) else {
         return false;
@@ -74,6 +79,14 @@ fn auto_merged(snapshot: &PrSnapshot, marks: &[EngineMark]) -> bool {
     let Some(request) = mark.detail.get(super::decide::auto_merge::REQUESTED_AT) else {
         return false;
     };
+    if mark
+        .detail
+        .get(AUTO_MERGED_CONFIRMED)
+        .and_then(|v| v.as_bool())
+        == Some(false)
+    {
+        return false;
+    }
     let requested = request.as_str().and_then(|t| {
         time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
     });
