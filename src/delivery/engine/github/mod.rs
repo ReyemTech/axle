@@ -521,8 +521,15 @@ impl GithubForge {
         let carried = recorded.filter(|k| {
             let listed = !merged_unlisted || k.files.is_some();
             let has_hunks = known_files_have_hunks(k.files.as_ref());
+            // A list stored before line counts were kept holds 0/0 for every file; read it again.
+            let zero_counts = (open || merged_unlisted)
+                && k.files.as_ref().is_some_and(|l| {
+                    !l.files.is_empty()
+                        && l.files.iter().all(|f| f.additions == 0 && f.deletions == 0)
+                });
             listed
                 && has_hunks
+                && !zero_counts
                 && match (&k.patch_hash, k.patch_failed_at) {
                     (None, Some(failed)) => !open || now - failed < PATCH_RETRY_AFTER,
                     _ => !open || k.files.is_some(),

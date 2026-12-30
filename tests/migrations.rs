@@ -3554,8 +3554,9 @@ async fn delivery_merge_size_backfill_needs_a_read_file_list_postgres() {
 
 const DELIVERY_MERGE_SIZE_UNZERO: i64 = 202612301845;
 
-/// Before the cutoff: (0, 0) with files (the REST list's false zeros), (5, 2) with files,
-/// and (0, 0) with no files; after it, (0, 0) with files. `{scope}` is the scope's id.
+/// (0, 0) with files (the REST list's false zeros), (5, 2) with files, (0, 0) with no
+/// files, and (0, 0) with files merged after the migration's timestamp (an old binary
+/// during the rollout), which is cleared too. `{scope}` is the scope's id.
 const MERGE_UNZERO_SEED: &str = "
     INSERT INTO delivery_merges (scope_id, repo, number, title, merged_at, merged_by_kind,
                                  additions, deletions)
@@ -3576,7 +3577,7 @@ fn merge_unzero_want() -> Vec<UnzeroRow> {
         (1, None, None),
         (2, Some(5), Some(2)),
         (3, Some(0), Some(0)),
-        (4, Some(0), Some(0)),
+        (4, None, None),
     ]
 }
 

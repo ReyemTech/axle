@@ -10,7 +10,7 @@ use axle::clock::TestClock;
 use axle::delivery::engine::forge::{KnownHead, KnownHeads, ListedFiles};
 use axle::delivery::engine::github::{GithubForge, GithubForgeOptions};
 use axle::delivery::engine::merges;
-use axle::delivery::engine::model::{CrState, ForgeKind, ForgeRepo, MergeMethod};
+use axle::delivery::engine::model::{ChangedFile, CrState, ForgeKind, ForgeRepo, MergeMethod};
 use axle::delivery::engine::{Forge, ObserveError};
 use axle::delivery::followups::{FollowUp, FollowupKind};
 use axle::delivery::github::credentials::{
@@ -382,8 +382,9 @@ fn pr_head_on(stub: &GithubStub, n: i64, sha: &str, base: &str) {
     );
 }
 
+/// A changed file counting one added line (a list of only 0/0 files is read again).
 fn file(name: &str, patch: Option<&str>) -> Value {
-    let mut v = json!({"filename": name, "status": "modified"});
+    let mut v = json!({"filename": name, "status": "modified", "additions": 1, "deletions": 0});
     if let Some(p) = patch {
         v["patch"] = json!(p);
     }
@@ -2378,6 +2379,14 @@ async fn a_failed_threads_page_leaves_them_incomplete() {
 
 /// Scripts an open PR 7 whose files list counts its lines, and observes it.
 async fn listed_pr(stub: &GithubStub) -> axle::delivery::engine::model::PrSnapshot {
+    listed_pr_with(stub, KnownHeads::new()).await
+}
+
+/// `listed_pr` with the heads already `known`.
+async fn listed_pr_with(
+    stub: &GithubStub,
+    known: KnownHeads,
+) -> axle::delivery::engine::model::PrSnapshot {
     stub.on(
         "POST",
         "/graphql",
@@ -2398,10 +2407,7 @@ async fn listed_pr(stub: &GithubStub) -> axle::delivery::engine::model::PrSnapsh
     );
     pr_head(stub, 7, "aaa");
     let f = forge(stub, Some("ghp_t"), 4);
-    let mut obs = f
-        .observe_repo(&forge_repo(stub), &KnownHeads::new())
-        .await
-        .unwrap();
+    let mut obs = f.observe_repo(&forge_repo(stub), &known).await.unwrap();
     obs.snapshots.remove(0)
 }
 
@@ -2451,4 +2457,48 @@ async fn merged_listed_pr_records_its_size() {
     let w = m.write(&snap);
     assert_eq!(w.additions, Some(12));
     assert_eq!(w.deletions, Some(3));
+}
+
+/// A stored list from before line counts were kept (every file 0/0) is read again for the
+/// same head and target; one with real counts is carried without a read.
+#[tokio::test]
+async fn zero_count_lists_are_read_again() {
+    let stub = GithubStub::start().await;
+    let open = listed_pr(&stub).await;
+    let known = |files: Vec<ChangedFile>| KnownHead {
+        head_sha: "aaa".into(),
+        target_branch: Some("main".into()),
+        patch_hash: open.change.patch_hash.clone(),
+        patch_failed_at: None,
+        files: Some(ListedFiles {
+            files,
+            complete: true,
+            hunks: open.change.hunks.clone(),
+        }),
+    };
+    let zeroed = open
+        .change
+        .files
+        .iter()
+        .cloned()
+        .map(|f| ChangedFile {
+            additions: 0,
+            deletions: 0,
+            ..f
+        })
+        .collect();
+    let stub = GithubStub::start().await;
+    let refetched = listed_pr_with(&stub, KnownHeads::from([(7, known(zeroed))])).await;
+    assert_eq!(file_gets(&stub), 1);
+    let a = &refetched.change.files[0];
+    assert_eq!((a.additions, a.deletions), (12, 3));
+
+    let stub = GithubStub::start().await;
+    let carried = listed_pr_with(
+        &stub,
+        KnownHeads::from([(7, known(open.change.files.clone()))]),
+    )
+    .await;
+    assert_eq!(file_gets(&stub), 0);
+    assert_eq!(carried.change.files, open.change.files);
 }
