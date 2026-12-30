@@ -3551,3 +3551,167 @@ async fn delivery_merge_size_backfill_needs_a_read_file_list_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+const DELIVERY_MERGE_SIZE_UNZERO: i64 = 202612301845;
+
+/// Before the cutoff: (0, 0) with files (the REST list's false zeros), (5, 2) with files,
+/// and (0, 0) with no files; after it, (0, 0) with files. `{scope}` is the scope's id.
+const MERGE_UNZERO_SEED: &str = "
+    INSERT INTO delivery_merges (scope_id, repo, number, title, merged_at, merged_by_kind,
+                                 additions, deletions)
+    VALUES ('{scope}', 'acme/web', 1, 'feat: a', '2026-12-20T00:00:00.000000Z', 'forge', 0, 0),
+           ('{scope}', 'acme/web', 2, 'feat: b', '2026-12-20T00:00:00.000000Z', 'forge', 5, 2),
+           ('{scope}', 'acme/web', 3, 'feat: c', '2026-12-20T00:00:00.000000Z', 'forge', 0, 0),
+           ('{scope}', 'acme/web', 4, 'feat: d', '2026-12-31T00:00:00.000000Z', 'forge', 0, 0);
+    INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
+    VALUES ('{scope}', 'acme/web', 1, 'src/a.rs', '2026-12-20T00:00:00.000000Z'),
+           ('{scope}', 'acme/web', 2, 'src/a.rs', '2026-12-20T00:00:00.000000Z'),
+           ('{scope}', 'acme/web', 4, 'src/a.rs', '2026-12-31T00:00:00.000000Z');
+";
+
+type UnzeroRow = (i64, Option<i64>, Option<i64>);
+
+fn merge_unzero_want() -> Vec<UnzeroRow> {
+    vec![
+        (1, None, None),
+        (2, Some(5), Some(2)),
+        (3, Some(0), Some(0)),
+        (4, Some(0), Some(0)),
+    ]
+}
+
+/// The unzero migration's own SQL, to run it a second time.
+fn merge_unzero_sql(backend: &str) -> String {
+    let name = versions(&format!("migrations/{backend}"))
+        .remove(&DELIVERY_MERGE_SIZE_UNZERO)
+        .expect("migration exists");
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(backend)
+            .join(name),
+    )
+    .expect("read migration")
+}
+
+const UNZERO_ROWS: &str =
+    "SELECT number, additions, deletions FROM delivery_merges ORDER BY number";
+
+#[tokio::test]
+async fn delivery_merge_size_unzero_sqlite() {
+    let dir = migrations_below("sqlite", DELIVERY_MERGE_SIZE_UNZERO);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("previous migrations")
+        .run(&pool)
+        .await
+        .expect("previous schema");
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("default scope");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        MERGE_UNZERO_SEED.replace("{scope}", &scope),
+    ))
+    .execute(&pool)
+    .await
+    .expect("seed");
+    add_migration(&dir, "sqlite", DELIVERY_MERGE_SIZE_UNZERO);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("unzero migration")
+        .run(&pool)
+        .await
+        .expect("unzero migration applies");
+    let rows: Vec<UnzeroRow> = sqlx::query_as(UNZERO_ROWS)
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+    assert_eq!(rows, merge_unzero_want());
+    let rerun = sqlx::raw_sql(sqlx::AssertSqlSafe(merge_unzero_sql("sqlite")))
+        .execute(&pool)
+        .await
+        .expect("rerun");
+    assert_eq!(rerun.rows_affected(), 0, "a rerun matches nothing");
+    let rows: Vec<UnzeroRow> = sqlx::query_as(UNZERO_ROWS)
+        .fetch_all(&pool)
+        .await
+        .expect("rows");
+    assert_eq!(rows, merge_unzero_want());
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn delivery_merge_size_unzero_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", DELIVERY_MERGE_SIZE_UNZERO);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("previous migrations")
+                .run(&pool)
+                .await
+                .expect("previous schema");
+            let scope: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("default scope");
+            let bind = "SELECT set_config('axl.scope_id', $1, true)";
+            let mut tx = pool.begin().await.expect("seed transaction");
+            sqlx::query(bind)
+                .bind(scope.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("bind scope");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(
+                MERGE_UNZERO_SEED.replace("{scope}", &scope.to_string()),
+            ))
+            .execute(&mut *tx)
+            .await
+            .expect("seed");
+            tx.commit().await.expect("seed commit");
+            add_migration(&dir, "postgres", DELIVERY_MERGE_SIZE_UNZERO);
+            Migrator::new(dir.0.as_path())
+                .await
+                .expect("unzero migration")
+                .run(&pool)
+                .await
+                .expect("unzero migration applies");
+            let read = async || {
+                let mut tx = pool.begin().await.expect("read transaction");
+                sqlx::query(bind)
+                    .bind(scope.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("bind scope");
+                let rows: Vec<UnzeroRow> = sqlx::query_as(UNZERO_ROWS)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect("rows");
+                rows
+            };
+            assert_eq!(read().await, merge_unzero_want());
+            let mut tx = pool.begin().await.expect("rerun transaction");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(merge_unzero_sql("postgres")))
+                .execute(&mut *tx)
+                .await
+                .expect("rerun");
+            tx.commit().await.expect("rerun commit");
+            assert_eq!(read().await, merge_unzero_want());
+        }
+    })
+    .await;
+    pool.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}

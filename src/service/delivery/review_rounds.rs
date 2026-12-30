@@ -629,6 +629,8 @@ mod tests {
             previous_filename: None,
             status: Some("modified".into()),
             patch: Some(patch.into()),
+            additions: 0,
+            deletions: 0,
         };
         let a = [
             file("src/a.rs", "@@ -1,3 +1,4 @@ fn a()\n context\n-old\n+new"),

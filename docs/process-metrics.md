@@ -223,7 +223,9 @@ above 90% of them).
   added plus deleted in the PR's counted files (lockfiles and `CHANGELOG.md` left out, as
   for follow-ups), p50 and p90 per week. Both are recorded with each merge since this
   release, and backfilled from the PR snapshots Axle still holds (30 days); an older merge
-  reads "not recorded" and is left out of the percentiles.
+  reads "not recorded" and is left out of the percentiles. Merges before 2026-12-30
+  18:45 UTC whose file list Axle read while the PR was open (nearly every one) had no line
+  counts captured and recorded zero lines; they now read "not recorded" for size.
 - **Feature cycle time** is, for each feature done in the window, its tree's first claim to
   the feature's done. A feature is a top-level task that is done and has at least one PR on
   itself or any of its subtasks. **Steps per feature** counts its subtasks at any depth

@@ -2375,3 +2375,80 @@ async fn a_failed_threads_page_leaves_them_incomplete() {
     assert_eq!(s.threads.items.len(), 50);
     assert!(!s.threads.complete);
 }
+
+/// Scripts an open PR 7 whose files list counts its lines, and observes it.
+async fn listed_pr(stub: &GithubStub) -> axle::delivery::engine::model::PrSnapshot {
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![page(vec![gql_pr(7, "aaa")], false)],
+    );
+    let counted = |name: &str, add: i64, del: i64| {
+        let mut v = file(name, Some("+x"));
+        v["additions"] = json!(add);
+        v["deletions"] = json!(del);
+        v
+    };
+    stub.get(
+        &files_path(7, 1),
+        vec![StubResponse::ok(json!([
+            counted("src/a.rs", 12, 3),
+            counted("Cargo.lock", 40, 9)
+        ]))],
+    );
+    pr_head(stub, 7, "aaa");
+    let f = forge(stub, Some("ghp_t"), 4);
+    let mut obs = f
+        .observe_repo(&forge_repo(stub), &KnownHeads::new())
+        .await
+        .unwrap();
+    obs.snapshots.remove(0)
+}
+
+#[tokio::test]
+async fn listed_files_keep_their_line_counts() {
+    let stub = GithubStub::start().await;
+    let snap = listed_pr(&stub).await;
+    let a = &snap.change.files[0];
+    assert_eq!(a.path, "src/a.rs");
+    assert_eq!((a.additions, a.deletions), (12, 3));
+}
+
+/// The REST list an open PR was read with carries to its merge, whose record counts its
+/// lines (lockfiles left out).
+#[tokio::test]
+async fn merged_listed_pr_records_its_size() {
+    let stub = GithubStub::start().await;
+    let open = listed_pr(&stub).await;
+    let known = KnownHead {
+        head_sha: "aaa".into(),
+        target_branch: Some("main".into()),
+        patch_hash: open.change.patch_hash.clone(),
+        patch_failed_at: None,
+        files: Some(ListedFiles {
+            files: open.change.files.clone(),
+            complete: open.change.files_complete,
+            hunks: open.change.hunks.clone(),
+        }),
+    };
+    let mut pr = gql_pr(7, "aaa");
+    pr["state"] = json!("MERGED");
+    pr["mergedAt"] = json!("2026-12-09T11:00:00Z");
+    pr["mergeCommit"] = json!({"oid": "ccc", "parents": {"totalCount": 2}});
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![StubResponse::ok(json!({"data": {"repository": {
+            "defaultBranchRef": {"name": "main"}, "pullRequest": pr}}}))],
+    );
+    let f = forge(&stub, Some("ghp_t"), 4);
+    let snap = f
+        .observe_one(&forge_repo(&stub), 7, Some(&known))
+        .await
+        .unwrap()
+        .unwrap();
+    let m = merges::MergeRecord::of(&snap).expect("a merge into main");
+    let w = m.write(&snap);
+    assert_eq!(w.additions, Some(12));
+    assert_eq!(w.deletions, Some(3));
+}

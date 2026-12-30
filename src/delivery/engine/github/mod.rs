@@ -393,8 +393,8 @@ impl GithubForge {
                 names += need;
                 files.push(ChangedFile {
                     path: f.filename,
-                    additions: 0,
-                    deletions: 0,
+                    additions: f.additions,
+                    deletions: f.deletions,
                     change: f.status.unwrap_or_default(),
                     previous_path: f.previous_filename,
                 });
