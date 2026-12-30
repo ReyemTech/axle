@@ -698,3 +698,43 @@ store_matrix!(
         assert_eq!(left[0].body, b"{}".to_vec(), "its body kept");
     }
 );
+
+store_matrix!(renew_extends_only_the_holders_live_lease, |store: Arc<
+    dyn Store,
+>| async move {
+    let renew = |attempts: i64, at: OffsetDateTime| {
+        let store = store.clone();
+        async move {
+            store
+                .renew_webhook_delivery("github", "github.com", "d1", attempts, at)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(
+        store
+            .enqueue_webhook_delivery(&enqueue("d1", b"{}", T0))
+            .await
+            .unwrap()
+    );
+    let first = store.claim_webhook_deliveries(T0, 10).await.unwrap();
+    assert_eq!(first[0].attempts, 1);
+    let beat = T0 + Duration::seconds(90);
+    assert!(!renew(2, beat).await, "not this claim's attempts");
+    assert!(renew(1, beat).await, "the holder renews");
+    assert!(
+        store
+            .claim_webhook_deliveries(T0 + WEBHOOK_LEASE + Duration::seconds(1), 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the renewed lease holds past the original expiry"
+    );
+    // The renewed lease ends at `beat + WEBHOOK_LEASE`; a renew after it never revives it.
+    let lapsed = beat + WEBHOOK_LEASE;
+    assert!(!renew(1, lapsed).await, "a lapsed lease is not revived");
+    let second = store.claim_webhook_deliveries(lapsed, 10).await.unwrap();
+    assert_eq!(second[0].attempts, 2, "another worker takes it over");
+    assert!(settle(&store, &second[0], 2, WebhookSettle::Done, lapsed).await);
+    assert!(!renew(2, lapsed).await, "a settled delivery is not renewed");
+});

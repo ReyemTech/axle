@@ -3869,6 +3869,17 @@ impl Store for SqliteStore {
         SqliteStore::claim_webhook_deliveries(self, now, limit).await
     }
 
+    async fn renew_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::renew_webhook_delivery(self, forge, host, delivery_id, attempts, now).await
+    }
+
     async fn settle_webhook_delivery(
         &self,
         forge: &str,

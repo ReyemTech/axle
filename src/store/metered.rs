@@ -4949,6 +4949,22 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn renew_webhook_delivery(
+        &self,
+        forge: &str,
+        host: &str,
+        delivery_id: &str,
+        attempts: i64,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "renew_webhook_delivery",
+            self.inner
+                .renew_webhook_delivery(forge, host, delivery_id, attempts, now),
+        )
+        .await
+    }
+
     async fn settle_webhook_delivery(
         &self,
         forge: &str,

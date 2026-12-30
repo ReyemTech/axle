@@ -494,7 +494,8 @@ delivery; it runs whenever a GitHub credential is configured (DE 8/8 removed the
 poller). A trigger (a reconcile every `AXL_ENGINE_RECONCILE_SECS` while webhooks are healthy,
 else every `AXL_GITHUB_POLL_SECS`; a webhook, which the request stores on its
 `forge_webhook_deliveries` row and answers at once, and the `webhook-deliveries` job works
-(`forge::drain_webhook_deliveries`: leased claims, retries with backoff); a nudge from the
+(`forge::drain_webhook_deliveries`: leased claims, renewed every 30 s while a delivery runs
+and dropped unsettled once lost, retries with backoff); a nudge from the
 engine handle: **Recheck now**,
 a UI merge) enqueues work in `engine_work`; the observer claims it, reads the forge through
 the `Forge` trait and stores neutral `PrSnapshot`s in `pr_snapshots`. Everything
