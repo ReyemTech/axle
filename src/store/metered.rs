@@ -4645,12 +4645,12 @@ impl Store for MeteredStore {
 
     async fn put_engine_mark_and_enqueue(
         &self,
-        m: &EngineMarkWrite<'_>,
+        marks: &[EngineMarkWrite<'_>],
         w: &NewEngineWork<'_>,
     ) -> StoreResult<()> {
         self.timed(
             "put_engine_mark_and_enqueue",
-            self.inner.put_engine_mark_and_enqueue(m, w),
+            self.inner.put_engine_mark_and_enqueue(marks, w),
         )
         .await
     }

@@ -723,27 +723,41 @@ store_matrix!(
     |store: Arc<dyn Store>| async move {
         let failing = common::pausing_store::PausingStore::new(store);
         let f = fx(failing.clone()).await;
-        let task = f.task(&[(9, "f9", "main", sha('a'), &["docs/a.md"])]).await;
+        let task = f
+            .task(&[
+                (9, "f9", "main", sha('a'), &["docs/a.md"]),
+                (10, "f10", "f9", sha('b'), &["docs/b.md"]),
+            ])
+            .await;
         let device = f.device().await;
         let path = format!("/v1/operator/tasks/{task}/merge");
         let (_, view) = f.call("GET", &path, &device, None).await;
+        assert_eq!(
+            view["total"], 2,
+            "the failure case exercises both PRs: {view}"
+        );
+        assert_eq!(view["ready"], 2, "both PRs should be ready: {view}");
         let body = json!({"request_id": R2, "fingerprint": view["fingerprint"]});
 
         failing.fail_once("put_engine_mark_and_enqueue");
         let (status, failed) = f.call("POST", &path, &device, Some(body.clone())).await;
         assert!(status.is_server_error(), "{status}: {failed}");
-        let key = axle::store::PrKey {
+        let keys = [9, 10].map(|number| axle::store::PrKey {
             forge: "github".into(),
             host: f.host(),
             repo_path: "acme/web".into(),
-            number: 9,
-        };
-        assert!(f.state.store.engine_marks(&key).await.unwrap().is_empty());
+            number,
+        });
+        for key in &keys {
+            assert!(f.state.store.engine_marks(key).await.unwrap().is_empty());
+        }
         assert!(f.state.store.list_engine_work(10).await.unwrap().is_empty());
 
         let (status, accepted) = f.call("POST", &path, &device, Some(body)).await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
-        assert_eq!(f.state.store.engine_marks(&key).await.unwrap().len(), 1);
+        for key in &keys {
+            assert_eq!(f.state.store.engine_marks(key).await.unwrap().len(), 1);
+        }
         let work = f.state.store.list_engine_work(10).await.unwrap();
         assert_eq!(work.len(), 1, "one durable repo item after retry");
         assert_eq!(work[0].key.number, axle::store::REPO_WORK);

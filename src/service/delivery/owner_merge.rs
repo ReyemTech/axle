@@ -892,46 +892,35 @@ impl DeliveryService {
                 .map_err(|e| OwnerMergeError::Delivery(DeliveryError::BadField(e.to_string())))?;
             writes.push((p.key(&self.engine_host), detail));
         }
-        let mut written: Vec<&PrKey> = Vec::new();
-        for (index, (key, detail)) in writes.iter().rev().enumerate() {
-            let result = if index + 1 == writes.len() {
-                let mark = EngineMarkWrite {
-                    key,
-                    head_sha: OWNER_MERGE_HEAD,
-                    rule: OWNER_MERGE_RULE,
-                    detail,
-                    now,
-                };
-                let repo_key = PrKey {
-                    forge: key.forge.clone(),
-                    host: key.host.clone(),
-                    repo_path: key.repo_path.clone(),
-                    number: REPO_WORK,
-                };
-                let work = NewEngineWork {
-                    key: &repo_key,
-                    reason: WorkReason::Nudge,
-                    origin: WorkOrigin::Manual,
-                    origin_detail: None,
-                    not_before: now,
-                    now,
-                };
-                self.store
-                    .put_engine_mark_and_enqueue(&mark, &work)
-                    .await
-                    .map_err(DeliveryError::from)
-            } else {
-                self.put_owner_mark(key, detail).await
-            };
-            if let Err(e) = result {
-                let withdrawn = serde_json::json!({ "intent": null, "at": at });
-                for k in written {
-                    let _ = self.put_owner_mark(k, &withdrawn).await;
-                }
-                return Err(e.into());
-            }
-            written.push(key);
-        }
+        let marks: Vec<_> = writes
+            .iter()
+            .map(|(key, detail)| EngineMarkWrite {
+                key,
+                head_sha: OWNER_MERGE_HEAD,
+                rule: OWNER_MERGE_RULE,
+                detail,
+                now,
+            })
+            .collect();
+        let first = marks.first().ok_or(OwnerMergeError::NoStack)?;
+        let repo_key = PrKey {
+            forge: first.key.forge.clone(),
+            host: first.key.host.clone(),
+            repo_path: first.key.repo_path.clone(),
+            number: REPO_WORK,
+        };
+        let work = NewEngineWork {
+            key: &repo_key,
+            reason: WorkReason::Nudge,
+            origin: WorkOrigin::Manual,
+            origin_detail: None,
+            not_before: now,
+            now,
+        };
+        self.store
+            .put_engine_mark_and_enqueue(&marks, &work)
+            .await
+            .map_err(DeliveryError::from)?;
         if let Some(events) = &self.events {
             events
                 .emit(crate::events::Event::EngineNudge {

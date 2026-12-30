@@ -3104,10 +3104,10 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<Vec<EngineAction>>;
     /// Stores a mark; `false` when (PR, head, rule) has one already (it is kept).
     async fn put_engine_mark(&self, m: &EngineMarkWrite<'_>) -> StoreResult<bool>;
-    /// Writes an engine mark and queues its repository work in the same transaction.
+    /// Writes all engine marks and queues their repository work in the same transaction.
     async fn put_engine_mark_and_enqueue(
         &self,
-        m: &EngineMarkWrite<'_>,
+        marks: &[EngineMarkWrite<'_>],
         w: &NewEngineWork<'_>,
     ) -> StoreResult<()>;
     /// `put_engine_mark`, only while the PR holds fewer than `cap` round marks (head

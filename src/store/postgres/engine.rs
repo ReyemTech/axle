@@ -1129,28 +1129,30 @@ impl PostgresStore {
 
     pub(super) async fn put_engine_mark_and_enqueue(
         &self,
-        m: &EngineMarkWrite<'_>,
+        marks: &[EngineMarkWrite<'_>],
         w: &NewEngineWork<'_>,
     ) -> StoreResult<()> {
         let mut tx = begin(&self.db).await?;
-        sqlx::query(
-            "INSERT INTO engine_marks
-                 (id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule)
-             DO UPDATE SET detail = excluded.detail",
-        )
-        .bind(Uuid::now_v7())
-        .bind(&m.key.forge)
-        .bind(&m.key.host)
-        .bind(&m.key.repo_path)
-        .bind(m.key.number)
-        .bind(m.head_sha)
-        .bind(m.rule)
-        .bind(m.detail)
-        .bind(m.now)
-        .execute(&mut *tx)
-        .await?;
+        for m in marks {
+            sqlx::query(
+                "INSERT INTO engine_marks
+                     (id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule)
+                 DO UPDATE SET detail = excluded.detail",
+            )
+            .bind(Uuid::now_v7())
+            .bind(&m.key.forge)
+            .bind(&m.key.host)
+            .bind(&m.key.repo_path)
+            .bind(m.key.number)
+            .bind(m.head_sha)
+            .bind(m.rule)
+            .bind(m.detail)
+            .bind(m.now)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(concat!(
             "INSERT INTO engine_work
                  (id, forge, host, repo_path, number, reason, priority, origin, origin_detail,

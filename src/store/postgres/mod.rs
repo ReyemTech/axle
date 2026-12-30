@@ -3367,10 +3367,10 @@ impl Store for PostgresStore {
 
     async fn put_engine_mark_and_enqueue(
         &self,
-        m: &super::EngineMarkWrite<'_>,
+        marks: &[super::EngineMarkWrite<'_>],
         w: &super::NewEngineWork<'_>,
     ) -> StoreResult<()> {
-        PostgresStore::put_engine_mark_and_enqueue(self, m, w).await
+        PostgresStore::put_engine_mark_and_enqueue(self, marks, w).await
     }
 
     async fn put_engine_mark_capped(

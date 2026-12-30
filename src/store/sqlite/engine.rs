@@ -1181,30 +1181,32 @@ impl SqliteStore {
 
     pub(super) async fn put_engine_mark_and_enqueue(
         &self,
-        m: &EngineMarkWrite<'_>,
+        marks: &[EngineMarkWrite<'_>],
         w: &NewEngineWork<'_>,
     ) -> StoreResult<()> {
         let in_scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        sqlx::query(
-            "INSERT INTO engine_marks
-                 (scope_id, id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule)
-             DO UPDATE SET detail = excluded.detail",
-        )
-        .bind(in_scope)
-        .bind(Uuid::now_v7().to_string())
-        .bind(&m.key.forge)
-        .bind(&m.key.host)
-        .bind(&m.key.repo_path)
-        .bind(m.key.number)
-        .bind(m.head_sha)
-        .bind(m.rule)
-        .bind(m.detail.to_string())
-        .bind(ts::enc(m.now))
-        .execute(&mut *tx)
-        .await?;
+        for m in marks {
+            sqlx::query(
+                "INSERT INTO engine_marks
+                     (scope_id, id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (scope_id, forge, host, repo_path, number, head_sha, rule)
+                 DO UPDATE SET detail = excluded.detail",
+            )
+            .bind(in_scope)
+            .bind(Uuid::now_v7().to_string())
+            .bind(&m.key.forge)
+            .bind(&m.key.host)
+            .bind(&m.key.repo_path)
+            .bind(m.key.number)
+            .bind(m.head_sha)
+            .bind(m.rule)
+            .bind(m.detail.to_string())
+            .bind(ts::enc(m.now))
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query(concat!(
             "INSERT INTO engine_work
                  (scope_id, id, forge, host, repo_path, number, reason, priority, origin,
