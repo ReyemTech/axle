@@ -1,0 +1,16 @@
+# .axle/specs/axl-0984c371.toml: Webhook worker heartbeats the delivery lease
+
+[[spec]]
+name = "renew-extends-only-holders-live-lease"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_webhooks::renew_extends_only_the_holders_live_lease/)'"
+expect = "fail"
+
+[[spec]]
+name = "slow-delivery-keeps-its-lease"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_forge_webhook::a_slow_delivery_keeps_its_lease/)'"
+expect = "fail"
+
+[[spec]]
+name = "lost-lease-stops-the-worker"
+run = "cargo nextest run --features pg-tests -E 'test(/^http_forge_webhook::a_lost_lease_stops_the_worker/)'"
+expect = "fail"
