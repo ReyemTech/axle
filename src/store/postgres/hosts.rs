@@ -440,12 +440,15 @@ async fn ack_own_mail(
             "INSERT INTO message_recipients
                  (message_id, recipient_agent_id, delivered_at, read_at, acked_at)
              SELECT m.id, $1::uuid, $3, $3, $3 FROM ",
-            pending_messages!(),
+            pending_messages!("$4"),
             " AND m.from_agent_id = $2 ON CONFLICT ON CONSTRAINT message_recipients_unique DO NOTHING"
         ))
         .bind(target)
         .bind(sender)
         .bind(now)
+        // Watermark 0: an own post behind the watermark still needs its receipt, or it
+        // comes back unread once the watermark resets (an archive import starts at 0).
+        .bind(0i64)
         .execute(&mut *c)
         .await?;
     }

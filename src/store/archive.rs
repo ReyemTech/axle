@@ -165,8 +165,9 @@ pub const TABLES: &[TableSpec] = &[
         "id" => Uuid, "host" => Text, "token_id" => Uuid, "renamed_to" => Text,
         "agents" => Int, "projects" => Int, "released_at" => Ts,
     ]),
+    // `task_mail_seq` is a scan bound, not data: an imported agent starts at 0 (reads all).
     export!("agents", key: ["id"], order: "created_at, id", deferred: ["merged_into"],
-        identity: None, columns: [
+        identity: None, generated: ["task_mail_seq"], columns: [
         "id" => Uuid, "project_id" => Uuid, "host" => Text, "harness" => Text,
         "created_at" => Ts, "merged_into" => Uuid, "capabilities_json" => Json,
         "models" => Json, "models_at" => Ts,

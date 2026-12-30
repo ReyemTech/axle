@@ -339,6 +339,9 @@ async fn migration_keeps_earlier_columns_sqlite() {
     before.push("project_activity_tasks_updated".to_string());
     // Standing jobs index the tasks that name a job.
     before.push("tasks_standing_job".to_string());
+    // The task-mail watermark's pending scan reads live tasks by owner and by creator.
+    before.push("tasks_live_creator_agent".to_string());
+    before.push("tasks_live_owner_agent".to_string());
     before.sort();
     assert_eq!(indexes, before, "the rebuild keeps every index on tasks");
     // Every index on `tasks` after 0011 (plus the primary key's), and the new one.
@@ -350,6 +353,8 @@ async fn migration_keeps_earlier_columns_sqlite() {
             "sqlite_autoindex_tasks_1",
             "tasks_delivery",
             "tasks_done",
+            "tasks_live_creator_agent",
+            "tasks_live_owner_agent",
             "tasks_owner_session",
             "tasks_parent",
             "tasks_project_status",

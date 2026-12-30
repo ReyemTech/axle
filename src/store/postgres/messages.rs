@@ -15,7 +15,7 @@ use crate::store::{
 };
 
 use super::PostgresStore;
-use super::common::{begin, insert_message, materialize_for, opt_id, parse_text};
+use super::common::{begin, insert_message, materialize_for, opt_id, parse_text, task_mail_seq};
 use super::scoped_pool::ScopedPool;
 
 /// Message columns (alias `m`) as a literal, so queries stay static SQL.
@@ -690,19 +690,22 @@ impl PostgresStore {
             return Ok(n as u64);
         }
         let (agent, session) = recipient_binds(to);
+        let mut conn = self.db.read().await?;
+        let watermark = task_mail_seq(&mut conn, agent).await?;
         let n: i64 = sqlx::query_scalar(concat!(
             "SELECT (SELECT COUNT(*) FROM message_recipients r
                      JOIN messages m ON m.id = r.message_id
                      WHERE r.acked_at IS NULL AND ",
             inbox_rows!(),
             " AND ($3::text IS NULL OR m.importance = $3)) + (SELECT COUNT(*) FROM ",
-            pending_messages!(),
+            pending_messages!("$4"),
             " AND ($3::text IS NULL OR m.importance = $3))"
         ))
         .bind(agent)
         .bind(session)
         .bind(importance.map(|i| i.as_str()))
-        .fetch_one(&mut *self.db.read().await?)
+        .bind(watermark)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(n as u64)
     }

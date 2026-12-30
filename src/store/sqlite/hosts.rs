@@ -507,7 +507,9 @@ async fn ack_own_mail(
                  (scope_id, message_id, recipient_agent_id, delivered_at, read_at, acked_at)
              SELECT m.scope_id, m.id, ?2, ?4, ?4, ?4 FROM messages m
               WHERE m.scope_id = ?1 AND m.from_agent_id = ?3 AND ",
-            pending_messages!(),
+            // Unbounded: an own post behind the watermark still needs its receipt, or it
+            // comes back unread once the watermark resets (an archive import starts at 0).
+            pending_messages!(unbounded),
             " ON CONFLICT DO NOTHING"
         ))
         .bind(in_scope)
