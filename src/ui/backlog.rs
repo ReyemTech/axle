@@ -524,9 +524,18 @@ fn back(raw: &str, id: TaskId) -> String {
 }
 
 fn is_backlog_link(raw: &str) -> bool {
-    raw.starts_with("/ui/backlog")
+    raw.strip_prefix("/ui/backlog")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['?', '/']))
         && !raw.contains("//")
         && raw.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[test]
+fn a_return_link_stays_on_the_backlog() {
+    assert!(is_backlog_link("/ui/backlog?project="));
+    assert!(is_backlog_link("/ui/backlog"));
+    assert!(!is_backlog_link("/ui/backlogevil"));
+    assert!(!is_backlog_link("/ui/backlog//evil.example"));
 }
 
 #[derive(Deserialize, Default)]
