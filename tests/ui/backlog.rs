@@ -568,6 +568,21 @@ async fn bulk_rows_carry_a_checkbox_and_the_bar() {
     );
 }
 
+/// Every row of a bulk list puts a cell in the 10px first column, so the title, short id
+/// and note sit in the wide second one (else the title wraps one letter per line).
+fn assert_bulk_rows_have_a_first_cell(page: &Page, list: &str) {
+    let rows = page
+        .html()
+        .select(&Selector::parse(&format!("{list} > li.child")).unwrap())
+        .count();
+    assert!(rows > 0, "{list} has no rows");
+    let first = page.attrs(&format!("{list} > li.child > :first-child"), "class");
+    assert_eq!(first, vec!["child-gap"; rows], "{list}");
+    // Only `.child-owner` is pinned to column 2; a loose short id would wrap into column 1.
+    let loose = page.attrs(&format!("{list} > li.child > .short-id"), "class");
+    assert!(loose.is_empty(), "{list}: short id outside .child-owner");
+}
+
 #[tokio::test]
 async fn bulk_review_changes_nothing_and_names_each_task() {
     let app = app().await;
@@ -617,6 +632,8 @@ async fn bulk_review_changes_nothing_and_names_each_task() {
         ["Request 1 plan"]
     );
     assert_eq!(states(&app, &ids).await, before, "a review changes nothing");
+    assert_bulk_rows_have_a_first_cell(&page, "[data-bulk-acts]");
+    assert_bulk_rows_have_a_first_cell(&page, "[data-bulk-skipped]");
 }
 
 #[tokio::test]
@@ -670,6 +687,7 @@ async fn bulk_start_reports_each_task() {
     assert!(outcomes[3].starts_with("Skipped: "), "{outcomes:?}");
     assert_eq!(outcomes[4], "Skipped: Task not found");
     assert_eq!(select_texts(&page, "#bulk-title"), ["3 started, 2 skipped"]);
+    assert_bulk_rows_have_a_first_cell(&page, "[data-bulk-results]");
     let t = task_of(&app, t.id).await;
     assert!(t.status == TaskStatus::Open && t.sanctioned && t.requires_plan);
     assert_eq!(task_of(&app, p.id).await.status, TaskStatus::Backlog);
