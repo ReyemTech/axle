@@ -2264,7 +2264,8 @@ makes on it, and ticks it only when the extension recorded a tick for it at the 
 head. The extension posts the `axle.pr_checklist_item` action to
 [`POST /v1/engine/actions`](http-api.md#delivery-engine-v1engine) with `params` `{"item": "<id>", "extension":
 "<name>", "ticked": true}` (`ticked` defaults to true; `false` unticks) and the PR's `repo`,
-`pr` and `head_sha`. Axle records it in the `pr_checklist_item:<id>` mark at that head and
+`pr` and `head_sha`. A tick for an item the PR's project does not configure with that
+extension's `check` fails (`invalid_params`) and records nothing. Otherwise Axle records it in the `pr_checklist_item:<id>` mark at that head and
 rereads the PR, so the next write shows it. A push unticks the item until the extension ticks
 it again at the new head, so such an item cannot also set `reset_on_push`. Any caller with
 the human role can post a tick under any extension name: the name says which extension the

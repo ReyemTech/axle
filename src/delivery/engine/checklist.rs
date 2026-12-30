@@ -203,6 +203,46 @@ fn extension_name_ok(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'))
 }
 
+/// Whether a project whose task the rule pass decides this PR for (in flight, or settled
+/// within `SETTLED_FOLLOW`) configures `item` with `check = "extension:<extension>"` in its
+/// effective `delivery.pr_checklist_items`, the settings the rule renders from.
+async fn configured(
+    store: &dyn Store,
+    key: &crate::store::PrKey,
+    item: &str,
+    extension: &str,
+    now: time::OffsetDateTime,
+) -> crate::store::StoreResult<bool> {
+    let mut rows = store.delivery_in_flight().await?;
+    rows.extend(
+        store
+            .delivery_settled(now - super::compare::SETTLED_FOLLOW)
+            .await?,
+    );
+    let check = format!("extension:{extension}");
+    let mut seen = Vec::new();
+    for f in rows.iter().filter(|f| {
+        f.pr.number == Some(key.number) && f.pr.repo.eq_ignore_ascii_case(&key.repo_path)
+    }) {
+        if seen.contains(&f.task.project_id) {
+            continue;
+        }
+        seen.push(f.task.project_id);
+        let settings =
+            crate::service::settings::effective_with_presets(store, Some(f.task.project_id))
+                .await?;
+        let items: Vec<ExtraItem> =
+            serde_json::from_value(settings.pr_checklist_items()).unwrap_or_default();
+        if items
+            .iter()
+            .any(|i| i.id == item && i.check.as_deref() == Some(check.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[async_trait::async_trait]
 impl ActionHandler for PrChecklistItemHandler {
     fn kind(&self) -> &str {
@@ -236,6 +276,21 @@ impl ActionHandler for PrChecklistItemHandler {
             },
         };
         let now = self.clock.now();
+        match configured(&*self.store, target.key, item, extension, now).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return HandlerOutcome::Failed {
+                    class: "invalid_params".into(),
+                    message: format!("no checklist item {item} checked by extension {extension}"),
+                };
+            }
+            Err(e) => {
+                return HandlerOutcome::Failed {
+                    class: "store".into(),
+                    message: e.to_string(),
+                };
+            }
+        }
         let rule = format!("{ITEM_RULE_PREFIX}{item}");
         let detail = serde_json::json!({"extension": extension, "ticked": ticked});
         let mark = EngineMarkWrite {
