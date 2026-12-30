@@ -554,6 +554,7 @@ Every other argument goes to `claude` unchanged. Exits with Claude Code's exit c
 axl account add <claude|codex> <name> [-- <login args…>]
 axl account list
 axl account default <claude|codex> <name|default>
+axl account auto-switch on|off
 axl account remove <claude|codex> <name> --yes
 ```
 
@@ -582,6 +583,23 @@ Claude plan. Each named account is a config dir of its own,
   to the harness's normal login), in `~/.axl/accounts.toml`.
 - **`remove`** runs the harness's own sign-out on the account (so a keychain entry goes too),
   then deletes its dir; the links go, the shared files they point to stay.
+
+- **`list`** also shows each account's last limit reading on this machine and whether
+  auto-switch is on.
+
+**Auto-switch (opt-in, off by default).** With `axl account auto-switch on`, a fresh `axl
+claude` or `axl codex` without `--account` whose default account is at a limit starts on
+another account instead, and says so in one line on stderr. "At a limit" means the account's
+last 5-hour or weekly reading on this machine is at 95% or more and its reset has not passed.
+The other account must be signed in and have a reading with room: the normal login first,
+then the named ones by name. When none has, the default is kept. It never moves a resume (`--resume`, `-r`,
+`--continue`, `-c` for Claude Code; `resume`, `fork` for Codex) or a launch with `--account`,
+and never switches a running session. The readings are left in
+`~/.axl/accounts/<harness>/.<name>.limits.json` by the statusline reader (Claude Code, `axl
+install --statusline`) and the Codex bridge, while the harness has named accounts. Turning it
+on prints a warning: rotating subscriptions to get past usage limits may break the provider's
+terms (OpenAI's business terms ban configuring the service to avoid usage limits; Anthropic's
+plan limits assume ordinary, individual use). It is off unless you turn it on.
 
 **Limit readings per account.** While a harness has no named accounts its readings go
 under the hashed account id as before. Once it has one, every account of it, the normal
@@ -1895,7 +1913,8 @@ whose usage and task writes wait for it.
 | `~/.axl/tokens/<name>` | This machine's token for the named server `<name>` (`axl server add`), mode 0600. |
 | `~/.axl/projects.toml` | Repositories bound to a server and scope (`axl scope bind`). |
 | `~/.axl/accounts/<harness>/<name>/` | A named [account](#axl-account)'s harness config dir (0700): its own login and sessions, plus links to the shared config. |
-| `~/.axl/accounts.toml` | The default account per harness (`axl account default`). |
+| `~/.axl/accounts.toml` | The default account per harness (`axl account default`) and `auto_switch` (`axl account auto-switch`). |
+| `~/.axl/accounts/<harness>/.<name>.limits.json` | An account's last limit reading on this machine (0600), for `axl account list` and auto-switch. |
 | `~/.axl/install-manifest.json` | What `axl install` changed, for `axl uninstall`. |
 | `~/.axl/sessions/<pid>.json` | The bridge's session, for the hooks to find. `<pid>.seen` lists messages the hooks already surfaced; `<pid>.<session>.nudged` marks the one-time "working without an axle task" reminder as given, and `<pid>.<session>.leases` caches "holds a task" for 5 minutes. In a Claude Agent SDK host, `<pid>.rewake.json` records the asyncRewake gate, `<pid>.rewake.waiter` the newest waiter, `<pid>.rewake.wake` a wake handed to it, `<pid>.rewoken` the messages it woke the session for, and `<pid>.<session>.asked` the last pre-question deny. `<pid>.watch_cursor` is the newest mail an `axl watch` accounted for. `<bridge-pid>.resume.json` (named for the bridge's own pid) lives only for the moment a bridge [switches to a new `axl` in place](#the-bridge-switches-to-a-new-axl-in-place). The bridge removes them with the session file; each bridge also removes, at start, the `<pid>.*` files of harness processes that are no longer running (a harness killed before its bridge could clean up). Files of a live pid are never touched. |
 | `<file>.axl-backup-<UTC timestamp>` | A copy of a harness file from before it was edited. |

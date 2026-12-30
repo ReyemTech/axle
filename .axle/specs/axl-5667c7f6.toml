@@ -13,7 +13,6 @@ run = "cargo test --test client statusline::named_account_reading_uses_its_own_a
 [[spec]]
 name = "auto-switch-off-by-default-fresh-only"
 run = "cargo test --test cli cli_accounts::auto_switch_is_off_by_default_and_only_picks_at_a_fresh_launch"
-expect = "fail"
 
 [[spec]]
 name = "two-named-accounts-stay-apart"

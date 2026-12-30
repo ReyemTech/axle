@@ -238,7 +238,16 @@ fn account_env(args: &[String]) -> Result<(Vec<String>, AccountEnv), String> {
         return Ok((rest, Vec::new()));
     };
     let h = crate::accounts::Harness::Codex;
-    let account = crate::accounts::choose(&home, h, flag.as_deref())?;
+    let (account, note) = crate::accounts::choose_launch(
+        &home,
+        h,
+        flag.as_deref(),
+        is_resume(&rest) || first_positional(&rest) == Some("fork"),
+        time::OffsetDateTime::now_utc(),
+    )?;
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
     if let Some(name) = &account {
         crate::accounts::create(&home, h, name)?;
     }

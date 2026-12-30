@@ -921,6 +921,16 @@ impl WakeAdapter for CodexAdapter {
         if windows.is_empty() && stop.is_none() {
             return None;
         }
+        let name = self
+            .account
+            .clone()
+            .or_else(|| crate::accounts::session_account(&self.home, self.harness_pid));
+        crate::accounts::record_reading(
+            &self.home,
+            crate::accounts::Harness::Codex,
+            name.as_deref(),
+            &windows,
+        );
         let observed = st
             .observed_at?
             .format(&time::format_description::well_known::Rfc3339)
