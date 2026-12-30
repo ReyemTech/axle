@@ -1196,7 +1196,7 @@ impl GithubClient {
         Err(classify(resp.status(), resp.headers(), self.clock.now()))
     }
 
-    /// A PR's full body (`GET /pulls/N`, fresh, with the write credential): the snapshot
+    /// A PR's full body (`GET /pulls/N`, fresh, with the read credential): the snapshot
     /// keeps only its first `BODY_MAX` characters. `None` for an empty body.
     pub async fn pr_body(&self, repo: &RepoRef, number: i64) -> Result<Option<String>, GhError> {
         #[derive(serde::Deserialize)]
@@ -1207,7 +1207,7 @@ impl GithubClient {
             return Err(GhError::NotFound);
         }
         match self
-            .get_fresh_for_merge::<WireBody>(repo, &format!("/pulls/{number}"))
+            .get_fresh::<WireBody>(repo, &format!("/pulls/{number}"))
             .await?
         {
             Fetched::Fresh { body, .. } => Ok(body.body),
