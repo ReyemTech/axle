@@ -32,4 +32,3 @@ run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::ci_
 [[spec]]
 name = "extra-item-tick-survives-rerender"
 run = "cargo nextest run --features pg-tests -E 'test(/^engine_pr_checklist::extra_item_ticks_survive_rerender/)'"
-expect = "fail"
