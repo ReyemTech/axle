@@ -155,10 +155,22 @@ impl TaskService {
             .into_iter()
             .map(|t| (t.id, t))
             .collect();
+        // How many tasks wait on each open one: the Queue puts those others wait on first in
+        // their priority, so the order must too.
+        let open: Vec<TaskId> = found
+            .values()
+            .filter(|t| t.status == TaskStatus::Open)
+            .map(|t| t.id)
+            .collect();
+        let waits: HashMap<TaskId, u32> = if open.is_empty() {
+            HashMap::new()
+        } else {
+            self.store.autonomy_unblocks(&open).await?.into_iter().collect()
+        };
         let mut per_group: HashMap<Group, usize> = HashMap::new();
         let mut entries = Vec::with_capacity(items.len());
         // The Queue orders by priority before rank: its list goes highest priority first.
-        let mut queue_floor: Option<Priority> = None;
+        let mut queue_floor: Option<(Priority, u32)> = None;
         for i in items {
             let Some(t) = found.get(&i.id).filter(|t| t.project_id == task.project_id) else {
                 return bad(format!("task {} is not a task of this project", i.id));
@@ -185,14 +197,23 @@ impl TaskService {
             }
             if group == Group::Queue {
                 let tier = i.priority.unwrap_or(t.priority);
-                if queue_floor.is_some_and(|f| tier.rank() > f.rank()) {
+                let unblocks = waits.get(&i.id).copied().unwrap_or(0);
+                if queue_floor.is_some_and(|(f, _)| tier.rank() > f.rank()) {
                     return bad(format!(
                         "task {}: the Queue orders by priority first, so list open tasks \
                          highest priority first",
                         i.id
                     ));
                 }
-                queue_floor = Some(tier);
+                if queue_floor.is_some_and(|(f, n)| tier == f && unblocks > n) {
+                    return bad(format!(
+                        "task {}: {unblocks} tasks wait on it, and the Queue puts the tasks \
+                         others wait on first in their priority, so list it above those fewer \
+                         tasks wait on",
+                        i.id
+                    ));
+                }
+                queue_floor = Some((tier, unblocks));
             }
             entries.push(OrderEntry {
                 id: i.id,
@@ -224,140 +245,129 @@ impl TaskService {
             .and_then(|e| rank::order_of(&e)))
     }
 
-    /// The recovery for an approved order that was not applied (the server stopped or a store
-    /// call failed right after the approval committed): before `task` completes, an approved
-    /// plan with an order and no `order_applied` event is applied now. One indexed read for a
-    /// task with an approved plan (its newest plan is the approved one: a claimed task's
-    /// later proposals are spec changes), a second only when that plan has an order.
+    /// The target state of approving `order`, computed once from the groups as they are now
+    /// (`order_target`). Recorded in the `plan_approved` payload, so applying it, and
+    /// applying it again, writes the same absolute values.
+    pub(super) async fn order_target(
+        &self,
+        project: ProjectId,
+        plan: MessageId,
+        order: &[OrderEntry],
+    ) -> Result<OrderTarget, TaskError> {
+        let groups = rank::groups(&*self.store, project).await?;
+        Ok(order_target(plan, order, &groups))
+    }
+
+    /// The recovery for an approved order that was not fully applied (the server stopped or
+    /// a store call failed after the approval committed): before `task` completes, an
+    /// approved plan whose target has no `order_applied` event is applied now. Applying is
+    /// idempotent, so a partial first attempt converges. One indexed read for a task with an
+    /// approved plan, a second only when that approval carries an order.
     pub(super) async fn apply_pending_order(&self, task: &Task) -> Result<(), TaskError> {
         if task.plan_state != PlanState::Approved {
             return Ok(());
         }
-        let Some(submitted) = self
+        let Some(target) = self
             .store
-            .latest_task_events(&[task.id], TaskEventKind::PlanSubmitted)
+            .latest_task_events(&[task.id], TaskEventKind::PlanApproved)
             .await?
             .into_iter()
             .next()
+            .and_then(|e| serde_json::from_value::<OrderTarget>(e.payload?).ok())
         else {
             return Ok(());
         };
-        let Some(order) = rank::order_of(&submitted) else {
-            return Ok(());
-        };
-        let plan = submitted
-            .payload
-            .as_ref()
-            .and_then(|p| serde_json::from_value::<MessageId>(p.get("plan")?.clone()).ok());
-        if let Some(plan) = plan
-            && self
-                .store
-                .latest_task_events(&[task.id], TaskEventKind::OrderApplied)
-                .await?
-                .is_empty()
+        if self
+            .store
+            .latest_task_events(&[task.id], TaskEventKind::OrderApplied)
+            .await?
+            .is_empty()
         {
-            self.apply_order(task, plan, &order).await?;
+            self.apply_target(task, &target).await?;
         }
         Ok(())
     }
 
-    /// Applies the approved `order` of `carrier`'s plan `plan`. Tasks that left their group
-    /// or were made urgent since are skipped. Each changed tier is set as the human (one
-    /// `priority_changed` each); then each group is ranked afresh with `rank::spread` keys:
-    /// the named tasks first, in the order's order, then the group's other tasks in their
-    /// present order. A group whose ranks moved underneath is read again, up to
-    /// `APPLY_TRIES` times, else its tasks are skipped. One `order_applied` event on the
-    /// carrier records the before and after of each task and the skipped ids. Never touches
-    /// ids, created_at or threads.
-    pub(super) async fn apply_order(
+    /// Applies an approved order's `target`. Each task still in its group (and not made
+    /// urgent since) gets its target priority, set as the human in a write guarded on its
+    /// group's status and on it not being urgent (one `priority_changed` each, none when it
+    /// already has it), then its target rank. Every value is absolute, so applying the same
+    /// target again changes nothing more. Ranks are written per group in one guarded write,
+    /// read again up to `APPLY_TRIES` times when they moved underneath. Only once every write
+    /// succeeded does one `order_applied` event on `carrier` record each named task's before
+    /// and after and the skipped ids; an error before it leaves the order to be applied again
+    /// (`apply_pending_order`). Never touches ids, created_at or threads.
+    pub(super) async fn apply_target(
         &self,
         carrier: &Task,
-        plan: MessageId,
-        order: &[OrderEntry],
+        target: &OrderTarget,
     ) -> Result<(), TaskError> {
-        let ids: Vec<TaskId> = order.iter().map(|e| e.id).collect();
-        let before: HashMap<TaskId, Task> = self
-            .store
-            .get_tasks(&ids)
-            .await?
-            .into_iter()
-            .map(|t| (t.id, t))
-            .collect();
-        let mut skipped: Vec<TaskId> = Vec::new();
-        let mut live: Vec<&OrderEntry> = Vec::new();
-        for e in order {
-            match before.get(&e.id) {
-                Some(t) if !rank::moved(e, t) => live.push(e),
-                _ => skipped.push(e.id),
-            }
-        }
-        for e in &live {
-            if let Some(p) = e.priority
-                && before[&e.id].priority != p
-                && let Err(err) = self.set_priority(Caller::Human, e.id, p).await
+        let ids: Vec<TaskId> = target.tasks.iter().map(|t| t.id).collect();
+        let by_id =
+            |list: Vec<Task>| -> HashMap<TaskId, Task> { list.into_iter().map(|t| (t.id, t)).collect() };
+        let live = |now: &HashMap<TaskId, Task>, t: &TargetTask| {
+            now.get(&t.id).is_some_and(|n| !t.moved(n))
+        };
+        let before = by_id(self.store.get_tasks(&ids).await?);
+        // Tasks whose guarded priority write found them moved: skipped, not ranked.
+        let mut refused: HashSet<TaskId> = HashSet::new();
+        for t in &target.tasks {
+            if let Some(p) = t.priority
+                && live(&before, t)
+                && before[&t.id].priority != p
+                && !self
+                    .set_priority_in(t.id, p, t.group.status())
+                    .await?
             {
-                eprintln!("axl: order: priority of task {} not applied: {err}", e.id);
+                refused.insert(t.id);
             }
         }
         for group in [Group::Queue, Group::Backlog] {
-            let named: Vec<TaskId> = live
-                .iter()
-                .filter(|e| e.group == group)
-                .map(|e| e.id)
-                .collect();
-            if named.is_empty() {
-                continue;
-            }
             let mut done = false;
             for _ in 0..APPLY_TRIES {
-                let current = rank::groups(&*self.store, carrier.project_id)
-                    .await?
-                    .into_iter()
-                    .find(|(g, _)| *g == group)
-                    .map(|(_, tasks)| tasks)
-                    .unwrap_or_default();
-                let mut list: Vec<&Task> = named
+                let now = by_id(self.store.get_tasks(&ids).await?);
+                let mine: Vec<&TargetTask> = target
+                    .tasks
                     .iter()
-                    .filter_map(|id| current.iter().find(|t| t.id == *id))
+                    .filter(|t| t.group == group && !refused.contains(&t.id) && live(&now, t))
                     .collect();
-                list.extend(current.iter().filter(|t| !named.contains(&t.id)));
-                let keys = rank::spread(list.len());
-                let writes: Vec<RankWrite> = list
-                    .iter()
-                    .zip(keys)
-                    .map(|(t, k)| (t.id, Some(k)))
-                    .collect();
-                let expect: Vec<RankWrite> = list.iter().map(|t| (t.id, t.rank.clone())).collect();
+                if mine.is_empty() {
+                    done = true;
+                    break;
+                }
+                let writes: Vec<RankWrite> =
+                    mine.iter().map(|t| (t.id, Some(t.rank.clone()))).collect();
+                let expect: Vec<RankWrite> =
+                    mine.iter().map(|t| (t.id, now[&t.id].rank.clone())).collect();
                 if self.store.set_task_ranks(&writes, &expect, None).await? {
-                    skipped.extend(named.iter().filter(|id| !list.iter().any(|t| t.id == **id)));
                     done = true;
                     break;
                 }
             }
             if !done {
-                skipped.extend(&named);
+                return Err(TaskError::InvalidOrder(
+                    "its tasks kept moving while it was applied; completing the task applies it \
+                     again"
+                        .into(),
+                ));
             }
         }
-        let after: HashMap<TaskId, Task> = self
-            .store
-            .get_tasks(&ids)
-            .await?
-            .into_iter()
-            .map(|t| (t.id, t))
-            .collect();
-        let applied: Vec<serde_json::Value> = live
-            .iter()
-            .filter(|e| !skipped.contains(&e.id))
-            .filter_map(|e| {
-                let (b, a) = (before.get(&e.id)?, after.get(&e.id)?);
-                Some(serde_json::json!({
-                    "id": e.id,
-                    "group": e.group,
-                    "priority": {"from": b.priority, "to": a.priority},
-                    "rank": {"from": b.rank, "to": a.rank},
-                }))
-            })
-            .collect();
+        let after = by_id(self.store.get_tasks(&ids).await?);
+        let mut skipped = target.skipped.clone();
+        let mut applied = Vec::new();
+        for t in target.tasks.iter().filter(|t| t.named) {
+            match (before.get(&t.id), after.get(&t.id)) {
+                (Some(b), Some(a)) if !refused.contains(&t.id) && live(&after, t) => {
+                    applied.push(serde_json::json!({
+                        "id": t.id,
+                        "group": t.group,
+                        "priority": {"from": b.priority, "to": a.priority},
+                        "rank": {"from": b.rank, "to": a.rank},
+                    }))
+                }
+                _ => skipped.push(t.id),
+            }
+        }
         let note = format!(
             "order applied: {} tasks reordered, {} skipped",
             applied.len(),
@@ -369,7 +379,7 @@ impl TaskService {
             TaskEventKind::OrderApplied,
             Some(note),
             Some(serde_json::json!({
-                "plan": plan,
+                "plan": target.plan,
                 "applied": applied,
                 "skipped": skipped,
             })),
@@ -404,15 +414,105 @@ impl TaskService {
             sanctioned: None,
             plan_only: None,
         };
-        match self.store.transition_task(&req).await? {
-            Some(done) => self.after_transition(&done, &req.event, None).await,
-            None => eprintln!(
-                "axl: the order of task {} was applied, but its event was not recorded",
-                carrier.id
-            ),
+        // Recorded only now, after every write: an error before this leaves the order to be
+        // applied again, and applying it again converges.
+        if let Some(done) = self.store.transition_task(&req).await? {
+            self.after_transition(&done, &req.event, None).await;
         }
         self.emit(Event::QueueRanked { ranked: carrier.id }).await;
         Ok(())
+    }
+}
+
+/// One task's place in an approved order's target state.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TargetTask {
+    pub id: TaskId,
+    pub group: Group,
+    /// Its rank once applied (a `rank::spread` key).
+    pub rank: String,
+    /// Its priority once applied; `None` keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// Its priority when the plan was approved (`OrderEntry::was` for a named task).
+    pub was: Priority,
+    /// Named by the order (else a task of the group it left out, ranked below).
+    pub named: bool,
+}
+
+impl TargetTask {
+    /// Whether `t`, as it is now, no longer takes this place: it left its group, or it was
+    /// made urgent since (only the human sets urgent, and that stands).
+    fn moved(&self, t: &Task) -> bool {
+        Group::of(t.status) != Some(self.group)
+            || (t.priority == Priority::Urgent && self.was != Priority::Urgent)
+    }
+}
+
+/// The target state of an approved order, as the `plan_approved` payload records it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OrderTarget {
+    /// The approved plan's message id.
+    pub plan: MessageId,
+    #[serde(rename = "order_target")]
+    pub tasks: Vec<TargetTask>,
+    /// Named tasks that had already left their group (or been made urgent) at approval.
+    #[serde(rename = "order_skipped")]
+    pub skipped: Vec<TaskId>,
+}
+
+/// The target of `order` (of plan `plan`) against `groups`, each group's tasks in their
+/// present order: in each group the order names, its named tasks first in the order's
+/// order, then the others in their order, ranked with `rank::spread` keys. A group the order
+/// does not name is left out. Pure: the same inputs give the same target.
+pub fn order_target(
+    plan: MessageId,
+    order: &[OrderEntry],
+    groups: &[(Group, Vec<Task>)],
+) -> OrderTarget {
+    let mut tasks = Vec::new();
+    let mut skipped = Vec::new();
+    for (group, current) in groups {
+        let mut named: Vec<&OrderEntry> = Vec::new();
+        for e in order.iter().filter(|e| e.group == *group) {
+            match current.iter().find(|t| t.id == e.id) {
+                Some(t) if !rank::moved(e, t) => named.push(e),
+                _ => skipped.push(e.id),
+            }
+        }
+        if named.is_empty() {
+            continue;
+        }
+        let rest: Vec<&Task> = current
+            .iter()
+            .filter(|t| !order.iter().any(|e| e.id == t.id))
+            .collect();
+        let mut keys = rank::spread(named.len() + rest.len()).into_iter();
+        for e in named {
+            tasks.push(TargetTask {
+                id: e.id,
+                group: *group,
+                rank: keys.next().expect("a key per task"),
+                priority: e.priority,
+                was: e.was,
+                named: true,
+            });
+        }
+        for t in rest {
+            tasks.push(TargetTask {
+                id: t.id,
+                group: *group,
+                rank: keys.next().expect("a key per task"),
+                priority: None,
+                was: t.priority,
+                named: false,
+            });
+        }
+    }
+    OrderTarget {
+        plan,
+        tasks,
+        skipped,
     }
 }
 

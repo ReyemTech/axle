@@ -774,6 +774,9 @@ pub struct PriorityRequest {
     pub token: Option<TokenId>,
     /// Appended on a change (`at` is also the new `updated_at`); payload and note filled in.
     pub event: TaskEvent,
+    /// When set, the write also needs the task in exactly this status and not `urgent`
+    /// (an approved reorder: the task must still be in its group); else `Refused`.
+    pub only: Option<crate::domain::TaskStatus>,
 }
 
 /// What `set_task_priority` did.

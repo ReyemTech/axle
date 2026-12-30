@@ -2799,6 +2799,12 @@ impl TaskService {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
         let order = self.plan_order(id, plan).await?;
+        // The order's target state, fixed now and recorded with the approval: applying it
+        // (again, after a partial failure) writes the same absolute values.
+        let target = match &order {
+            Some(o) => Some(self.order_target(task.project_id, plan, o).await?),
+            None => None,
+        };
         let mut body = if task.plan_only {
             format!(
                 "The human approved your plan for \"{}\". The task is back in the backlog and \
@@ -2831,12 +2837,13 @@ impl TaskService {
                 choice.map(str::to_string),
                 plan,
                 ("plan approved", body, MessageKind::System),
+                target.as_ref().map(|t| serde_json::json!(t)),
             )
             .await?;
-        if let Some(order) = order {
+        if let Some(target) = target {
             // The plan is approved either way: a failed apply is logged, not undone, and
-            // the task's completion applies it then (`apply_pending_order`).
-            if let Err(e) = self.apply_order(&task, plan, &order).await {
+            // the task's completion applies it again (`apply_pending_order`).
+            if let Err(e) = self.apply_target(&task, &target).await {
                 eprintln!("axl: the approved order of task {id} was not applied: {e}");
             }
         }
@@ -3010,6 +3017,7 @@ impl TaskService {
                     note.to_string(),
                     MessageKind::Message,
                 ),
+                None,
             )
             .await?;
         self.wake_owner(&task, WakeTrigger::HumanDecision).await;
@@ -4425,6 +4433,7 @@ impl TaskService {
                 },
                 token: by.token(),
                 event: self.event(id, by.actor(), TaskEventKind::PriorityChanged, None, None),
+                only: None,
             };
             match self.store.set_task_priority(&req).await? {
                 PriorityOutcome::Changed(task) => {
@@ -4438,6 +4447,33 @@ impl TaskService {
             }
         }
         Err(TaskError::LeaseLost)
+    }
+
+    /// The human sets task `id`'s priority only while it is in `status` and not urgent (an
+    /// approved reorder's write, guarded in the store's `WHERE`): `false` when it has moved
+    /// since, with nothing written. The same value is `true` and records nothing.
+    pub(super) async fn set_priority_in(
+        &self,
+        id: TaskId,
+        priority: Priority,
+        status: TaskStatus,
+    ) -> Result<bool, TaskError> {
+        let req = PriorityRequest {
+            task: id,
+            priority,
+            editor: None,
+            token: Caller::Human.token(),
+            event: self.event(id, Actor::Human, TaskEventKind::PriorityChanged, None, None),
+            only: Some(status),
+        };
+        Ok(match self.store.set_task_priority(&req).await? {
+            PriorityOutcome::Changed(task) => {
+                self.changed(&task, TaskEventKind::PriorityChanged).await;
+                true
+            }
+            PriorityOutcome::Unchanged(_) => true,
+            PriorityOutcome::Refused => false,
+        })
     }
 
     /// Whether `set_priority` would be refused for `caller`, without writing: a request that
@@ -6900,6 +6936,7 @@ impl TaskService {
         note: Option<String>,
         plan: MessageId,
         (subject, body, message_kind): (&str, String, MessageKind),
+        payload: Option<serde_json::Value>,
     ) -> Result<Task, TaskError> {
         let id = task.id;
         let mut current = task.clone();
@@ -6953,7 +6990,7 @@ impl TaskService {
                         Some(serde_json::json!({ "reason": "plan_approved" })),
                     )
                 } else {
-                    self.event(id, Actor::Human, kind, note.clone(), None)
+                    self.event(id, Actor::Human, kind, note.clone(), payload.clone())
                 },
                 plan_from: Some(vec![PlanState::Submitted]),
                 plan_to: Some(plan_to),

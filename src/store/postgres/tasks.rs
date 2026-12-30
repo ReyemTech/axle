@@ -2333,6 +2333,7 @@ impl PostgresStore {
               WHERE id = $3
                 AND status NOT IN ('done', 'cancelled')
                 AND priority = $6::text
+                AND ($7::text IS NULL OR (status = $7::text AND priority <> 'urgent'))
                 AND ($4::uuid IS NULL
                      OR ((created_by_agent_id = $4
                           OR (owner_session_id = $5
@@ -2347,6 +2348,7 @@ impl PostgresStore {
         .bind(agent.map(|a| a.as_uuid()))
         .bind(session.map(|s| s.as_uuid()))
         .bind(old.as_str())
+        .bind(req.only.map(|s| s.as_str()))
         .fetch_optional(&mut *tx)
         .await?
         .as_ref()

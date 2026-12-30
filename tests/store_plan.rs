@@ -2715,3 +2715,178 @@ store_matrix!(an_order_plan_stays_manual_under_plan_auto, |store: Arc<
     env.svc.tick_plan_auto().await.unwrap();
     assert_eq!(env.task(&carrier).await.plan_state, PlanState::Submitted);
 });
+
+use crate::common::pausing_store::PausingStore;
+
+/// The target ranks the approval of `carrier`'s order recorded, by task.
+async fn target_ranks(
+    env: &Env,
+    carrier: &Task,
+) -> std::collections::HashMap<String, String> {
+    let approved = env
+        .store
+        .latest_task_events(&[carrier.id], TaskEventKind::PlanApproved)
+        .await
+        .unwrap();
+    approved[0].payload.as_ref().unwrap()["order_target"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap().to_string(),
+                t["rank"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Three open tasks and an order plan moving C to the top, raised to high.
+async fn three_and_an_order(
+    env: &Env,
+    lead: &Resolved,
+) -> (Task, axle::domain::Message, [Task; 3]) {
+    let project = project_of(lead);
+    let carrier = env.gated(project).await;
+    env.claimed(lead, &carrier).await;
+    let a = plain(env, project, "a", false).await;
+    let b = plain(env, project, "b", false).await;
+    let c = plain(env, project, "c", false).await;
+    let plan = order_plan(
+        env,
+        lead,
+        &carrier,
+        vec![
+            item(&c, Some(Priority::High), "first"),
+            item(&b, None, "second"),
+            item(&a, None, "third"),
+        ],
+    )
+    .await
+    .unwrap();
+    (carrier, plan, [a, b, c])
+}
+
+/// After a failed write the order is not marked applied; completing applies the same target
+/// again, and the result is that of a clean apply.
+async fn retry_converges(failing: &'static str, store: Arc<dyn Store>) {
+    let paused = PausingStore::new(store);
+    let env = Env::new(paused.clone());
+    let lead = env.session("mac").await;
+    let project = project_of(&lead);
+    let (carrier, plan, [a, b, c]) = three_and_an_order(&env, &lead).await;
+
+    paused.fail_once(failing);
+    env.svc.approve_plan(carrier.id, plan.id).await.unwrap();
+    assert!(
+        order_applied(&env, &carrier).await.is_empty(),
+        "{failing}: not marked applied"
+    );
+
+    env.svc
+        .complete(&lead, carrier.id, Completion::default())
+        .await
+        .unwrap();
+    assert_eq!(order_applied(&env, &carrier).await.len(), 1, "{failing}");
+    assert_eq!(queue_ids(&env, project).await, [c.id, b.id, a.id], "{failing}");
+    assert_eq!(env.task(&c).await.priority, Priority::High);
+    let changes = env
+        .store
+        .task_events(c.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == TaskEventKind::PriorityChanged)
+        .count();
+    assert_eq!(changes, 1, "{failing}: the priority is set once");
+    let target = target_ranks(&env, &carrier).await;
+    for t in [&a, &b, &c] {
+        assert_eq!(
+            env.task(t).await.rank.as_deref(),
+            target.get(&t.id.to_string()).map(String::as_str),
+            "{failing}: the target rank"
+        );
+    }
+}
+
+store_matrix!(a_failed_rank_write_is_applied_again_on_completion, |store: Arc<
+    dyn Store,
+>| async move {
+    retry_converges("set_task_ranks", store).await;
+});
+
+store_matrix!(a_failed_priority_write_is_applied_again_on_completion, |store: Arc<
+    dyn Store,
+>| async move {
+    retry_converges("set_task_priority", store).await;
+});
+
+store_matrix!(a_task_made_urgent_during_the_apply_keeps_urgent, |store: Arc<
+    dyn Store,
+>| async move {
+    let paused = PausingStore::new(store);
+    let env = Env::new(paused.clone());
+    let lead = env.session("mac").await;
+    let (carrier, plan, [_a, _b, c]) = three_and_an_order(&env, &lead).await;
+
+    // The order's priority write is held after the apply read C as normal; meanwhile the
+    // human makes C urgent.
+    let mut hold = paused.pause_at("set_task_priority");
+    let svc = env.svc.clone();
+    let carrier_id = carrier.id;
+    let approving = tokio::spawn(async move { svc.approve_plan(carrier_id, plan.id).await });
+    hold.reached().await;
+    env.svc
+        .set_priority(Caller::Human, c.id, Priority::Urgent)
+        .await
+        .unwrap();
+    hold.resume();
+    approving.await.unwrap().unwrap();
+
+    assert_eq!(env.task(&c).await.priority, Priority::Urgent, "urgent stands");
+    let applied = order_applied(&env, &carrier).await;
+    assert_eq!(applied.len(), 1);
+    let skipped = &applied[0].payload.as_ref().unwrap()["skipped"];
+    assert_eq!(skipped, &serde_json::json!([c.id]));
+});
+
+store_matrix!(a_queue_order_follows_dependency_bands, |store: Arc<dyn Store>| async move {
+    let env = Env::new(store);
+    let lead = env.session("mac").await;
+    let project = project_of(&lead);
+    let carrier = env.gated(project).await;
+    env.claimed(&lead, &carrier).await;
+    let blocker = plain(&env, project, "blocker", false).await;
+    let free = plain(&env, project, "free", false).await;
+    env.svc
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: "waits".into(),
+                body: "work".into(),
+                blocked_by: vec![blocker.id],
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Same priority: the task others wait on comes first in the Queue, so it must here.
+    let e = order_plan(
+        &env,
+        &lead,
+        &carrier,
+        vec![item(&free, None, "first"), item(&blocker, None, "second")],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(e, TaskError::InvalidOrder(_)), "{e:?}");
+    order_plan(
+        &env,
+        &lead,
+        &carrier,
+        vec![item(&blocker, None, "unblocks one"), item(&free, None, "then")],
+    )
+    .await
+    .unwrap();
+});
