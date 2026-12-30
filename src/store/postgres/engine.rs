@@ -1153,7 +1153,7 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query(concat!(
+        sqlx::query(
             "INSERT INTO engine_work
                  (id, forge, host, repo_path, number, reason, priority, origin, origin_detail,
                   state, not_before, attempts, requeue, created_at, updated_at)
@@ -1185,8 +1185,8 @@ impl PostgresStore {
                                    ELSE engine_work.not_before END,
                  requeue = CASE WHEN engine_work.state = 'leased' THEN true ELSE engine_work.requeue END,
                  updated_at = CASE WHEN engine_work.state = 'leased' OR excluded.reason = 'nudge'
-                                   THEN excluded.updated_at ELSE engine_work.updated_at END"
-        ))
+                                   THEN excluded.updated_at ELSE engine_work.updated_at END",
+        )
         .bind(Uuid::now_v7())
         .bind(&w.key.forge)
         .bind(&w.key.host)

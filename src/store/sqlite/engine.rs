@@ -1207,7 +1207,7 @@ impl SqliteStore {
             .execute(&mut *tx)
             .await?;
         }
-        sqlx::query(concat!(
+        sqlx::query(
             "INSERT INTO engine_work
                  (scope_id, id, forge, host, repo_path, number, reason, priority, origin,
                   origin_detail, state, not_before, attempts, requeue, created_at, updated_at)
@@ -1239,8 +1239,8 @@ impl SqliteStore {
                                    ELSE engine_work.not_before END,
                  requeue = CASE WHEN engine_work.state = 'leased' THEN 1 ELSE engine_work.requeue END,
                  updated_at = CASE WHEN engine_work.state = 'leased' OR excluded.reason = 'nudge'
-                                   THEN excluded.updated_at ELSE engine_work.updated_at END"
-        ))
+                                   THEN excluded.updated_at ELSE engine_work.updated_at END",
+        )
         .bind(in_scope)
         .bind(Uuid::now_v7().to_string())
         .bind(&w.key.forge)
