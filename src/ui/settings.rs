@@ -1057,7 +1057,7 @@ async fn page_with(
                 )],
                 in_use: format!(
                     "The last good project config, @ {}, is still in use until the repository can be read again.",
-                    short(&last_good.commit)
+                    short(&last_good.commit_sha)
                 ),
             });
         }
