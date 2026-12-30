@@ -318,10 +318,13 @@ impl DeliveryService {
                         self.mark_audited(req, &outcome).await;
                         MergeEffect::Done(outcome.words(req))
                     }
-                    Err(e) => MergeEffect::Done(format!(
-                        "{} (its audit could not be recorded: {e})",
-                        outcome.words(req)
-                    )),
+                    Err(e) => {
+                        self.confirm_auto_merged(req).await;
+                        MergeEffect::Done(format!(
+                            "{} (its audit could not be recorded: {e})",
+                            outcome.words(req)
+                        ))
+                    }
                 };
             }
         }
@@ -635,6 +638,15 @@ impl DeliveryService {
         }
     }
 
+    /// GitHub merged or queued the run, but its audit is not closed (its record or a pause's
+    /// dequeue failed): the label mark is confirmed anyway, so the label the audit added stays
+    /// while the request mark waits for recovery (a later settle leaves `confirmed` alone).
+    async fn confirm_auto_merged(&self, req: &AutoMergeRequest<'_>) {
+        if !req.owner {
+            self.settle_auto_merged(req, true).await;
+        }
+    }
+
     /// A merge `merge_pr` refused or could not send. Refused before GitHub could have taken
     /// it: nothing is owed, so a later merge by someone else at this head is not read as
     /// auto-merge's. A forge error while sending leaves the request mark open (the request
@@ -730,6 +742,7 @@ impl DeliveryService {
             let recorded = self
                 .record_auto_merge(client, repo, task, pr, req, method, &outcome)
                 .await;
+            self.confirm_auto_merged(req).await;
             return MergeEffect::Failed {
                 class: "dequeue_failed".into(),
                 message: match recorded {
@@ -749,6 +762,7 @@ impl DeliveryService {
             Ok(()) => self.mark_audited(req, &outcome).await,
             // The merge happened; a failed record is not a failed merge.
             Err(e) => {
+                self.confirm_auto_merged(req).await;
                 return MergeEffect::Done(format!(
                     "{} (its audit could not be recorded: {e})",
                     words
@@ -1042,14 +1056,22 @@ impl DeliveryService {
         // A note an earlier attempt (or the request itself) wrote is not written again.
         let since = req.since.or(Some(OffsetDateTime::UNIX_EPOCH));
         let req = AutoMergeRequest { since, ..*req };
-        self.record_auto_merge(client, &repo, task, pr, &req, None, &outcome)
-            .await?;
+        if let Err(e) = self
+            .record_auto_merge(client, &repo, task, pr, &req, None, &outcome)
+            .await
+        {
+            self.confirm_auto_merged(&req).await;
+            return Err(e);
+        }
         // A request GitHub took before a pause, queued only after the pause read the queue.
         let extra = match outcome {
             Outcome::Queued { .. } if unverified => String::new(),
             Outcome::Queued { .. } => match self.dequeue_if_paused_since(client, &repo, &req).await
             {
-                Some(Err(why)) => return Ok(Err(format!("{}{why}", outcome.words(&req)))),
+                Some(Err(why)) => {
+                    self.confirm_auto_merged(&req).await;
+                    return Ok(Err(format!("{}{why}", outcome.words(&req))));
+                }
                 Some(Ok(words)) => words,
                 None => String::new(),
             },
