@@ -768,7 +768,9 @@ store_matrix!(extension_tick_writes_the_item_mark, |store: Arc<
     dyn axle::store::Store,
 >| async move {
     let clock = Arc::new(TestClock::new(datetime!(2026-12-15 10:00 UTC)));
-    let handler = PrChecklistItemHandler::new(store.clone(), clock);
+    let bus = axle::events::EventBus::new(store.clone(), clock.clone());
+    let mut events = bus.subscribe();
+    let handler = PrChecklistItemHandler::new(store.clone(), clock, bus);
     let key = snapshot(HEAD_A, "none").key();
     let run = |params: serde_json::Value| {
         let (handler, key) = (&handler, &key);
@@ -820,6 +822,15 @@ store_matrix!(extension_tick_writes_the_item_mark, |store: Arc<
         store.engine_work(&key).await.unwrap().is_some(),
         "the PR is queued"
     );
+    // The tick wakes a sleeping engine instead of waiting for the next reconcile.
+    let nudge = loop {
+        if let axle::events::Event::EngineNudge { repo } =
+            events.try_recv().expect("an EngineNudge after the tick")
+        {
+            break repo;
+        }
+    };
+    assert_eq!(nudge, key.repo_path);
 
     // An untick replaces the same mark.
     let untick = json!({"item": "qa", "extension": "acme.qa", "ticked": false});

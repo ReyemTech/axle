@@ -180,11 +180,12 @@ pub const ITEM_KIND: &str = "axle.pr_checklist_item";
 pub struct PrChecklistItemHandler {
     store: Arc<dyn Store>,
     clock: Arc<dyn Clock>,
+    bus: crate::events::EventBus,
 }
 
 impl PrChecklistItemHandler {
-    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>) -> Self {
-        Self { store, clock }
+    pub fn new(store: Arc<dyn Store>, clock: Arc<dyn Clock>, bus: crate::events::EventBus) -> Self {
+        Self { store, clock, bus }
     }
 }
 
@@ -264,6 +265,12 @@ impl ActionHandler for PrChecklistItemHandler {
                 message: e.to_string(),
             };
         }
+        // The queue row alone does not end the engine's sleep; the nudge does, on every replica.
+        self.bus
+            .emit(crate::events::Event::EngineNudge {
+                repo: target.key.repo_path.clone(),
+            })
+            .await;
         HandlerOutcome::Done
     }
 }

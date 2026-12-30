@@ -47,6 +47,7 @@ impl AppState {
                     crate::delivery::engine::checklist::PrChecklistItemHandler::new(
                         self.store.clone(),
                         self.clock.clone(),
+                        self.bus.clone(),
                     ),
                 ));
                 std::sync::Arc::new(handlers)
