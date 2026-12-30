@@ -9,7 +9,7 @@
 use crate::settings::Effective;
 
 /// The built-in rules.
-pub const BUILTIN_RULES: [&str; 16] = [
+pub const BUILTIN_RULES: [&str; 17] = [
     "ci_note",
     "blocked_clean_note",
     "findings_note",
@@ -25,6 +25,7 @@ pub const BUILTIN_RULES: [&str; 16] = [
     "stack_register",
     "stack_order",
     "pr_labels",
+    "pr_checklist",
     "registry",
 ];
 
@@ -110,6 +111,11 @@ pub fn metadata(rule: &str) -> (&'static str, &'static [&'static str], &'static 
         "pr_labels" => (
             "Applies configured labels to task pull requests.",
             &["delivery.pr_labels"],
+            "",
+        ),
+        "pr_checklist" => (
+            "Keeps a verification checklist in the body of task pull requests.",
+            &["delivery.pr_checklist"],
             "",
         ),
         "registry" => (

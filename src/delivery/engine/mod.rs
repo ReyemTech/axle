@@ -7,6 +7,7 @@ pub mod approval;
 pub mod auto_restack;
 pub mod backfill;
 pub mod budget;
+pub mod checklist;
 pub mod compare;
 pub mod decide;
 pub mod execute;

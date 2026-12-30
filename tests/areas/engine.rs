@@ -37,6 +37,8 @@ mod engine_merge_queue;
 mod engine_ownership;
 #[path = "../engine_patch.rs"]
 mod engine_patch;
+#[path = "../engine_pr_checklist.rs"]
+mod engine_pr_checklist;
 #[path = "../engine_registry_remote.rs"]
 mod engine_registry_remote;
 #[path = "../engine_registry_rules.rs"]

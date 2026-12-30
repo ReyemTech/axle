@@ -145,6 +145,13 @@ impl Engine {
             )))
             .expect("Axle's pull-request label action kind is reserved");
         action_handlers
+            .register(Arc::new(super::checklist::PrChecklistHandler::new(
+                writer.clone(),
+                state.store.clone(),
+                state.clock.clone(),
+            )))
+            .expect("Axle's pull-request checklist action kind is reserved");
+        action_handlers
             .register(Arc::new(
                 super::registry_handler::RegistryHandler::new(
                     state.store.clone(),

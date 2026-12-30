@@ -1929,6 +1929,28 @@ impl RulePass {
                 .map(|agent| agent.harness),
             None => None,
         };
+        // Only an open PR's checklist is kept: a closed one reads nothing more.
+        if snap.change.state == CrState::Open {
+            let enabled = settings.pr_checklist();
+            let receipts = if enabled {
+                self.store
+                    .list_review_receipts(
+                        &key.repo_path,
+                        snap.change.number,
+                        Some(&snap.change.head_sha),
+                    )
+                    .await?
+            } else {
+                Vec::new()
+            };
+            delivery.checklist = super::decide::pr_checklist::facts(
+                enabled,
+                &events,
+                f.task.id,
+                &snap.change.head_sha,
+                &receipts,
+            );
+        }
         let terminal = snap.change.state != CrState::Open;
         let mut marks = if terminal && snap.change.state == CrState::Merged {
             self.store.engine_marks(&key).await?

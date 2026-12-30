@@ -20,6 +20,7 @@ pub mod conflict_note;
 pub mod dequeue_note;
 pub mod findings_note;
 pub mod main_red;
+pub mod pr_checklist;
 pub mod queue_pause;
 pub mod registry_rule;
 pub mod release_stage;
@@ -36,6 +37,7 @@ pub use ci_note::CiNote;
 pub use conflict_note::ConflictNote;
 pub use dequeue_note::DequeueNote;
 pub use findings_note::FindingsNote;
+pub use pr_checklist::PrChecklist;
 pub use registry_rule::RegistryRule;
 pub use release_stage::{DeployStage, ReleaseStage};
 pub use review_round::ReviewRound;
@@ -938,6 +940,9 @@ pub struct DeliveryContext {
     pub label_names: std::collections::BTreeMap<String, String>,
     pub risk_tier: String,
     pub harness: Option<String>,
+    /// `delivery.pr_checklist` and the task's facts at the PR's head, read where the
+    /// context is built so `pr_checklist` stays pure.
+    pub checklist: pr_checklist::ChecklistFacts,
 }
 
 impl DeliveryContext {
@@ -951,6 +956,7 @@ impl DeliveryContext {
             label_names: std::collections::BTreeMap::new(),
             risk_tier: "high".to_string(),
             harness: None,
+            checklist: pr_checklist::ChecklistFacts::default(),
         }
     }
 
@@ -970,6 +976,7 @@ impl Default for DeliveryContext {
             label_names: std::collections::BTreeMap::new(),
             risk_tier: "high".to_string(),
             harness: None,
+            checklist: pr_checklist::ChecklistFacts::default(),
         }
     }
 }
