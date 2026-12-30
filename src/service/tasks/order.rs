@@ -165,7 +165,11 @@ impl TaskService {
         let waits: HashMap<TaskId, u32> = if open.is_empty() {
             HashMap::new()
         } else {
-            self.store.autonomy_unblocks(&open).await?.into_iter().collect()
+            self.store
+                .autonomy_unblocks(&open)
+                .await?
+                .into_iter()
+                .collect()
         };
         let mut per_group: HashMap<Group, usize> = HashMap::new();
         let mut entries = Vec::with_capacity(items.len());
@@ -303,8 +307,9 @@ impl TaskService {
         target: &OrderTarget,
     ) -> Result<(), TaskError> {
         let ids: Vec<TaskId> = target.tasks.iter().map(|t| t.id).collect();
-        let by_id =
-            |list: Vec<Task>| -> HashMap<TaskId, Task> { list.into_iter().map(|t| (t.id, t)).collect() };
+        let by_id = |list: Vec<Task>| -> HashMap<TaskId, Task> {
+            list.into_iter().map(|t| (t.id, t)).collect()
+        };
         let live = |now: &HashMap<TaskId, Task>, t: &TargetTask| {
             now.get(&t.id).is_some_and(|n| !t.moved(n))
         };
@@ -315,9 +320,7 @@ impl TaskService {
             if let Some(p) = t.priority
                 && live(&before, t)
                 && before[&t.id].priority != p
-                && !self
-                    .set_priority_in(t.id, p, t.group.status())
-                    .await?
+                && !self.set_priority_in(t.id, p, t.group.status()).await?
             {
                 refused.insert(t.id);
             }
@@ -337,8 +340,10 @@ impl TaskService {
                 }
                 let writes: Vec<RankWrite> =
                     mine.iter().map(|t| (t.id, Some(t.rank.clone()))).collect();
-                let expect: Vec<RankWrite> =
-                    mine.iter().map(|t| (t.id, now[&t.id].rank.clone())).collect();
+                let expect: Vec<RankWrite> = mine
+                    .iter()
+                    .map(|t| (t.id, now[&t.id].rank.clone()))
+                    .collect();
                 if self.store.set_task_ranks(&writes, &expect, None).await? {
                     done = true;
                     break;
