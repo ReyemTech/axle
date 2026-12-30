@@ -788,3 +788,70 @@ async fn worktree_cleanup_keeps_a_second_worktree_without_a_pr() {
     assert!(wt3.exists());
     assert_eq!(git(&fx, &fx.repo(), &["rev-parse", &b3]), head);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worktree_cleanup_run_keeps_a_branch_another_worktree_is_rebasing() {
+    let fx = setup(Arc::new(SystemClock)).await;
+    // `conflict` edits tracked.txt one way off main.
+    git(&fx, &fx.repo(), &["branch", "conflict"]);
+    let side = fx.root.join("side");
+    git(
+        &fx,
+        &fx.repo(),
+        &["worktree", "add", "-q", side.to_str().unwrap(), "conflict"],
+    );
+    write(&side.join("tracked.txt"), "theirs\n");
+    git(&fx, &side, &["commit", "-qam", "theirs"]);
+    git(
+        &fx,
+        &fx.repo(),
+        &["worktree", "remove", side.to_str().unwrap()],
+    );
+
+    // Done, the branch edits tracked.txt the other way, its PR merged at that head.
+    let id = task(&fx, "merged").await;
+    let wt = managed(&fx, id);
+    let b = short_id(id);
+    write(&wt.join("tracked.txt"), "ours\n");
+    git(&fx, &wt, &["commit", "-qam", "ours"]);
+    let head = git(&fx, &wt, &["rev-parse", "HEAD"]);
+    workspace(&fx, id, &wt, &b).await;
+    pr(&fx, id, 1, &b, &head, PrState::Merged).await;
+    done(&fx, id).await;
+    // A second worktree stopped on a conflict mid-rebase of the branch: git lists it detached.
+    let other = fx.root.join("other");
+    git(
+        &fx,
+        &fx.repo(),
+        &["worktree", "add", "-q", "-f", other.to_str().unwrap(), &b],
+    );
+    let out = isolated(&mut Command::new("git"), &fx, &other)
+        .args(["rebase", "conflict"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "the rebase must stop: {}",
+        text(&out)
+    );
+    assert!(
+        git(&fx, &fx.repo(), &["worktree", "list", "--porcelain"]).contains("detached"),
+        "the rebasing worktree is listed detached"
+    );
+
+    let out = cleanup(&fx, "run").await;
+    let o = text(&out);
+    assert!(out.status.success(), "{o}");
+    assert!(line(&o, &wt).starts_with("removed"), "{o}");
+    assert!(!wt.exists());
+    assert!(
+        o.contains(&format!(
+            "branch {b}: kept (checked out in another worktree)"
+        )),
+        "{o}"
+    );
+    assert_eq!(
+        git(&fx, &fx.repo(), &["rev-parse", &format!("refs/heads/{b}")]),
+        head
+    );
+}
