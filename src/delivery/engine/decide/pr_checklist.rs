@@ -83,13 +83,22 @@ fn ticked_in(body: &str) -> std::collections::HashSet<String> {
 }
 
 /// The ticks to record at `head` once the PR `body` is read: each of `items` ticked there,
-/// at the head its tick was first seen (`previous`, else `head`). A `reset_on_push` item
-/// whose tick was seen at an older head is unticked.
-pub fn ticks_after(items: &[ExtraItem], body: &str, previous: &Ticks, head: &str) -> Ticks {
+/// at the head its tick was first seen (`previous`, else `head`). A `reset_on_push` item is
+/// unticked when the last render (`rendered_head`) was at another head, even if its tick
+/// was never recorded (made after that render), or when its tick was seen at an older head.
+pub fn ticks_after(
+    items: &[ExtraItem],
+    body: &str,
+    previous: &Ticks,
+    rendered_head: Option<&str>,
+    head: &str,
+) -> Ticks {
     let ticked = ticked_in(body);
+    let pushed = rendered_head.is_some_and(|h| !h.eq_ignore_ascii_case(head));
     items
         .iter()
         .filter(|i| ticked.contains(&i.id))
+        .filter(|i| !(i.reset_on_push && pushed))
         .filter_map(|i| match previous.get(&i.id) {
             Some(seen) if i.reset_on_push && !seen.eq_ignore_ascii_case(head) => None,
             Some(seen) => Some((i.id.clone(), seen.clone())),
@@ -334,6 +343,7 @@ impl crate::delivery::engine::registry::Rule for PrChecklist {
                     "seq": latest.map_or(0, seq) + 1,
                     "items": facts.items,
                     "ticks": ticks,
+                    "rendered_head": latest.map(|m| m.head_sha.as_str()),
                 }),
             },
             idempotency_key,

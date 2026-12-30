@@ -526,3 +526,35 @@ async fn extra_item_ticks_survive_rerender() {
     assert_eq!(f.run(&gone).await, HandlerOutcome::Done);
     assert!(!f.patches().pop().unwrap().contains("axl:item:qa"));
 }
+
+#[tokio::test]
+async fn a_reset_item_ticked_after_the_last_render_resets_on_push() {
+    let f = fixture().await;
+    let reset = with_items(&[("qa", "QA signed off", true)]);
+    let line = |x: &str| format!("- [{x}] QA signed off <!-- axl:item:qa -->");
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({}))],
+    );
+    // Rendered at A (the body already holds it), then ticked with no render in between.
+    let at_a = acted(decide(&snapshot(HEAD_A, "passing"), &[], reset.clone()));
+    let body = format!("Summary\n\n{}\n", section(&at_a));
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": body}))],
+    );
+    assert!(matches!(f.run(&at_a).await, HandlerOutcome::Skipped { .. }));
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(
+            json!({"body": body.replace(&line(" "), &line("x"))}),
+        )],
+    );
+    // A push to B: the tick is reset, not carried over.
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    let at_b = acted(decide(&snapshot(HEAD_B, "passing"), &marks, reset));
+    assert_eq!(f.run_at(&at_b, HEAD_B).await, HandlerOutcome::Done);
+    let patched = f.patches().pop().unwrap();
+    assert!(patched.contains(&line(" ")), "{patched}");
+}

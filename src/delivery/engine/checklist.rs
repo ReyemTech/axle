@@ -109,7 +109,8 @@ impl ActionHandler for PrChecklistHandler {
             .get("ticks")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_default();
-        let ticks = ticks_after(&items, &body, &previous, target.head_sha);
+        let rendered = planned.get("rendered_head").and_then(|v| v.as_str());
+        let ticks = ticks_after(&items, &body, &previous, rendered, target.head_sha);
         let section = with_ticks(section, &items, &ticks, target.head_sha);
         let section = section.as_str();
         // `present`: the body has (or had, once removed) a section of Axle's.

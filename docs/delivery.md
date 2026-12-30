@@ -2235,7 +2235,9 @@ example `[{"id": "qa", "text": "QA signed off", "reset_on_push": true}]`. Each r
 unticked, with an invisible `<!-- axl:item:<id> -->` tag on its line. Tick it on GitHub and
 Axle keeps the tick whenever it rewrites the section: it reads the ticks from the body before
 each write and records them in its mark, so a tick alone never makes Axle rewrite the body.
-A push keeps the tick unless the item has `reset_on_push = true`; then a new head unticks it.
+A push keeps the tick unless the item has `reset_on_push = true`; then a new head unticks it,
+including a tick made after Axle's last write and one made between the push and Axle's next
+write (Axle cannot tell those apart from a tick on the old head).
 Renaming an item's `text` keeps its tick (the `id` names it); removing the item from the
 setting removes its line on the next write. The ids, the 20-item limit and the 120-character
 text limit are checked when the setting is saved. A `check` field (such as
