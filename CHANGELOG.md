@@ -7,6 +7,108 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/ReyemTech/axle/compare/v0.4.0...v0.4.1) - 2026-12-30
+
+### Added
+
+- merge a ready stack from Needs you and the operator API
+- opt-in auto-switch to an account with headroom at a fresh launch
+- several subscription accounts per harness with axl account and --account
+- Needs you cards and Shipping tags for stuck delivery
+- let the holder correct an approved spec on a claimed task
+- *(bridge)* poll the server on resume from sleep and every 5 minutes
+- group usage by feature and show the unattributed total
+- attribute usage records to the task named by their branch or worktree
+- *(wake)* hold wakes for a sleeping session for up to a day
+- complete parent tasks from verified child checks
+- harden delivery and task retries
+- cap agent task nesting
+- bound PR follow-up automation
+- let agents forget knowledge, guard re-adds, refuse peer-framed text
+- add the axl reviewer worker for local review jobs
+- add operator task dispatch API
+- persist operator dispatch idempotency
+- queue local review jobs and accept receipts over /v1/review-jobs
+- add axl worktree cleanup preview and run with verified branch deletion
+- add axl worktree add with .worktreeinclude and shared dirs
+- show velocity, feature flow, WIP, merge queue and releases on metrics, in colour
+- store velocity and feature-flow metrics data
+- create tasks from security alerts
+
+### Fixed
+
+- take over an abandoned merge reservation only as it was read
+- send an owner merge only for the request it was decided for
+- reserve a merge request's id before writing its marks
+- answer a merge retry with the PRs the request accepted
+- let the owner's merge request pass a per-PR pause when sending
+- acknowledge a merge retry only when the bottom PR carries its request
+- write a merge request's marks bottom last and reuse the Needs you reads
+- write each limits reading through a temp file of its own
+- never auto-switch to a signed-out account
+- leave the Codex account for the bridge on later hooks too
+- note a PR closed again at a new head
+- report each named account's limits under its own account ref
+- judge no-release eligibility by a task's own stage and retry a failed closed-PR note
+- add Axle's cargo cache dir to Codex's sandbox writable_roots on install
+- route plan tasks past the build cap under work.max_parallel_plans
+- drop a pending spec change when the task changes holder
+- follow approved spec changes in the board's spec waits
+- show the proposed spec wording before approval
+- refuse a completion when the approved specs change mid-write
+- check the spec change holder before reading the task history
+- keep the spec change instruction within the hook budget
+- refresh the Codex task hint from each turn's folder
+- *(wake)* count a kept-behind trigger toward an offline wake's hold
+- reuse scope bind in child check query
+- enforce child-first completion branch IDs
+- explicitly scope child check lookup
+- exempt idle coordinator parents from the build cap
+- fence follow-up rounds against reclaimed budget slots
+- count the task nesting key in the settings catalogue
+- reclaim orphaned follow-up budget slots and fix nesting checks
+- close delivery hardening review gaps
+- preserve lease guards through rebase
+- map task nesting limit errors
+- guard review transitions by lease epoch
+- settle overlapping operator dispatches and the new table's catalogues
+- check the knowledge re-add guard in the post's own transaction
+- post a reviewer receipt only for a recognised review
+- address operator dispatch review findings
+- keep each reviewer process's worktree its own
+- remove a reviewer worktree stopped mid-setup
+- read local review receipts for every stack member and auto-merge candidate
+- harden operator dispatch retries and target checks
+- atomically start and assign operator dispatch
+- keep a managed worktree whose task records another workspace on this host
+- include workspace-only branch claims in cleanup evidence and judge copies in ignored directories per file
+- make Filter this page work on the backlog
+- count every feature in the steps table and drop a lazy then
+- refuse symlinked parents before creating shared-dir links
+- keep the codex app-server's log off the terminal
+- leave a merge's size unknown when its file list was never read
+- rebuild review and delivering stretches the history does not name
+- renew a held autonomy wake's reservation while its bridge validates it
+- keep a late-reported wake answered when the session claimed after its expiry
+- confirm deferred and late-reported wakes before counting them unanswered
+- count only confirmed wakes as unanswered and retry held wakes after the task gap
+- reconcile missed security alert closures
+- scope security alert identities to rules
+- register security alert permissions
+
+### Other
+
+- check one card's no-releases tag against its own project only
+- Merge pull request #858 from ReyemTech/feat/axl-3a186ef3-spec-change
+- count the new plan cap setting in the settings key tests
+- Merge pull request #847 from ReyemTech/fix/axl-8b942a7f-spec-correction
+- Merge pull request #848 from ReyemTech/feat/axl-78583a12-reviewer-worker
+- Merge pull request #846 from ReyemTech/feat/axl-78583a12-review-receipts
+- Merge pull request #844 from ReyemTech/feat/axl-17602e42-worktree-cleanup
+- refresh help, man pages and install fixtures for axl worktree
+- Merge pull request #832 from ReyemTech/fix/axl-b50f79ca-security-alert
+- expect security alert permissions in the manifest and read lists
+
 ## [0.4.0](https://github.com/ReyemTech/axle/compare/v0.3.8...v0.4.0) - 2026-12-28
 
 ### Added
