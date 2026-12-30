@@ -1,0 +1,33 @@
+# .axle/specs/axl-44756d6a.toml: task-mail inbox reads bounded by a per-agent watermark for closed tasks
+
+# Given agent A created a task, read its inbox (its watermark advanced) and the task is closed.
+# When agent B posts in the task thread.
+# Then A's unread_count is 1 and A's inbox lists exactly that post once, on both backends.
+[[spec]]
+name = "closed-task-post-reaches-creator"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_messages::closed_task_post_reaches_creator_after_watermark/)'"
+expect = "fail"
+
+# Given a live task with three posts from B, and agent C whose inbox read came after them.
+# When C claims the task and reads its inbox.
+# Then all three earlier posts are listed and none of C's own.
+[[spec]]
+name = "claimed-live-thread-due-in-full"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_messages::claimed_live_task_thread_is_due_in_full/)'"
+expect = "fail"
+
+# Given the fixture of materialize_matches_every_due_rule.
+# When the agent counts unread and reads its inbox.
+# Then the exact id set matches before and after materialising (the test stays unchanged).
+[[spec]]
+name = "every-due-rule-holds"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_messages::materialize_matches_every_due_rule/)'"
+expect = "fail"
+
+# Given the scale-1 seed at 1x and 4x task-thread history with the same unread count.
+# When bench_ui::scope_filter runs after the change.
+# Then the design doc records both lines, and the 4x best time is within 1.5x of 1x.
+[[spec]]
+name = "cost-not-following-history"
+run = "grep -E '^BENCH postgres +.*inbox\\(agent\\).*history (1x|4x)' docs/superpowers/specs/2026-12-30-inbox-task-watermark-design.md"
+expect = "fail"
