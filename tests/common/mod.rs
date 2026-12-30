@@ -491,6 +491,80 @@ pub async fn token(store: &dyn Store) -> axle::domain::TokenId {
     id
 }
 
+/// A claimed task of project `github.com/acme/web` (delivery stages on) linked to PR `number`
+/// of `acme/web`, with `items` as the project's `delivery.pr_checklist_items`.
+pub async fn checklist_pr(store: &Arc<dyn Store>, number: i64, items: serde_json::Value) {
+    use axle::clock::Clock;
+    use axle::service::identity::{IdentityInput, IdentityService};
+    use axle::service::tasks::{Caller, NewTask, TaskService};
+    let clock = Arc::new(axle::clock::TestClock::new(
+        time::macros::datetime!(2026-12-15 10:00 UTC),
+    ));
+    let tasks = TaskService::new(
+        store.clone(),
+        clock.clone(),
+        time::Duration::minutes(15),
+        time::Duration::hours(2),
+        time::Duration::seconds(90),
+    );
+    let delivery = axle::service::delivery::DeliveryService::new(store.clone(), clock.clone());
+    let owner = IdentityService::resolve(
+        &**store,
+        &*clock,
+        IdentityInput {
+            project_key: Some("github.com/acme/web".into()),
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            session: axle::domain::SessionId::new(),
+            token: token(&**store).await,
+            folder: None,
+        },
+    )
+    .await
+    .unwrap();
+    let project = owner.project.clone().unwrap();
+    delivery
+        .set_stages(
+            &project,
+            vec![
+                axle::domain::DeliveryStage::InPr,
+                axle::domain::DeliveryStage::Merged,
+            ],
+        )
+        .await
+        .unwrap();
+    let t = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project.id,
+                title: "t".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&owner, t.id).await.unwrap();
+    delivery
+        .link_pr(
+            Caller::Human,
+            t.id,
+            &format!("https://github.com/acme/web/pull/{number}"),
+        )
+        .await
+        .unwrap();
+    store
+        .put_setting(
+            axle::settings::SettingScope::Project(project.id),
+            "delivery.pr_checklist_items",
+            Some(&items),
+            "human",
+            clock.now(),
+        )
+        .await
+        .unwrap();
+}
+
 /// Stores an active Anthropic API key in the fleet vault and binds it to `claude-code` on
 /// `node` (any node when `None`), so that harness runs signed out there.
 pub async fn bind_vault_key(

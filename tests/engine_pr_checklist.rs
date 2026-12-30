@@ -792,11 +792,29 @@ store_matrix!(extension_tick_writes_the_item_mark, |store: Arc<
             handler.execute(&action, &target).await
         }
     };
+    // An id no configured item has, one another extension checks, a plain item, and any
+    // tick before the PR's project configures items are refused alike.
+    assert!(matches!(
+        run(json!({"item": "qa", "extension": "acme.qa"})).await,
+        HandlerOutcome::Failed { ref class, .. } if class == "invalid_params"
+    ));
+    common::checklist_pr(
+        &store,
+        key.number,
+        json!([
+            {"id": "qa", "text": "QA signed off", "check": "extension:acme.qa"},
+            {"id": "notes", "text": "Release notes"},
+        ]),
+    )
+    .await;
     for bad in [
         json!({"item": "Q A", "extension": "acme.qa"}),
         json!({"item": "qa", "extension": "Acme"}),
         json!({"item": "qa"}),
         json!({"item": "qa", "extension": "acme.qa", "ticked": "yes"}),
+        json!({"item": "unknown", "extension": "acme.qa"}),
+        json!({"item": "qa", "extension": "acme.other"}),
+        json!({"item": "notes", "extension": "acme.qa"}),
     ] {
         assert!(
             matches!(run(bad.clone()).await, HandlerOutcome::Failed { ref class, .. } if class == "invalid_params"),

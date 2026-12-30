@@ -581,6 +581,12 @@ async fn a_manual_action_acts_once_per_idempotency_key() {
 #[tokio::test]
 async fn checklist_item_action_is_performed_over_http() {
     let app = app(true).await;
+    crate::common::checklist_pr(
+        &app.store,
+        7,
+        json!([{"id": "qa", "text": "QA signed off", "check": "extension:acme.qa"}]),
+    )
+    .await;
     let body = json!({
         "kind": "axle.pr_checklist_item", "repo": "acme/web", "pr": 7, "head_sha": "aaa",
         "params": {"item": "qa", "extension": "acme.qa"},
