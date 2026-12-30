@@ -1,0 +1,17 @@
+# .axle/specs/axl-94d717e1.toml: the harness rules leave the owner block room at session start
+
+# Given the harness rules in src/install/instructions.md
+# When they are JSON-escaped as the hook sends them
+# Then they take at most 4,500 bytes
+[[spec]]
+name = "rules-stay-under-byte-cap"
+run = "cargo nextest run --features pg-tests -E 'test(/^hook::rules_stay_under_their_byte_cap/)'"
+
+# Given owner and project instructions at 4,000 bytes each, 8 held human-created tasks,
+#   one human message and 100 urgent peer messages
+# When a session starts (source: startup)
+# Then stdout fits 8,000 bytes, the context starts with the full rules, and at least
+#   150 bytes of the owner's text come between its header and the cut marker
+[[spec]]
+name = "session-start-keeps-owner-text"
+run = "cargo nextest run --features pg-tests -E 'test(/^hook::session_start_keeps_150_bytes_of_owner_instructions/)'"

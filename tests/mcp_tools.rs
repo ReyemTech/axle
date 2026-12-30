@@ -5014,10 +5014,8 @@ store_matrix!(
 fn instructions_line_present() {
     let rule = "Write a session handoff only when Axle asks, your user asks (`reason: user`) \
                 or context is full (`reason: context`).";
+    // The server instructions carry it; the harness rules leave it out to save hook room.
     assert!(axle::mcp::INSTRUCTIONS.contains(rule));
-    assert!(axle::install::INSTRUCTIONS.contains(rule));
-    let docs = include_str!("../docs/harnesses/claude-code.md");
-    assert!(docs.contains(rule), "docs/harnesses/claude-code.md");
 }
 
 #[test]
@@ -5025,10 +5023,8 @@ fn upgrade_rule_present() {
     let rule = "When Axle says axl is outdated, ask the user whether to upgrade; only after a \
                 yes, run `axl upgrade --yes` (nothing else), then ask them to restart the \
                 session.";
+    // The server instructions carry it; the harness rules leave it out to save hook room.
     assert!(axle::mcp::INSTRUCTIONS.contains(rule));
-    assert!(axle::install::INSTRUCTIONS.contains(rule));
-    let docs = include_str!("../docs/harnesses/claude-code.md");
-    assert!(docs.contains(rule), "docs/harnesses/claude-code.md");
 }
 
 // ---------------------------------------------------------------- task priority
