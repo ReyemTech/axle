@@ -1434,6 +1434,59 @@ store_matrix!(
     }
 );
 
+// `delivery_followup_days` over a window with merges before it: a merge with files and its
+// possible follow-up (a fix sharing a file, naming nothing) before `since` count for
+// nothing; inside it, file records are the merges with files and the possible follow-ups
+// those of the window's merges.
+store_matrix!(
+    followup_days_match_outcomes_with_files_and_old_possibles,
+    |store: Arc<dyn Store>| async move {
+        use axle::delivery::followups::count;
+        use axle::store::sum_days;
+        let until = T0 + Duration::days(30);
+        let since = until - Duration::days(10);
+        let day = |d: i64| since + Duration::days(d);
+        record(&*store, Pr::new(1, day(-5), "feat: old", &["src/a.rs"])).await;
+        record(&*store, Pr::new(2, day(-4), "fix: overlap", &["src/a.rs"])).await;
+        record(&*store, Pr::new(3, day(1), "feat: new", &["src/b.rs"])).await;
+        record(&*store, Pr::new(4, day(2), "fix: overlap", &["src/b.rs"])).await;
+        record(&*store, Pr::new(5, day(3), "feat: no files", &[])).await;
+        let mut revert = Pr::new(6, day(4), "Revert \"feat: no files\"", &[]);
+        revert.body = Some("Reverts o/r#5");
+        record(&*store, revert).await;
+        assert_eq!(followup(&*store, 2).await, ff(1));
+        assert_eq!(followup(&*store, 4).await, ff(3));
+        assert_eq!(followup(&*store, 6).await, rv(5));
+        let filter = all(since, until);
+        let expected = count(
+            &store.delivery_merge_outcomes(&filter).await.unwrap(),
+            since,
+            until,
+        );
+        let days = store.delivery_followup_days(&filter).await.unwrap();
+        let actual = sum_days(&days, 0, 10);
+        assert_eq!(
+            (
+                actual.merges,
+                actual.followed_up,
+                actual.reverted,
+                actual.fixed_forward,
+                actual.fixed_by_hunk,
+            ),
+            (
+                expected.merges,
+                expected.followed_up,
+                expected.reverted,
+                expected.fixed_forward,
+                expected.fixed_by_hunk,
+            )
+        );
+        assert_eq!(actual.merges, 4, "{actual:?}");
+        assert_eq!(actual.file_records, 2, "#3 and #4 have files: {actual:?}");
+        assert_eq!(actual.possible_followups, 1, "#4 of #3 only: {actual:?}");
+    }
+);
+
 /// Records a merge of one file with its new-side and base-side ranges (`None`: not read).
 async fn record_ranges(
     store: &dyn Store,

@@ -1486,3 +1486,246 @@ async fn wake_routing_calls() {
     }
     assert_eq!(turn_by.get("count_wake_attempts"), None);
 }
+
+/// Delivery history `/ui/metrics` reads: `merges` merges of five files each in the last 30
+/// days, and `features` done feature trees (a root with a PR and two claimed, completed
+/// children, each with its work spans).
+async fn add_metrics_history(board: &Board, merges: i64, features: usize) {
+    let store = &board.state.store;
+    let files: Vec<String> = (0..5).map(|f| format!("src/area/f{f}.rs")).collect();
+    let revert = axle::delivery::followups::RevertMarks::default();
+    for n in 0..merges {
+        let title = format!("feat: history {n}");
+        store
+            .record_delivery_merge(&axle::store::DeliveryMergeWrite {
+                repo: "acme/p0",
+                number: 5_000 + n,
+                title: &title,
+                merge_sha: None,
+                merged_at: T0 - time::Duration::hours(1 + n),
+                merged_by: None,
+                is_release: false,
+                revert: &revert,
+                body_read: false,
+                files: &files,
+                hunks: None,
+                base_hunks: None,
+                observed_at: None,
+                additions: Some(n),
+                deletions: Some(1),
+                opened_at: None,
+            })
+            .await
+            .unwrap();
+    }
+    let a = board.agents[0].clone();
+    let done = Completion {
+        summary: "done".into(),
+        ..Completion::default()
+    };
+    for f in 0..features {
+        let new = |title: String, parent: Option<TaskId>| NewTask {
+            project_id: a.agent.project_id.unwrap(),
+            parent_id: parent,
+            title,
+            body: "body".into(),
+            requires_plan: Some(false),
+            ..NewTask::default()
+        };
+        let root = board
+            .state
+            .tasks
+            .create(Caller::Agent(&a), new(format!("feature {f}"), None))
+            .await
+            .unwrap();
+        board.state.tasks.claim(&a, root.id).await.unwrap();
+        for c in 0..2 {
+            let kid = board
+                .state
+                .tasks
+                .create(
+                    Caller::Agent(&a),
+                    new(format!("step {f}.{c}"), Some(root.id)),
+                )
+                .await
+                .unwrap();
+            board.state.tasks.claim(&a, kid.id).await.unwrap();
+            board
+                .state
+                .tasks
+                .complete(&a, kid.id, done.clone())
+                .await
+                .unwrap();
+        }
+        board
+            .state
+            .delivery
+            .link_pr(
+                Caller::Agent(&a),
+                root.id,
+                &format!("https://github.com/acme/p0/pull/{}", 9_000 + f),
+            )
+            .await
+            .unwrap();
+        board
+            .state
+            .tasks
+            .complete(&a, root.id, done.clone())
+            .await
+            .unwrap();
+        // Delivering with its PR: the human marks it done.
+        board.state.delivery.mark_done(root.id).await.unwrap();
+        let root = board.state.store.get_task(root.id).await.unwrap().unwrap();
+        assert_eq!(root.status, TaskStatus::Done);
+    }
+}
+
+/// `/ui/metrics` reads a bounded set of statements whatever the history: with 40 more merges
+/// with files and 6 more feature trees with spans, the page makes the same calls by method,
+/// still 10.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_calls_do_not_grow_with_history() {
+    let (board, _db) = seed().await;
+    for path in ["/ui/", "/ui/board", "/ui/needs", "/ui/pulse", "/ui/metrics"] {
+        board.ui(path).await;
+    }
+    let before = board.ui("/ui/metrics").await;
+    add_metrics_history(&board, 40, 6).await;
+    for path in ["/ui/pulse", "/ui/metrics"] {
+        board.ui(path).await;
+    }
+    let after = board.ui("/ui/metrics").await;
+    report(&[
+        ("GET /ui/metrics", &before),
+        ("GET /ui/metrics (history)", &after),
+    ]);
+    assert_eq!(after.by_method, before.by_method);
+    assert!(
+        after.calls <= 10,
+        "{} calls: {:?}",
+        after.calls,
+        after.by_method
+    );
+}
+
+/// Backlog tasks in project 0: `leaves` plain ones, then (when `shapes`) two with a parked
+/// child and one blocked by a parked task. Returns the selectable ids, shapes first.
+async fn add_backlog(board: &Board, leaves: usize, shapes: bool) -> Vec<TaskId> {
+    let a = board.agents[0].clone();
+    let new = |title: String, parent: Option<TaskId>, blocked_by: Vec<TaskId>| NewTask {
+        project_id: a.agent.project_id.unwrap(),
+        parent_id: parent,
+        title,
+        body: "body".into(),
+        requires_plan: Some(false),
+        backlog: true,
+        blocked_by,
+        ..NewTask::default()
+    };
+    let create = |task: NewTask| {
+        let a = &a;
+        async move {
+            board
+                .state
+                .tasks
+                .create(Caller::Agent(a), task)
+                .await
+                .unwrap()
+                .id
+        }
+    };
+    let mut ids = Vec::new();
+    if shapes {
+        for e in 0..2 {
+            let epic = create(new(format!("epic {e}"), None, vec![])).await;
+            create(new(format!("epic {e} step"), Some(epic), vec![])).await;
+            ids.push(epic);
+        }
+        // Its blocker stays parked and is not selected.
+        let blocker = create(new("blocker".into(), None, vec![])).await;
+        ids.push(create(new("blocked".into(), None, vec![blocker])).await);
+    }
+    for n in 0..leaves {
+        ids.push(create(new(format!("leaf {n}"), None, vec![])).await);
+    }
+    ids
+}
+
+fn bulk_query(action: &str, ids: &[TaskId]) -> String {
+    let mut q = vec![("action".to_string(), action.to_string())];
+    q.extend(ids.iter().map(|i| ("id".to_string(), i.to_string())));
+    serde_urlencoded::to_string(&q).unwrap()
+}
+
+/// The bulk Start review reads its selection's trees a level at a time and their blockers
+/// once: 4 and 8 selected backlog tasks (two with a parked child, one blocked by a parked
+/// task) cost the same calls, at most 8.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_review_calls_do_not_grow_per_task() {
+    let (board, _db) = seed().await;
+    let ids = add_backlog(&board, 5, true).await;
+    let (cookie, _) = board.session().await;
+    let mut costs = Vec::new();
+    for n in [4, 8] {
+        let path = format!("/ui/backlog/bulk?{}", bulk_query("start", &ids[..n]));
+        // Warm the top bar's counts, as an open tab keeps them.
+        board.in_session("GET", &path, &cookie, &[], None).await;
+        let (cost, html) = board.in_session("GET", &path, &cookie, &[], None).await;
+        assert!(html.contains("Starts 2 tasks"), "{html}");
+        assert!(
+            html.contains("blocked by tasks still in the backlog"),
+            "{html}"
+        );
+        costs.push(cost);
+    }
+    report(&[
+        ("GET /ui/backlog/bulk (4)", &costs[0]),
+        ("GET /ui/backlog/bulk (8)", &costs[1]),
+    ]);
+    assert_eq!(costs[0].by_method, costs[1].by_method);
+    assert!(
+        costs[1].calls <= 8,
+        "{} calls: {:?}",
+        costs[1].calls,
+        costs[1].by_method
+    );
+}
+
+/// Bulk Start applies each task in its own guarded change, so its cost is linear: on two
+/// fresh boards, starting 8 leaves costs `PER_TASK` calls a task more than starting 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bulk_apply_calls_are_linear() {
+    // Per started leaf: `get_task` (Start's existence check), `start_backlog` (the one
+    // guarded transaction), and the change notice's `task_projects` (who to tell) and
+    // `insert_outbox` (the event).
+    const PER_TASK: u64 = 4;
+    let mut costs = Vec::new();
+    for n in [4usize, 8] {
+        let (board, _db) = seed().await;
+        let ids = add_backlog(&board, n, false).await;
+        let (cookie, csrf) = board.session().await;
+        let back = format!("/ui/backlog/bulk?{}", bulk_query("start", &ids));
+        board.in_session("GET", &back, &cookie, &[], None).await;
+        let form = format!(
+            "csrf={csrf}&back=%2Fui%2Fbacklog&{}",
+            bulk_query("start", &ids)
+        );
+        let (cost, html) = board
+            .in_session("POST", "/ui/backlog/bulk", &cookie, &[], Some(form))
+            .await;
+        assert!(html.contains(&format!("{n} started")), "{html}");
+        costs.push(cost);
+    }
+    report(&[
+        ("POST /ui/backlog/bulk (4)", &costs[0]),
+        ("POST /ui/backlog/bulk (8)", &costs[1]),
+    ]);
+    let grew = costs[1].calls - costs[0].calls;
+    assert_eq!(
+        (grew % 4, grew / 4),
+        (0, PER_TASK),
+        "4 more tasks cost {grew} more calls: {:?} vs {:?}",
+        costs[0].by_method,
+        costs[1].by_method
+    );
+}

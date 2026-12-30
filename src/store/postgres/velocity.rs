@@ -32,6 +32,47 @@ const TREES: &str = "WITH RECURSIVE roots AS (
           JOIN task_prs p ON p.scope_id = axl_current_scope() AND p.task_id = x.id
     )";
 
+/// `feature_flow`'s features. Binds: since, until, project.
+pub static FEATURES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{TREES}
+         , agg AS (
+             SELECT x.root, MIN(f.claimed_at) AS started_at,
+                    COUNT(*) FILTER (WHERE x.id <> x.root AND x.status <> 'cancelled') AS steps
+               FROM features r JOIN tree x ON x.root = r.root
+               LEFT JOIN task_flow f ON f.scope_id = axl_current_scope() AND f.task_id = x.id
+              GROUP BY x.root)
+         SELECT t.id, t.project_id, t.title, t.done_at, a.started_at, a.steps
+           FROM agg a
+           JOIN tasks t ON t.scope_id = axl_current_scope() AND t.id = a.root
+          ORDER BY t.done_at, t.id"
+    )
+});
+
+/// `feature_flow`'s spans of the features' trees. Binds: since, until, project.
+pub static SPANS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{TREES}
+         SELECT x.root, s.id, s.task_id, s.lane, s.kind, s.started_at, s.ended_at,
+                s.ref, s.label
+           FROM features r JOIN tree x ON x.root = r.root
+           JOIN task_spans s ON s.scope_id = axl_current_scope() AND s.task_id = x.id
+          ORDER BY s.started_at, s.id"
+    )
+});
+
+/// `wip_spans`' statement. Binds: since, until, project.
+pub const WIP_SPANS: &str =
+    "SELECT s.id, s.task_id, s.lane, s.kind, s.started_at, s.ended_at, s.ref, s.label
+       FROM task_spans s
+       JOIN tasks t ON t.scope_id = axl_current_scope() AND t.id = s.task_id
+      WHERE s.scope_id = axl_current_scope()
+        AND ((s.lane = 'agent' AND s.kind IN ('work', 'blocked', 'review', 'delivering'))
+             OR (s.lane = 'owner' AND s.kind = 'blocked_on_you'))
+        AND (s.ended_at >= $1 OR s.ended_at IS NULL) AND s.started_at < $2
+        AND ($3::uuid IS NULL OR t.project_id = $3::uuid)
+      ORDER BY s.started_at, s.id";
+
 impl PostgresStore {
     pub(super) async fn velocity_merges(
         &self,
@@ -82,32 +123,6 @@ impl PostgresStore {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<FeatureFlow>> {
-        static FEATURES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            format!(
-                "{TREES}
-                 SELECT t.id, t.project_id, t.title, t.done_at,
-                        (SELECT MIN(f.claimed_at) FROM tree x
-                           JOIN task_flow f ON f.scope_id = axl_current_scope()
-                            AND f.task_id = x.id
-                          WHERE x.root = t.id) AS started_at,
-                        (SELECT COUNT(*) FROM tree x
-                          WHERE x.root = t.id AND x.id <> t.id
-                            AND x.status <> 'cancelled') AS steps
-                   FROM features r
-                   JOIN tasks t ON t.scope_id = axl_current_scope() AND t.id = r.root
-                  ORDER BY t.done_at, t.id"
-            )
-        });
-        static SPANS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            format!(
-                "{TREES}
-                 SELECT x.root, s.id, s.task_id, s.lane, s.kind, s.started_at, s.ended_at,
-                        s.ref, s.label
-                   FROM features r JOIN tree x ON x.root = r.root
-                   JOIN task_spans s ON s.scope_id = axl_current_scope() AND s.task_id = x.id
-                  ORDER BY s.started_at, s.id"
-            )
-        });
         let mut tx = self.db.snapshot().await?;
         let bind = |q: &'static str| {
             sqlx::query(q)
@@ -131,10 +146,15 @@ impl PostgresStore {
                 })
             })
             .collect::<StoreResult<Vec<_>>>()?;
+        let at: std::collections::HashMap<TaskId, usize> = out
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.task_id, i))
+            .collect();
         for r in &spans {
             let root = TaskId::from(r.try_get::<Uuid, _>("root")?);
-            if let Some(f) = out.iter_mut().find(|f| f.task_id == root) {
-                f.spans.push(span_from(r)?);
+            if let Some(&i) = at.get(&root) {
+                out[i].spans.push(span_from(r)?);
             }
         }
         Ok(out)
@@ -144,22 +164,12 @@ impl PostgresStore {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<TaskSpan>> {
-        let rows = sqlx::query(
-            "SELECT s.id, s.task_id, s.lane, s.kind, s.started_at, s.ended_at, s.ref, s.label
-               FROM task_spans s
-               JOIN tasks t ON t.scope_id = axl_current_scope() AND t.id = s.task_id
-              WHERE s.scope_id = axl_current_scope()
-                AND ((s.lane = 'agent' AND s.kind IN ('work', 'blocked', 'review', 'delivering'))
-                     OR (s.lane = 'owner' AND s.kind = 'blocked_on_you'))
-                AND (s.ended_at >= $1 OR s.ended_at IS NULL) AND s.started_at < $2
-                AND ($3::uuid IS NULL OR t.project_id = $3::uuid)
-              ORDER BY s.started_at, s.id",
-        )
-        .bind(filter.since)
-        .bind(filter.until)
-        .bind(filter.project.map(|p| p.as_uuid()))
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+        let rows = sqlx::query(WIP_SPANS)
+            .bind(filter.since)
+            .bind(filter.until)
+            .bind(filter.project.map(|p| p.as_uuid()))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
         rows.iter().map(span_from).collect()
     }
 

@@ -739,6 +739,159 @@ impl Seeder {
         .await;
     }
 
+    /// What `/ui/metrics`' velocity, follow-up and guardrail reads walk besides `delivery`'s
+    /// merges: every fifth done task (`i % 20` in 0, 5, 10) is a feature root with a merged
+    /// PR and three children (two done, one cancelled, each claimed); six spans per task
+    /// (agent work, review and delivering, owner wait, CI, push; a live task's work span still
+    /// open); two `checked` events per task with a rule result payload (a block, an override
+    /// and a pass); eight changed files per merge; a merge-queue event per four merges over
+    /// 120 days; and 2,000 released versions over 400 days. Seed `base`, `tasks` and
+    /// `delivery`'s merges first (`task_flow` after this, so the children's claims count).
+    pub async fn metrics(&self) {
+        let scope = &self.scope;
+        let (t, m) = (self.sizes.tasks, self.sizes.merges);
+        let back = |row: &str| format!("7200 + ({row}) * {} / {t}", 400 * DAY);
+        let root = "(i / 3)";
+        let roots = format!("{root} % 20 IN (0, 5, 10)");
+        let n = self.numbers(t * 3);
+        let (child, parent) = (self.uid(70, "i"), self.uid(20, root));
+        let project = self.uid(1, &format!("({root} % 30) % 5"));
+        let (created, done) = (
+            self.ago(&format!("{} - 300", back(root))),
+            self.ago(&format!("{} - 1800", back(root))),
+        );
+        self.run(
+            "metrics children",
+            format!(
+                "{n} INSERT INTO tasks (scope_id, id, project_id, parent_id, title, status,
+                                    created_at, updated_at, done_at)
+             SELECT {scope}, {child}, {project}, {parent}, 'bench step ' || i,
+                    CASE WHEN i % 3 = 2 THEN 'cancelled' ELSE 'done' END,
+                    {created}, {done}, {done}
+               FROM n WHERE {roots}"
+            ),
+        )
+        .await;
+        let (id, session) = (self.uid(71, "i"), self.uid(3, "i % 30"));
+        let claimed = self.ago(&format!("{} - 600", back(root)));
+        self.run(
+            "metrics children claimed",
+            format!(
+                "{n} INSERT INTO task_events (scope_id, id, task_id, kind, actor_session_id,
+                                          created_at)
+             SELECT {scope}, {id}, {child}, 'claimed', {session}, {claimed}
+               FROM n WHERE {roots}"
+            ),
+        )
+        .await;
+        let n = self.numbers(t);
+        let (task, project) = (self.uid(20, "i"), self.uid(1, "(i % 30) % 5"));
+        let merged = self.ago(&format!("{} - 1800", back("i")));
+        self.run(
+            "metrics root prs",
+            format!(
+                "{n} INSERT INTO task_prs (scope_id, task_id, project_id, repo, number, url,
+                     linked_by, head_ref, base_ref, head_sha, state, merged_at, ci_state,
+                     ci_failing, linked_at, default_branch, mergeable)
+             SELECT {scope}, {task}, {project}, 'bench/f' || (i % {REPOS}), 100000 + i,
+                    'https://github.com/bench/f' || (i % {REPOS}) || '/pull/' || (100000 + i),
+                    'agent', 'f' || i, 'main', 'fh' || i, 'merged', {merged}, 'passing',
+                    {}, {merged}, 'main', 'clean'
+               FROM n WHERE i % 20 IN (0, 5, 10)
+             ON CONFLICT DO NOTHING",
+                self.json("[]")
+            ),
+        )
+        .await;
+        let n = self.numbers(t * 6);
+        let (id, task) = (self.uid(73, "i"), self.uid(20, "(i / 6)"));
+        let start = format!("{} - 600 - (i % 6) * 300", back("(i / 6)"));
+        let (started, ended) = (self.ago(&start), self.ago(&format!("{start} - 250")));
+        self.run(
+            "metrics task_spans",
+            format!(
+                "{n} INSERT INTO task_spans (scope_id, id, task_id, lane, kind, started_at,
+                                         ended_at, label)
+             SELECT {scope}, {id}, {task},
+                    CASE i % 6 WHEN 3 THEN 'owner' WHEN 4 THEN 'ci' WHEN 5 THEN 'push'
+                         ELSE 'agent' END,
+                    CASE i % 6 WHEN 0 THEN 'work' WHEN 1 THEN 'review' WHEN 2 THEN 'delivering'
+                         WHEN 3 THEN 'blocked_on_you' WHEN 4 THEN 'run' ELSE 'push' END,
+                    {started},
+                    CASE WHEN i % 6 = 0 AND (i / 6) % 20 IN (16, 19) THEN NULL ELSE {ended} END,
+                    ''
+               FROM n"
+            ),
+        )
+        .await;
+        let n = self.numbers(t * 2);
+        let (id, task, session) = (
+            self.uid(74, "i"),
+            self.uid(20, "(i / 2)"),
+            self.uid(3, "(i / 2) % 30"),
+        );
+        let at = self.ago(&format!("{} - 1200 - (i % 2) * 60", back("(i / 2)")));
+        let rules = r#"[{"id":"scope","status":"block"},{"id":"specs","status":"override"},{"id":"lint","status":"pass"}]"#;
+        let payload = if self.raw.is_sqlite() {
+            format!(r#"'{{"run_id":"run' || i || '","head":"h' || i || '","rules":{rules}}}'"#)
+        } else {
+            format!(
+                r#"('{{"run_id":"run' || i || '","head":"h' || i || '","rules":{rules}}}')::jsonb"#
+            )
+        };
+        self.run(
+            "metrics checked events",
+            format!(
+                "{n} INSERT INTO task_events (scope_id, id, task_id, kind, actor_session_id,
+                                          payload, created_at)
+             SELECT {scope}, {id}, {task}, 'checked', {session}, {payload}, {at} FROM n"
+            ),
+        )
+        .await;
+        let n = self.numbers(m * 8);
+        let at = self.ago(&format!("(i / 8) * {} / {m}", 400 * DAY));
+        self.run(
+            "metrics delivery_merge_files",
+            format!(
+                "{n} INSERT INTO delivery_merge_files (scope_id, repo, number, path, merged_at)
+             SELECT {scope}, 'bench/r' || ((i / 8) % {REPOS}), 1 + (i / 8) / {REPOS},
+                    'src/area' || (i % 8) || '/file' || ((i / 8) % 50) || '.rs', {at}
+               FROM n"
+            ),
+        )
+        .await;
+        let q = m / 4;
+        let n = self.numbers(q);
+        let (id, project) = (self.uid(75, "i"), self.uid(1, "i % 5"));
+        let at = self.ago(&format!("i * {} / {q}", 120 * DAY));
+        self.run(
+            "metrics merge_queue_events",
+            format!(
+                "{n} INSERT INTO merge_queue_events (scope_id, id, project_id, repo, number, kind,
+                                                 head, at, dedupe_key)
+             SELECT {scope}, {id}, {project}, 'bench/r' || (i % {REPOS}), 1 + i / {REPOS},
+                    CASE i % 4 WHEN 0 THEN 'formed' WHEN 1 THEN 'merged' WHEN 2 THEN 'dequeued'
+                         ELSE 'invalidated' END,
+                    'h' || i, {at}, 'bench' || i
+               FROM n"
+            ),
+        )
+        .await;
+        let n = self.numbers(2_000);
+        let (project, at) = (
+            self.uid(1, "i % 5"),
+            self.ago(&format!("i * {} / 2000", 400 * DAY)),
+        );
+        self.run(
+            "metrics delivery_versions",
+            format!(
+                "{n} INSERT INTO delivery_versions (scope_id, project_id, version, released_at)
+             SELECT {scope}, {project}, 'v0.' || i, {at} FROM n"
+            ),
+        )
+        .await;
+    }
+
     /// Leaves every one of the human's receipt rows (`ui`'s, one message in five) unacked,
     /// with the inbox sequence a live server gives them (the message's `seq`). Seed `ui` first.
     pub async fn human_unread(&self) {

@@ -829,6 +829,119 @@ store_matrix!(feature_flow_needs_a_pr_in_the_tree, |store: Arc<
     assert!(elsewhere.is_empty());
 });
 
+// A feature's tree: a root with three children, one cancelled and one never claimed (marked
+// done by the human). Its steps are the children not cancelled, its start the earliest
+// claim anywhere in the tree (a child's, before the root's), and each span lands on its own
+// feature, not on a second one finished in the same window.
+store_matrix!(
+    feature_flow_counts_steps_and_start_over_a_tree,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::tasks::DoneScope;
+        let work = Work::new(&store, "github.com/acme/metrics").await;
+        work.clock.advance(SINCE - START + Duration::hours(1));
+        let t = SINCE + Duration::hours(1);
+        let child = |parent: axle::domain::TaskId, title: &'static str| {
+            let work = &work;
+            async move {
+                work.tasks
+                    .create(
+                        Caller::Human,
+                        NewTask {
+                            project_id: work.project,
+                            parent_id: Some(parent),
+                            title: title.into(),
+                            ..NewTask::default()
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let st = &store;
+        let done = |task: axle::domain::TaskId| {
+            let work = &work;
+            async move {
+                if st.get_task(task).await.unwrap().unwrap().status == TaskStatus::Done {
+                    return;
+                }
+                work.tasks
+                    .complete(
+                        &work.owner,
+                        task,
+                        Completion {
+                            summary: "Done".into(),
+                            ..Completion::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let root = work.create("feature").await;
+        let worked = child(root.id, "worked").await;
+        let dropped = child(root.id, "dropped").await;
+        let unclaimed = child(root.id, "unclaimed").await;
+        work.claim(&worked).await;
+        work.clock.advance(Duration::hours(1));
+        work.claim(&root).await;
+        work.link(&root, "acme/metrics", 1).await;
+        work.tasks.cancel(Caller::Human, dropped.id).await.unwrap();
+        work.tasks
+            .mark_done_by_human(unclaimed.id, None, DoneScope::Only)
+            .await
+            .unwrap();
+        let other = work.create("other feature").await;
+        let other_step = child(other.id, "other step").await;
+        work.claim(&other).await;
+        work.claim(&other_step).await;
+        work.link(&other_step, "acme/metrics", 2).await;
+        work.clock.advance(Duration::hours(5));
+        done(worked.id).await;
+        done(root.id).await;
+        done(other_step.id).await;
+        done(other.id).await;
+        let features = store
+            .feature_flow(&window(Some(work.project)))
+            .await
+            .unwrap();
+        assert_eq!(features.len(), 2, "{features:?}");
+        let f = features.iter().find(|f| f.task_id == root.id).unwrap();
+        assert_eq!(f.steps, 2, "worked and unclaimed; not the cancelled one");
+        assert_eq!(
+            f.started_at,
+            Some(t),
+            "the child's claim, before the root's"
+        );
+        let tree = [root.id, worked.id, dropped.id, unclaimed.id];
+        assert!(
+            f.spans
+                .iter()
+                .any(|s| s.task_id == worked.id && s.kind == "work"),
+            "{:?}",
+            f.spans
+        );
+        assert!(
+            f.spans.iter().all(|s| tree.contains(&s.task_id)),
+            "{:?}",
+            f.spans
+        );
+        let o = features.iter().find(|f| f.task_id == other.id).unwrap();
+        assert_eq!(o.steps, 1);
+        assert!(
+            o.spans.iter().any(|s| s.task_id == other_step.id),
+            "{:?}",
+            o.spans
+        );
+        assert!(
+            o.spans
+                .iter()
+                .all(|s| [other.id, other_step.id].contains(&s.task_id)),
+            "{:?}",
+            o.spans
+        );
+    }
+);
+
 store_matrix!(wip_by_day_counts_each_status_once, |store: Arc<
     dyn Store,
 >| async move {

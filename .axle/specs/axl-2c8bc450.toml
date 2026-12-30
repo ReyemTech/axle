@@ -1,0 +1,43 @@
+# .axle/specs/axl-2c8bc450.toml: bound the /ui/metrics reads and batch the bulk start preview
+
+# given: the query_count board plus extra merges with files, feature trees and spans
+# when: GET /ui/metrics is served before and after the extra history
+# then: it is still 10 store calls
+[[spec]]
+name = "metrics-budget-holds-with-history"
+run = "cargo nextest run --features pg-tests -E 'test(/^query_count::metrics_calls_do_not_grow_with_history/)'"
+
+# given: merges with and without files, and possibles older than the window
+# when: delivery_followup_days is read on both backends
+# then: each day's counts match the merge outcomes inside the window
+[[spec]]
+name = "followup-days-unchanged"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_delivery_merges::followup_days_match_outcomes_with_files_and_old_possibles/)'"
+
+# given: a root with a PR and 3 children, one cancelled and one unclaimed
+# when: feature_flow is read on both backends
+# then: steps == 2, the earliest claim is the start, and spans attach to the right root
+[[spec]]
+name = "feature-flow-unchanged"
+run = "cargo nextest run --features pg-tests -E 'test(/feature_flow_counts_steps_and_start_over_a_tree/)'"
+
+# given: 4 and 8 backlog tasks, two with a child and one blocked by a backlog task
+# when: the bulk Start review is rendered
+# then: both selections cost the same number of store calls, at most 8
+[[spec]]
+name = "bulk-review-not-n-plus-one"
+run = "cargo nextest run --features pg-tests -E 'test(/^query_count::bulk_review_calls_do_not_grow_per_task/)'"
+
+# given: 4 and 8 leaf backlog tasks
+# when: bulk Start is applied
+# then: the per-task cost (c8 - c4) / 4 equals the pinned constant
+[[spec]]
+name = "bulk-apply-cost-pinned"
+run = "cargo nextest run --features pg-tests -E 'test(/^query_count::bulk_apply_calls_are_linear/)'"
+
+# given: an overlapping selection, a plan-only subtree, parked blockers inside and outside a root's subtree
+# when: start_previews is computed for the selection
+# then: each root's result equals start_preview for that root alone
+[[spec]]
+name = "batch-preview-equals-single"
+run = "cargo nextest run --features pg-tests -E 'test(/start_previews_match_single_previews/)'"

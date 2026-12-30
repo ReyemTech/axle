@@ -215,6 +215,18 @@ impl TaskService {
         ids: &[TaskId],
     ) -> Result<Vec<BulkItem>, TaskError> {
         let mut tasks = self.read_all(ids).await?;
+        // Every Start's preview in one batch, not a tree walk per task.
+        let previews = if action == BulkAction::Start {
+            let roots: Vec<Task> = ids
+                .iter()
+                .filter_map(|id| tasks.get(id))
+                .filter(|t| skip_of(action, Some(t)).is_none())
+                .cloned()
+                .collect();
+            self.start_previews(&roots).await?
+        } else {
+            HashMap::new()
+        };
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let task = tasks.remove(id);
@@ -230,7 +242,7 @@ impl TaskService {
                 && item.skip.is_none()
                 && let Some(t) = &item.task
             {
-                let (starts, gated) = self.start_preview(*id).await?;
+                let (starts, gated) = previews.get(id).copied().unwrap_or_default();
                 if starts == 0 {
                     item.skip = Some(SkipReason::NothingToStart);
                 }
