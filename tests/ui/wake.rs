@@ -442,8 +442,11 @@ async fn the_task_page_wake_form_uses_the_picker_and_records_it() {
     assert_eq!(select_texts(&page, "details.task-wake summary"), ["Wake…"]);
     assert!(
         page.body.contains(&format!(
-            "hx-get=\"{path}/wake\" hx-trigger=\"toggle once from:closest details\""
+            "hx-get=\"{path}/wake\" hx-trigger=\"toggle once from:closest details\" \
+             hx-select=\"unset\""
         )),
+        // Inside #task-live, whose hx-select="#task-live" would otherwise be inherited
+        // and swap in nothing from the panel fragment.
         "{}",
         page.body
     );
