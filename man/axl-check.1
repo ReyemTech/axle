@@ -6,7 +6,7 @@
 .SH NAME
 axl\-check \- Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no \-\-reason or a spec fails
 .SH SYNOPSIS
-\fBaxl check\fR [\fB\-\-reason\fR \fIRULE=WHY\fR] [\fB\-\-all\fR] [\fB\-\-no\-report\fR] [\fB\-\-json\fR]
+\fBaxl check\fR [\fB\-\-reason\fR \fIRULE=WHY\fR] [\fB\-\-all\fR] [\fB\-\-no\-report\fR] [\fB\-\-json\fR] [\fB\-\-review\fR \fIREVIEWER:OUTCOME\fR]
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -26,6 +26,9 @@ Do not post the result to the Axle server (for CI)
 .TP
 \fB\-\-json\fR
 Print the result as JSON instead of the tables and the Markdown blocks
+.TP
+\fB\-\-review\fR \fI<REVIEWER:OUTCOME>\fR
+Record a local PR review result: codex:clean, codex:findings, claude:clean or claude:findings
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
