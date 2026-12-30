@@ -289,7 +289,9 @@ an agent token is a **viewer** in the scopes it is granted, and the admin secret
   does not know `404 unknown_project`. A change is recorded in the setting's history and
   published like a change made on the Settings page.
 - **Manual actions** perform an embedder's custom action kind through its registered
-  handler (built-in kinds need the rule's snapshot and task: `409 builtin_kind`; a kind no
+  handler, or Axle's own `axle.pr_checklist_item` (`params` `{"item", "extension",
+  "ticked"?}`: an extension's tick on a [checklist item](delivery.md#extra-items) at
+  `head_sha`; bad params are `failed` with the class `invalid_params`) (built-in kinds need the rule's snapshot and task: `409 builtin_kind`; a kind no
   handler performs is `404 unknown_kind`). The send ledger holds `manual:<key>`, so one key
   acts once: a repeat with the same body (members in any order) returns the first result
   with `replayed: true`, failures included; another body under the key is `409

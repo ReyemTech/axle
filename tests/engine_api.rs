@@ -579,6 +579,53 @@ async fn a_manual_action_acts_once_per_idempotency_key() {
 }
 
 #[tokio::test]
+async fn checklist_item_action_is_performed_over_http() {
+    let app = app(true).await;
+    let body = json!({
+        "kind": "axle.pr_checklist_item", "repo": "acme/web", "pr": 7, "head_sha": "aaa",
+        "params": {"item": "qa", "extension": "acme.qa"},
+    });
+    let post = |who: &'static str| {
+        let (app, body) = (&app, body.clone());
+        async move {
+            call(
+                app,
+                "POST",
+                "/v1/engine/actions",
+                Some(who),
+                &[("idempotency-key", "tick-1")],
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, _) = post("viewer").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a viewer cannot tick");
+    let (status, first) = post("human").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["outcome"], "done");
+    assert_eq!(first["replayed"], false);
+    let (status, again) = post("human").await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["action_id"], first["action_id"]);
+
+    let key = PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web".into(),
+        number: 7,
+    };
+    let marks = app.store.engine_marks(&key).await.unwrap();
+    let mark = marks
+        .iter()
+        .find(|m| m.rule == "pr_checklist_item:qa")
+        .expect("the item's mark");
+    assert_eq!(mark.head_sha, "aaa");
+    assert_eq!(mark.detail, json!({"extension": "acme.qa", "ticked": true}));
+}
+
+#[tokio::test]
 async fn the_default_sign_in_reads_with_nothing_and_writes_with_the_admin_secret() {
     let app = app(false).await;
     let (status, _) = call(&app, "GET", "/v1/engine/rules", None, &[], None).await;

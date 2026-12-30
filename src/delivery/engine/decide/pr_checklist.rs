@@ -42,13 +42,39 @@ pub struct ChecklistFacts {
 }
 
 /// One `delivery.pr_checklist_items` entry. It renders unticked; a tick someone makes on
-/// the PR is kept (the mark's `ticks`), across pushes unless `reset_on_push`.
+/// the PR is kept (the mark's `ticks`), across pushes unless `reset_on_push`. An item with
+/// a `check` (`extension:<name>`) is ticked only by that extension's mark at the head
+/// ([`ITEM_RULE_PREFIX`]`<id>`, `axle.pr_checklist_item`); a person's tick on it is dropped.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ExtraItem {
     pub id: String,
     pub text: String,
     #[serde(default)]
     pub reset_on_push: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+}
+
+/// The rule of the mark an extension's tick on an item writes: this, then the item id.
+pub const ITEM_RULE_PREFIX: &str = "pr_checklist_item:";
+
+/// Whether an extension ticked `item` (one with a `check`) at `head`: a mark of
+/// [`ITEM_RULE_PREFIX`]`<id>` there from the extension the item names, with `ticked`.
+fn extension_ticked(item: &ExtraItem, marks: &[EngineMark], head: &str) -> bool {
+    let Some(name) = item
+        .check
+        .as_deref()
+        .and_then(|c| c.strip_prefix("extension:"))
+    else {
+        return false;
+    };
+    let rule = format!("{ITEM_RULE_PREFIX}{}", item.id);
+    marks.iter().any(|m| {
+        m.rule == rule
+            && m.head_sha.eq_ignore_ascii_case(head)
+            && m.detail.get("ticked").and_then(|v| v.as_bool()) == Some(true)
+            && m.detail.get("extension").and_then(|v| v.as_str()) == Some(name)
+    })
 }
 
 /// The extra items' ticks a mark records: item id → the head its tick was first seen at.
@@ -277,10 +303,13 @@ pub fn render(
         item(false, "Review threads: some are unresolved".to_string())
     };
     for extra in &facts.items {
-        out += &item(
-            kept(extra, ticks, &s.change.head_sha),
-            format!("{} {}", extra.text, item_tag(&extra.id)),
-        );
+        let head = &s.change.head_sha;
+        let done = if extra.check.is_some() {
+            extension_ticked(extra, marks, head)
+        } else {
+            kept(extra, ticks, head)
+        };
+        out += &item(done, format!("{} {}", extra.text, item_tag(&extra.id)));
     }
     out + END
 }

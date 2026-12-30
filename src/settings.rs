@@ -794,8 +794,9 @@ pub static KEYS: [KeySpec; 93] = [
                of {\"id\", \"text\", \"reset_on_push\"}. An id is lowercase letters, digits \
                and -, unique; text is at most 120 characters; at most 20 items. They start \
                unticked; a tick someone makes on the PR is kept, across pushes too unless \
-               reset_on_push is true. A check field is reserved for items an extension ticks \
-               (a later release) and is refused for now.",
+               reset_on_push is true. An item with \"check\": \"extension:<name>\" is \
+               ticked only by that extension, per head (POST /v1/engine/actions, kind \
+               axle.pr_checklist_item); a tick someone makes on it is not kept.",
         kind: Kind::ChecklistItems,
         per_project: true,
         enforced: true,
@@ -2252,7 +2253,7 @@ const MAX_CHECKLIST_TEXT: usize = 120;
 fn checklist_items(v: &Value) -> Result<Value, String> {
     let items = v
         .as_array()
-        .ok_or_else(|| "must be a list of {id, text, reset_on_push} items".to_string())?;
+        .ok_or_else(|| "must be a list of {id, text, reset_on_push, check} items".to_string())?;
     if items.len() > MAX_CHECKLIST_ITEMS {
         return Err(format!("may hold at most {MAX_CHECKLIST_ITEMS} items"));
     }
@@ -2284,12 +2285,28 @@ fn checklist_items(v: &Value) -> Result<Value, String> {
         if !seen.insert(id) {
             return Err(format!("item id {id:?} appears twice"));
         }
-        if o.contains_key("check") {
-            return Err(format!(
-                "item {id}: check is reserved for items an extension ticks, which a later \
-                 release adds"
-            ));
-        }
+        let check = match o.get("check") {
+            None => None,
+            Some(c) => Some(
+                c.as_str()
+                    .filter(|c| {
+                        c.strip_prefix("extension:").is_some_and(|name| {
+                            (1..=64).contains(&name.len())
+                                && name.chars().all(|c| {
+                                    c.is_ascii_lowercase()
+                                        || c.is_ascii_digit()
+                                        || matches!(c, '.' | '_' | '-')
+                                })
+                        })
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "item {id}: check must be \"extension:<name>\", a name of at most \
+                             64 lowercase letters, digits, ., _ and -"
+                        )
+                    })?,
+            ),
+        };
         let text = o
             .get("text")
             .and_then(Value::as_str)
@@ -2310,7 +2327,17 @@ fn checklist_items(v: &Value) -> Result<Value, String> {
                 .as_bool()
                 .ok_or_else(|| format!("item {id}: reset_on_push must be true or false"))?,
         };
-        out.push(json!({"id": id, "text": text, "reset_on_push": reset}));
+        if check.is_some() && reset {
+            return Err(format!(
+                "item {id}: an item an extension ticks cannot also reset_on_push; its tick is \
+                 already for one head"
+            ));
+        }
+        let mut item = json!({"id": id, "text": text, "reset_on_push": reset});
+        if let Some(check) = check {
+            item["check"] = json!(check);
+        }
+        out.push(item);
     }
     Ok(Value::Array(out))
 }
@@ -6062,10 +6089,38 @@ mod tests {
             .collect();
         assert!(bad(Value::Array(many)).contains("at most 20"));
         assert!(bad(json!([{"id": "qa", "text": "x".repeat(121)}])).contains("120"));
-        assert!(
-            bad(json!([{"id": "qa", "text": "t", "check": "extension:ci"}])).contains("reserved")
-        );
         assert!(bad(json!([{"id": "qa", "text": "t", "color": "red"}])).contains("unknown field"));
+    }
+
+    #[test]
+    fn checklist_item_check_names_an_extension() {
+        let spec = spec("delivery.pr_checklist_items").unwrap();
+        assert_eq!(
+            spec.validate(&json!([{"id": "qa", "text": "QA", "check": "extension:acme.qa_1-x"}]))
+                .unwrap(),
+            json!([{"id": "qa", "text": "QA", "reset_on_push": false, "check": "extension:acme.qa_1-x"}])
+        );
+        let bad = |v: Value| spec.validate(&v).unwrap_err();
+        let long = format!("extension:{}", "a".repeat(65));
+        for check in [
+            json!("extension:"),
+            json!("extension:Q A"),
+            json!("ci"),
+            json!(long),
+            json!(true),
+        ] {
+            let item = json!([{"id": "qa", "text": "t", "check": check}]);
+            assert!(bad(item).contains("check must be"), "{check}");
+        }
+        assert!(
+            bad(json!([{"id": "qa", "text": "t", "check": "extension:ci", "reset_on_push": true}]))
+                .contains("reset_on_push")
+        );
+        let ok = format!("extension:{}", "a".repeat(64));
+        assert!(
+            spec.validate(&json!([{"id": "qa", "text": "t", "check": ok}]))
+                .is_ok()
+        );
     }
 
     #[test]
