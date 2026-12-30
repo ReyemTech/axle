@@ -1,0 +1,16 @@
+# .axle/specs/axl-086e7809.toml: a malformed security alert is skipped, not fatal to the reconcile pass
+
+# Given a security_alert rule with min_severity low and an open Dependabot list of alerts 21 (good),
+# 22 (no state), 23 (good).
+# When reconcile() runs.
+# Then it returns Ok(2), two tasks exist with refs ending /dependabot/21 and /dependabot/23, none for 22.
+[[spec]]
+name = "reconcile-skips-malformed-alert"
+run = "cargo nextest run --features pg-tests -E 'test(/^github_event_rules::security_alert_reconcile_skips_a_malformed_alert/)'"
+
+# Given the state after the first pass, with alert 22 now carrying state open.
+# When reconcile() runs again.
+# Then it returns Ok(1) and there are 3 tasks, so the skip did not mark 22 handled.
+[[spec]]
+name = "reconcile-retries-skipped-alert"
+run = "cargo nextest run --features pg-tests -E 'test(/^github_event_rules::security_alert_reconcile_retries_a_skipped_alert/)'"

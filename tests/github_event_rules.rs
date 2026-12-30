@@ -457,6 +457,143 @@ async fn security_alert_reconcile_catches_up_newest_open_alerts() {
     assert_eq!(f.tasks().await.len(), 1);
 }
 
+fn dependabot_alert(number: i64) -> serde_json::Value {
+    json!({"number": number, "state": "open", "security_advisory": {
+        "severity": "high", "summary": "Unsafe dependency"}})
+}
+
+/// Alert hosts of every task, sorted.
+async fn alert_hosts(f: &Fixture) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for task in f.tasks().await {
+        for reference in f.store.list_external_refs_for_task(task.id).await.unwrap() {
+            hosts.push(reference.host);
+        }
+    }
+    hosts.sort();
+    hosts
+}
+
+/// A security_alert rule and an open Dependabot list whose alert 22 has no state; `then`
+/// is the list served on later reads.
+async fn malformed_alert_fixture(then: Vec<serde_json::Value>) -> Fixture {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "min_severity": "low"}}),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts?state=open&sort=created&direction=desc&per_page=20",
+        vec![
+            StubResponse::ok(json!([
+                dependabot_alert(21),
+                {"number": 22, "security_advisory": {"severity": "high", "summary": "No state"}},
+                dependabot_alert(23)
+            ])),
+            StubResponse::ok(json!(then)),
+        ],
+    );
+    f.stub.get(
+        "/repos/acme/web/code-scanning/alerts?state=open&sort=created&direction=desc&per_page=20",
+        vec![StubResponse::ok(json!([]))],
+    );
+    f
+}
+
+#[tokio::test]
+async fn security_alert_reconcile_skips_a_malformed_alert() {
+    let f = malformed_alert_fixture(vec![]).await;
+    assert_eq!(f.rules.reconcile().await.unwrap(), 2);
+    let p = f.project.id;
+    assert_eq!(
+        alert_hosts(&f).await,
+        vec![
+            format!("{p}/security/acme/web/dependabot/21"),
+            format!("{p}/security/acme/web/dependabot/23"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn security_alert_reconcile_retries_a_skipped_alert() {
+    let f = malformed_alert_fixture(vec![
+        dependabot_alert(21),
+        dependabot_alert(22),
+        dependabot_alert(23),
+    ])
+    .await;
+    assert_eq!(f.rules.reconcile().await.unwrap(), 2);
+    assert_eq!(f.rules.reconcile().await.unwrap(), 1);
+    assert_eq!(f.tasks().await.len(), 3);
+}
+
+#[tokio::test]
+async fn security_alert_webhook_skips_a_malformed_alert() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "min_severity": "low"}}),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/31",
+        vec![StubResponse::ok(json!({"number": 31}))],
+    );
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/32",
+        vec![StubResponse::ok(dependabot_alert(32))],
+    );
+    let hints = vec![
+        WebhookHint::Alert {
+            kind: "dependabot".into(),
+            number: 31,
+        },
+        WebhookHint::Alert {
+            kind: "dependabot".into(),
+            number: 32,
+        },
+    ];
+    assert_eq!(f.rules.observe(&repo(), &hints).await.unwrap(), 1);
+    assert_eq!(
+        alert_hosts(&f).await,
+        vec![format!("{}/security/acme/web/dependabot/32", f.project.id)]
+    );
+}
+
+#[tokio::test]
+async fn security_alert_webhook_fails_when_an_alert_cannot_be_re_read() {
+    let f = fixture().await;
+    axle::service::settings::set(
+        &*f.store,
+        f.clock.now(),
+        SettingScope::Project(f.project.id),
+        "work.triggers",
+        &json!({"security": {"on": "security_alert", "min_severity": "low"}}),
+    )
+    .await
+    .unwrap();
+    f.stub.get(
+        "/repos/acme/web/dependabot/alerts/41",
+        vec![StubResponse::status(502)],
+    );
+    let hints = vec![WebhookHint::Alert {
+        kind: "dependabot".into(),
+        number: 41,
+    }];
+    // An error makes the forge worker retry the delivery instead of settling it.
+    assert!(f.rules.observe(&repo(), &hints).await.is_err());
+    assert!(f.tasks().await.is_empty());
+}
+
 #[tokio::test]
 async fn security_alert_reconcile_catches_up_missed_closures() {
     let f = fixture().await;

@@ -112,6 +112,29 @@ struct RepoRow {
     default_branch: Option<String>,
 }
 
+/// Logs and skips an alert GitHub answered badly (`None`), so one alert cannot end the pass;
+/// it is not marked handled, so the next pass retries it. Store and task errors propagate. The
+/// reconcile pass uses it; the webhook path propagates a failed re-read so the delivery retries.
+fn skip_bad_alert(
+    result: Result<usize, TaskSourceError>,
+    kind: &str,
+    number: i64,
+    repo: &RepoRef,
+) -> Result<Option<usize>, TaskSourceError> {
+    match result {
+        Ok(n) => Ok(Some(n)),
+        Err(e @ TaskSourceError::Adapter(_)) => {
+            log_skip(kind, number, repo, &e);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn log_skip(kind: &str, number: i64, repo: &RepoRef, e: &TaskSourceError) {
+    eprintln!("axl: security_alert rules: skip {kind} alert #{number} for {repo}: {e}");
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AlertState {
     state: String,
@@ -347,6 +370,7 @@ impl GithubEventRules {
         }) {
             for (project, _, rules) in &targets {
                 for rule in rules.iter().filter(|r| r.on == "security_alert") {
+                    // A failed re-read propagates, so the delivery is retried.
                     changed += self
                         .observe_alert(project, rule, repo, alert.0, alert.1)
                         .await?;
@@ -408,10 +432,16 @@ impl GithubEventRules {
                         }
                     };
                     for body in alerts.into_iter().take(20) {
+                        let number = body.get("number").and_then(serde_json::Value::as_i64);
                         for rule in &alert_rules {
-                            changed += self
+                            let result = self
                                 .observe_alert_body(&project, rule, &repo, kind, body.clone())
-                                .await?;
+                                .await;
+                            let Some(n) = skip_bad_alert(result, kind, number.unwrap_or(0), &repo)?
+                            else {
+                                break;
+                            };
+                            changed += n;
                         }
                     }
                 }
@@ -629,7 +659,15 @@ impl GithubEventRules {
         if !matches!(kind, "dependabot" | "code_scanning") || number <= 0 {
             return Ok(0);
         }
-        let alert = alert_state(kind, body)?;
+        // A malformed alert is skipped, not fatal: it is not marked handled, so a later
+        // read retries it.
+        let alert = match alert_state(kind, body) {
+            Ok(alert) => alert,
+            Err(e) => {
+                log_skip(kind, number, repo, &e);
+                return Ok(0);
+            }
+        };
         let host = format!("{}/{}/{repo}/{kind}/{number}", project.id, rule.name);
         let previous = self
             .store
