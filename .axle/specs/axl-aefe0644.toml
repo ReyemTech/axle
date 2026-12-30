@@ -1,0 +1,25 @@
+[[spec]]
+name = "project-admission-limit"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::project_admission_limit::(sqlite|postgres)$/)'"
+expect = "fail"
+
+[[spec]]
+name = "hard-admission-refusal"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::hard_admission_refusal::(sqlite|postgres)$/)'"
+expect = "fail"
+
+[[spec]]
+name = "safe-admission-card"
+run = "cargo nextest run -E 'test(/^needs::safe_admission_card$/)'"
+expect = "fail"
+
+[[spec]]
+name = "legacy-admission-claim"
+run = "cargo nextest run --features pg-tests -E 'test(/^store_engine_sends::legacy_admission_claim::(sqlite|postgres)$/)'"
+expect = "fail"
+
+[[spec]]
+name = "legacy-admission-recheck"
+run = "cargo nextest run --features pg-tests -E 'test(/^engine_auto_merge_live::legacy_admission_recheck::(sqlite|postgres)$/)'"
+expect = "fail"
+
