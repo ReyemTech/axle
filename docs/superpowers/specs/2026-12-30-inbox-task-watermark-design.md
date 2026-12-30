@@ -105,9 +105,8 @@ BENCH postgres task-mail unread_count(agent) history 4x     best      3.12 ms  f
 
 The 4x best is 0.97x of 1x for the inbox and 1.08x for unread, inside the 1.5x gate. EXPLAIN
 after: custom 2.95 ms (1x) and 2.96 ms (4x), with candidates 500 live + about 1,000 after
-the watermark. Generic 2.0 ms at 1x. The generic run at 4x reported 31 ms at its root with
-the same buffer count as 1x (9.4k) and about 3 ms in its children. The store's own calls
-(the timed lines above) do not show it.
+the watermark. Generic 2.0 ms at 1x. The generic run at 4x reported 31 ms at its root: that is JIT
+on a plan the server does not choose, see `2026-12-30-inbox-generic-plan-outlier.md`.
 
 ## Accepted windows
 
