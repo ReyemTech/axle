@@ -794,3 +794,20 @@ async fn bulk_start_of_a_child_before_its_parent_still_starts_the_parent() {
     }
     assert!(task_of(&app, second.id).await.sanctioned);
 }
+
+#[tokio::test]
+async fn an_empty_backlog_keeps_the_bulk_form_for_rows_a_refresh_brings() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(
+        page.attrs("form#backlog-bulk[hidden]", "action"),
+        ["/ui/backlog/bulk"]
+    );
+    let js = include_str!("../../static/queue.js");
+    assert!(
+        js.contains("bar.hidden = "),
+        "queue.js shows it once rows arrive"
+    );
+}

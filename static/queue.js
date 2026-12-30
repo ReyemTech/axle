@@ -86,6 +86,7 @@
     var bar = document.getElementById('backlog-bulk');
     if (!bar) return;
     var boxes = document.querySelectorAll('[data-bulk-pick]');
+    bar.hidden = !document.querySelector('#backlog-projects .backlog-project');
     // A new page (a boosted navigation) starts from its own ticks, not the last page's.
     if (bar !== pickedOn) {
       pickedOn = bar;
