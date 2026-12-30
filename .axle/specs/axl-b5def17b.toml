@@ -8,7 +8,6 @@
 [[spec]]
 name = "order-proposal-validated"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::an_order_proposal_is_validated/)'"
-expect = "fail"
 
 # Given an order that moves C to the top and raises it from normal to high. When the human
 # approves. Then C is high with one priority_changed by the human (previous normal),
@@ -17,7 +16,6 @@ expect = "fail"
 [[spec]]
 name = "approval-applies-order-with-history"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::approving_an_order_plan_applies_it/)'"
-expect = "fail"
 
 # Given an order naming A, B and C, after which B is claimed and C made urgent by the human.
 # When the human approves. Then A is applied, B and C are skipped (listed in order_applied)
@@ -25,14 +23,12 @@ expect = "fail"
 [[spec]]
 name = "apply-skips-moved-and-keeps-urgent"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::an_applied_order_skips_tasks_no_longer_open/)'"
-expect = "fail"
 
 # Given a submitted order plan. When the human asks for changes or rejects it. Then nothing
 # changes and there is no order_applied event.
 [[spec]]
 name = "rejection-writes-nothing"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::rejecting_an_order_plan_changes_nothing/)'"
-expect = "fail"
 
 # Given work.plan_auto_approve on. When an order and a model are submitted through
 # task_propose_plan. Then task_get shows the order; with auto_ok true the call is refused;
@@ -40,7 +36,6 @@ expect = "fail"
 [[spec]]
 name = "mcp-order-param-no-auto-approval"
 run = "cargo nextest run --features pg-tests -E 'test(/^mcp_tools::task_propose_plan_takes_an_order/)'"
-expect = "fail"
 
 # Given a project with enough tasks. When the human posts the Reprioritize backlog button
 # twice. Then one human-created, plan-first, high-priority task lists the tasks and the second
@@ -48,7 +43,6 @@ expect = "fail"
 [[spec]]
 name = "button-files-one-plan-first-task"
 run = "cargo nextest run --features pg-tests -E 'test(/^projects::reprioritize_files_one_plan_first_task/)'"
-expect = "fail"
 
 # Given a submitted order plan. When the Needs-you card renders and is approved. Then it shows
 # the new position, "was N", the priority change in words and the reason under the agent
@@ -56,11 +50,9 @@ expect = "fail"
 [[spec]]
 name = "card-previews-and-applies"
 run = "cargo nextest run --features pg-tests -E 'test(/^needs::an_order_plan_card_previews_and_applies_in_one_click/)'"
-expect = "fail"
 
 # Given a device token. When it posts reprioritize twice with one request_id. Then one task is
 # created and both calls return it; a teammate gets 403 insufficient_role.
 [[spec]]
 name = "operator-reprioritize-route"
 run = "cargo nextest run --features pg-tests -E 'test(/^http_operator::reprioritize_files_one_task/)'"
-expect = "fail"
