@@ -630,7 +630,11 @@ store_matrix!(
                 "POST",
                 &path,
                 &device,
-                Some(json!({"request_id": R2, "fingerprint": view["fingerprint"]})),
+                Some(json!({
+                    "request_id": R2,
+                    "fingerprint": view["fingerprint"],
+                    "approve_high_risk": true
+                })),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{accepted}");
@@ -678,7 +682,11 @@ store_matrix!(owner_merge_survives_engine_restart, |store: Arc<
             "POST",
             &path,
             &device,
-            Some(json!({"request_id": R2, "fingerprint": view["fingerprint"]})),
+            Some(json!({
+                "request_id": R2,
+                "fingerprint": view["fingerprint"],
+                "approve_high_risk": true
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
