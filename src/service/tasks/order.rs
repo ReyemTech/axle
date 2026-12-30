@@ -157,6 +157,8 @@ impl TaskService {
             .collect();
         let mut per_group: HashMap<Group, usize> = HashMap::new();
         let mut entries = Vec::with_capacity(items.len());
+        // The Queue orders by priority before rank: its list goes highest priority first.
+        let mut queue_floor: Option<Priority> = None;
         for i in items {
             let Some(t) = found.get(&i.id).filter(|t| t.project_id == task.project_id) else {
                 return bad(format!("task {} is not a task of this project", i.id));
@@ -180,6 +182,17 @@ impl TaskService {
                     "at most {ORDER_MAX} tasks per group ({})",
                     group.label()
                 ));
+            }
+            if group == Group::Queue {
+                let tier = i.priority.unwrap_or(t.priority);
+                if queue_floor.is_some_and(|f| tier.rank() > f.rank()) {
+                    return bad(format!(
+                        "task {}: the Queue orders by priority first, so list open tasks \
+                         highest priority first",
+                        i.id
+                    ));
+                }
+                queue_floor = Some(tier);
             }
             entries.push(OrderEntry {
                 id: i.id,
@@ -384,6 +397,9 @@ fn brief<'a>(
          named).\n\
          - An open task in `order` orders the Queue, a backlog task the Backlog: list each \
          group top first. Tasks you leave out keep their order, below the ones you name.\n\
+         - The Queue orders by priority before rank (and tasks others wait on come first in \
+         their priority): list open tasks highest priority first, counting the priority you \
+         give.\n\
          - `priority` is optional: low, normal or high. Never urgent, and none for a task \
          that is urgent now: only the owner sets urgent.\n\
          - Give each task a reason: one line, at most 240 characters.\n\

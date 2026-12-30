@@ -645,8 +645,8 @@ pub struct TaskProposePlanParams {
     pub auto_reason: Option<String>,
     /// A reprioritize plan's new order, top first: tasks of this task's project, each
     /// `{id, priority, reason}`. An open task orders the Queue, a backlog task the Backlog
-    /// (1 to 200 per group, none twice); tasks left out keep their order below the named
-    /// ones. `priority` (low, normal or high) is optional; never urgent, and none for an
+    /// (1 to 200 per group, none twice; open tasks highest priority first, counting the
+    /// priority given); tasks left out keep their order below the named ones. `priority` (low, normal or high) is optional; never urgent, and none for an
     /// urgent task. `reason`: one line, at most 240 characters. Approving the plan applies
     /// it. Axle never approves a reorder automatically: an order with `auto_ok` or
     /// `auto_reason` is refused.

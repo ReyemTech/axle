@@ -2413,6 +2413,8 @@ store_matrix!(an_order_proposal_is_validated, |store: Arc<dyn Store>| async move
         vec![item(&a, None, "two\nlines")],
         vec![item(&a, None, &"x".repeat(241))],
         vec![item(&carrier, None, "not open")],
+        // The Queue orders by priority first: a raised task may not follow a lower one.
+        vec![item(&a, None, "normal"), item(&b, Some(Priority::High), "high")],
     ] {
         let e = order_plan(&env, &lead, &carrier, bad).await.unwrap_err();
         assert!(matches!(e, TaskError::InvalidOrder(_)), "{e:?}");

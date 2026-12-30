@@ -504,36 +504,32 @@ struct ProjectDetailPage {
 
 /// The Summary's Reprioritize backlog button.
 struct Reorder {
-    /// At least `REPRIORITIZE_MIN` open and backlog tasks: the button shows.
+    /// At least `REPRIORITIZE_MIN` open and backlog tasks: the button shows (a live
+    /// reprioritize task is opened by the button itself, not looked up here).
     enough: bool,
-    /// The live reprioritize task, which the button returns to.
-    live: Option<String>,
 }
 
 impl Reorder {
+    /// One capped read of the open tasks, and of the backlog only when they are too few.
     async fn of(state: &AppState, project: ProjectId) -> UiResult<Self> {
+        let min = crate::service::tasks::REPRIORITIZE_MIN;
         let mut n = 0;
         for status in [TaskStatus::Open, TaskStatus::Backlog] {
+            if n >= min {
+                break;
+            }
             n += state
                 .store
                 .list_tasks(&crate::store::TaskFilter {
                     project: Some(project),
                     status: Some(status),
-                    limit: Some(crate::service::tasks::REPRIORITIZE_MIN as u32),
+                    limit: Some((min - n) as u32),
                     ..Default::default()
                 })
                 .await?
                 .len();
         }
-        let live = state
-            .tasks
-            .reprioritize_task(project)
-            .await
-            .map_err(super::actions::task_error)?;
-        Ok(Self {
-            enough: n >= crate::service::tasks::REPRIORITIZE_MIN,
-            live: live.map(|t| t.id.to_string()),
-        })
+        Ok(Self { enough: n >= min })
     }
 }
 

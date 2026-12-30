@@ -1271,6 +1271,9 @@ pub(super) async fn reprioritize(
             return Err(conflict("request_id_reused"));
         }
         if r.completed {
+            if stored["too_few"] == true {
+                return Err(conflict("too_few_tasks"));
+            }
             let task = stored["task"]
                 .as_str()
                 .and_then(|t| t.parse().ok())
@@ -1302,9 +1305,11 @@ pub(super) async fn reprioritize(
         }
     };
     let Some(task) = done.task() else {
+        // Settled, so a retry of this id answers the same, even once the project has more.
+        let payload = serde_json::json!({ "reprioritize": asked, "too_few": true }).to_string();
         state
             .store
-            .settle_operator_task_dispatch(op.token, request_id, None)
+            .settle_operator_task_dispatch(op.token, request_id, Some(&payload))
             .await
             .map_err(ApiError::internal)?;
         return Err(conflict("too_few_tasks"));

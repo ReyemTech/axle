@@ -49,7 +49,7 @@
   <p>Tasks are on <a href="/ui/board?project={{ p.id }}">its board</a>; what finished is in <a href="/ui/activity?view=finished&amp;project={{ p.id }}">Activity</a>.</p>
   {% if reorder.enough %}{% if let Some(token) = shell.csrf %}
   <form class="project-reorder" method="post" action="/ui/projects/{{ p.id }}/reprioritize">{% call ui::csrf(token) %}{% endcall %}<button type="submit" class="secondary">Reprioritize backlog</button></form>
-  <p class="hint muted">Files a plan-first task: an agent proposes a new order for the Queue and the Backlog, with a reason for each task. Nothing changes until you approve its plan.{% if let Some(t) = reorder.live %} One is already open: <a href="/ui/tasks/{{ t }}">Reprioritize the backlog</a>.{% endif %}</p>
+  <p class="hint muted">Files a plan-first task: an agent proposes a new order for the Queue and the Backlog, with a reason for each task. Nothing changes until you approve its plan. While one is open, the button opens it.</p>
   {% endif %}{% else %}<p class="muted project-reorder-none">Reprioritizing needs at least 2 open or backlog tasks.</p>{% endif %}
 </section>
 <section class="project-section" aria-labelledby="knowledge">
