@@ -1043,6 +1043,66 @@ async fn concurrent_misses_share_one_computation_of_the_counts() {
     assert_eq!(pausing.calls("human_unread_counts") - before, 2);
 }
 
+#[tokio::test]
+async fn one_snapshot_computation_at_a_time() {
+    let (app, pausing) = app_pausing().await;
+    let cookie = app.login().await;
+    let mut tab = open_live(&app, &cookie).await;
+    wait_for_event(&mut tab, "pulse", Duration::from_secs(4))
+        .await
+        .expect("a first push");
+    // An event starts the hub's computation; hold it at its unread counts (read once per
+    // computation).
+    let before = pausing.calls("human_unread_counts");
+    let mut paused = pausing.pause_at("human_unread_counts");
+    let event = || {
+        app.state.bus.publish(axle::events::Event::WakeRequested {
+            session: axle::domain::SessionId::new(),
+            task: None,
+            trigger: axle::domain::WakeTrigger::DirectMessage,
+            text: "wake".into(),
+            steer_ok: false,
+            id: None,
+            model: None,
+        })
+    };
+    event().await.unwrap();
+    paused.reached().await;
+    let get = || {
+        let router = app.router.clone();
+        let cookie = cookie.clone();
+        tokio::spawn(async move {
+            router
+                .oneshot(
+                    Request::get("/ui/counters")
+                        .header(header::COOKIE, cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        })
+    };
+    let mut requests = Vec::new();
+    for _ in 0..3 {
+        event().await.unwrap();
+        requests.push(get());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        pausing.calls("human_unread_counts") - before,
+        1,
+        "no computation beside the held one"
+    );
+    paused.resume();
+    for r in requests {
+        assert_eq!(r.await.unwrap(), StatusCode::OK);
+    }
+    let total = pausing.calls("human_unread_counts") - before;
+    assert!(total <= 2, "{total} computations for three requests");
+}
+
 /// `app` with the shared counts kept warm between pages, as in production.
 fn warm(app: App) -> App {
     let state = app.state.clone().with_timing(axle::http::Timing {

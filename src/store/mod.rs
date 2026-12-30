@@ -3020,6 +3020,9 @@ pub trait Store: Send + Sync {
     async fn prune_patch_drift(&self, before: time::Date) -> StoreResult<u64>;
     /// The stored snapshot of `key`, if any.
     async fn pr_snapshot(&self, key: &PrKey) -> StoreResult<Option<StoredSnapshot>>;
+    /// The stored snapshots of `keys` in one read: the same rows as `pr_snapshot` for each
+    /// key, keys with none omitted.
+    async fn pr_snapshots(&self, keys: &[PrKey]) -> StoreResult<Vec<StoredSnapshot>>;
     /// Every stored snapshot of one repo, by number.
     async fn repo_pr_snapshots(
         &self,

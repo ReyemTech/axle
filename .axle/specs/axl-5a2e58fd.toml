@@ -3,19 +3,15 @@
 [[spec]]
 name = "needs-you-calls-do-not-grow-with-stacks"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::needs_you_calls_do_not_grow_with_stacks/)'"
-expect = "fail"
 
 [[spec]]
 name = "pr-snapshots-reads-many-keys-in-one-call"
 run = "cargo nextest run --features pg-tests -E 'test(/pr_snapshots_reads_many_keys_in_one_call/)'"
-expect = "fail"
 
 [[spec]]
 name = "one-snapshot-computation-at-a-time"
 run = "cargo nextest run --features pg-tests -E 'test(/^transport::one_snapshot_computation_at_a_time/)'"
-expect = "fail"
 
 [[spec]]
 name = "top-bar-budget-holds-with-ready-stacks"
 run = "cargo nextest run --features pg-tests -E 'test(/^query_count::top_bar_budget_holds_with_ready_stacks/)'"
-expect = "fail"

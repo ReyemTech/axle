@@ -503,6 +503,31 @@ impl PostgresStore {
         .transpose()
     }
 
+    pub(super) async fn pr_snapshots(&self, keys: &[PrKey]) -> StoreResult<Vec<StoredSnapshot>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let forges: Vec<&str> = keys.iter().map(|k| k.forge.as_str()).collect();
+        let hosts: Vec<&str> = keys.iter().map(|k| k.host.as_str()).collect();
+        let repos: Vec<&str> = keys.iter().map(|k| k.repo_path.as_str()).collect();
+        let numbers: Vec<i64> = keys.iter().map(|k| k.number).collect();
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            snapshot_cols!(),
+            " FROM pr_snapshots
+              WHERE (forge, host, repo_path, number) IN (
+                    SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::bigint[]))
+              ORDER BY forge, host, repo_path, number"
+        ))
+        .bind(forges)
+        .bind(hosts)
+        .bind(repos)
+        .bind(numbers)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter().map(snapshot_from).collect()
+    }
+
     pub(super) async fn repo_pr_snapshots(
         &self,
         forge: &str,

@@ -252,6 +252,37 @@ fn write<'a>(
     }
 }
 
+store_matrix!(pr_snapshots_reads_many_keys_in_one_call, |store: Arc<
+    dyn Store,
+>| async move {
+    let other = |n: i64| PrKey {
+        repo_path: "reyemtech/other".into(),
+        ..key(n)
+    };
+    let stored = [key(1), key(2), other(1)];
+    for (i, k) in stored.iter().enumerate() {
+        let head = format!("h{i}");
+        let json = snapshot_json(&head);
+        assert!(
+            store
+                .upsert_pr_snapshot(&write(k, &head, &json, T0))
+                .await
+                .unwrap()
+        );
+    }
+    let mut keys = stored.to_vec();
+    keys.push(other(9)); // no snapshot: omitted
+    assert!(store.pr_snapshots(&[]).await.unwrap().is_empty());
+    let mut got = store.pr_snapshots(&keys).await.unwrap();
+    got.sort_by(|a, b| (&a.key.repo_path, a.key.number).cmp(&(&b.key.repo_path, b.key.number)));
+    let mut want = Vec::new();
+    for k in &stored {
+        want.push(store.pr_snapshot(k).await.unwrap().expect("stored"));
+    }
+    want.sort_by(|a, b| (&a.key.repo_path, a.key.number).cmp(&(&b.key.repo_path, b.key.number)));
+    assert_eq!(got, want);
+});
+
 store_matrix!(
     upsert_snapshot_round_trips,
     |store: Arc<dyn Store>| async move {

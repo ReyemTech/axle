@@ -205,6 +205,9 @@ pub struct PulseHub {
     /// generation it began at: concurrent misses at the same key await it instead of each
     /// computing their own.
     flight: Mutex<Option<Flight>>,
+    /// Held by the one computation running in this process (`compute_one`): a burst of
+    /// events or requests waits for it instead of holding more pool connections.
+    computing: tokio::sync::Mutex<()>,
 }
 
 /// One on-demand computation, shared by the requests that missed while it ran.
@@ -225,6 +228,7 @@ impl Default for PulseHub {
             latest: Mutex::new(None),
             generation: AtomicU64::new(0),
             flight: Mutex::new(None),
+            computing: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -316,9 +320,11 @@ impl PulseHub {
 /// new one (kept for the next request).
 ///
 /// Single flight: requests that miss while a computation for the same events and generation
-/// is running await that one (an event or `invalidate` meanwhile starts a new one). A
-/// finished computation is not reused from here: the next miss computes again, so a request
-/// gets either the computation that was already running when it arrived or a new one.
+/// is running await that one (an event or `invalidate` meanwhile starts a new one). Only one
+/// computation runs at a time (`compute_one`); a request that waited for another takes it if
+/// that one began after the request and read its events. A computation finished before a
+/// miss is not reused from here: the request gets one that was running when it arrived, or
+/// began after, never an older one.
 pub async fn snapshot(state: &AppState) -> UiResult<Arc<Snapshot>> {
     snapshot_with(state, None).await
 }
@@ -365,10 +371,9 @@ pub async fn snapshot_with(state: &AppState, live: Option<StampedLive>) -> UiRes
     };
     // A failed (or cancelled) computation leaves the cell empty: the next waiter computes.
     let snap = cell
-        .get_or_try_init(|| async { compute(state, live).await.map(Arc::new) })
+        .get_or_try_init(|| compute_one(state, live, key, Some(Instant::now())))
         .await?
         .clone();
-    hub.keep(&snap);
     let mut flight = hub.flight.lock().expect("flight lock");
     if flight.as_ref().is_some_and(|f| Arc::ptr_eq(&f.cell, &cell)) {
         *flight = None;
@@ -385,26 +390,24 @@ async fn run(state: AppState) {
     // against a request's own computation in between.
     let mut pushed: Option<NeedsCount> = None;
     loop {
-        let trigger = tokio::select! {
+        // Only the safety timer asks for a computation newer than the last one by time; an
+        // event or a kick is answered by any computation that read every event so far.
+        let timed = tokio::select! {
             received = rx.recv() => match received {
                 // Any event: the burst is computed at most once a second anyway, so none
                 // that might touch Needs you is missed. A snapshot another process published
                 // replaces the one held here first.
                 Ok(Event::AutonomyStatusChanged { snapshot_at }) => {
                     state.autonomy.seen_published(snapshot_at);
-                    true
+                    false
                 }
-                Ok(_) => true,
-                Err(RecvError::Lagged(_)) => true,
+                Ok(_) | Err(RecvError::Lagged(_)) => false,
                 Err(RecvError::Closed) => return,
             },
-            () = hub.kick.notified() => true,
+            () = hub.kick.notified() => false,
             () = tokio::time::sleep(PULSE_SAFETY) => true,
             () = shutdown.wait() => return,
         };
-        if !trigger {
-            continue;
-        }
         hub.stale.store(true, Ordering::SeqCst);
         // The first event after a quiet second is computed at once (an action's counts follow
         // it immediately); a burst waits out the gap and is computed once.
@@ -432,13 +435,13 @@ async fn run(state: AppState) {
         }
         last = Some(Instant::now());
         let computed = async {
-            let snap = Arc::new(compute(&state, None).await?);
+            let since = timed.then(Instant::now);
+            let snap = compute_one(&state, None, stamp(&state), since).await?;
             let mut frames = snap.frames()?;
             // The Needs you page re-fetches only when a card came, went or changed.
             if pushed.as_ref().is_some_and(|p| *p != snap.needs) {
                 frames.push(("needs-changed".into(), PING.into()));
             }
-            hub.keep(&snap);
             Ok::<_, crate::ui::views::UiError>((frames, snap.needs.clone()))
         }
         .await;
@@ -451,6 +454,28 @@ async fn run(state: AppState) {
             Err(e) => eprintln!("axl: ui pulse failed: {e}"),
         }
     }
+}
+
+/// `compute`, one at a time in this process, kept as the hub's latest. A caller that waited
+/// takes the latest computation instead when it is stamped at least `key` (it read every
+/// event the caller's would) and, with `since`, began at or after it.
+async fn compute_one(
+    state: &AppState,
+    live: Option<StampedLive>,
+    key: (u64, u64),
+    since: Option<Instant>,
+) -> UiResult<Arc<Snapshot>> {
+    let hub = &state.ui.pulse;
+    let _one = hub.computing.lock().await;
+    let latest = hub.latest.lock().ok().and_then(|l| l.clone());
+    let reusable =
+        |l: &Arc<Snapshot>| (l.published, l.generation) >= key && since.is_none_or(|s| l.at >= s);
+    if let Some(l) = latest.filter(reusable) {
+        return Ok(l);
+    }
+    let snap = Arc::new(compute(state, live).await?);
+    hub.keep(&snap);
+    Ok(snap)
 }
 
 /// One computation of the top bar's counts (`pulse`, with the Needs you tab's count out
