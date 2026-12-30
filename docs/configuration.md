@@ -391,6 +391,7 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | Key | Scope | Values | Default | What it does |
 |---|---|---|---|---|
 | `delivery.auto_merge` | per project | `off`, `shadow`, `on` | `off` | `shadow` records what auto-merge would merge without merging; `on` merges (or enqueues, where the base branch has a merge queue) with the merge credential, never as an admin. |
+| `delivery.merge_queue_attempts` | per project | 1–20 | 3 | Total attempts to admit a PR or stack before auto-merge waits 30 minutes. The count includes the first enqueue. Explicit permission, rule and configuration refusals appear in Needs you immediately. |
 | `delivery.auto_merge_tiers` | per project | JSON `{"presets": [names], "high": [globs], "low": [globs], "default": "high" \| "low"}` (`presets` optional) | see below | Which changed paths make a pull request high or low risk; only low-risk ones are merged. |
 | `delivery.auto_merge_presets` | your defaults only | JSON `{"<name>": {"description": text, "high": [globs], "low": [globs], "default": "high" \| "low"}}` | `{}` | Your own presets, which risk tiers name as `custom:<name>`. At most 50. |
 | `delivery.pr_labels` | per project | JSON `{"mode": "shadow" \| "live", "names": {key: name}}` | `{"mode":"shadow","names":{}}` | Plan or reconcile Axle-owned labels on linked pull requests. Live mode requires GitHub App Issues: write. A key is one of `axle`, `feature`, `bug`, `performance`, `refactor`, `docs`, `tests`, `chore`, `ci`, `build`, `security`, `breaking`, `release`, `revert`, `dependencies`, `risk:high`, `risk:low`, `stacked`, `auto-merged` (a PR auto-merge merged or queued; removed if it leaves the queue unmerged), `dequeued` (a PR that left the merge queue unmerged; kept), `agent` (the prefix of `agent:<harness>`); a key not named keeps its default name, the key itself. The web UI edits it as a mode and `key = Name` lines. |
@@ -527,15 +528,15 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
-**Gated** (37): `delivery.auto_merge`, `delivery.auto_merge_tiers`,
+**Gated** (41) include `delivery.auto_merge`, `delivery.merge_queue_attempts`, `delivery.auto_merge_tiers`,
 `delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
 `delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
 `delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
-`delivery.write_credential`, `delivery.auto_restack`, `delivery.engine_rules`, all ten
+`delivery.write_credential`, `delivery.auto_restack`, `delivery.engine_rules`, all eleven
 `review.*` keys, `guardrails.enforce`, `work.autonomy`, `work.autonomy_idle_minutes`,
 `work.autonomy_max_nudges`, `work.autonomy_limit_percent`, `work.autonomy_daily_budget`,
 `work.autonomy_daily_budget_all`, `work.require_plan_default`,
-`work.auto_start_peer_requests`, `fleet.auto_dispatch`, `agent.instructions`,
+`work.plan_auto_approve`, `work.plan_low`, `work.auto_start_peer_requests`, `fleet.auto_dispatch`, `agent.instructions`,
 `sources.trusted_owners`, `registry.official` and `registry.official_repo`.
 
 **Never from a file** (8; a file naming one is refused): `delivery.auto_merge_paused`, the

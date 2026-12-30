@@ -702,6 +702,19 @@ pub static KEYS: [KeySpec; 90] = [
         default: || json!("off"),
     },
     KeySpec {
+        key: "delivery.merge_queue_attempts",
+        label: "Merge queue admission attempts",
+        help: "How many times auto-merge asks GitHub to admit a PR or stack before showing \
+               the refusal in Needs you and waiting 30 minutes. Includes the first attempt. \
+               Explicit permission, rule and configuration refusals appear immediately.",
+        kind: Kind::Int { min: 1, max: 20 },
+        per_project: true,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!(3),
+    },
+    KeySpec {
         key: "delivery.auto_merge_tiers",
         label: "Auto-merge risk tiers",
         help: "Which changed paths make a pull request high or low risk; auto-merge only \
@@ -3201,6 +3214,13 @@ impl Effective {
             .unwrap_or("off")
     }
 
+    /// Total admission attempts before auto-merge cools down, including the first.
+    pub fn merge_queue_attempts(&self) -> i64 {
+        self.value("delivery.merge_queue_attempts")
+            .as_i64()
+            .unwrap_or(3)
+    }
+
     /// `delivery.auto_merge_tiers`, compiled for `delivery::engine::risk_tiers::classify`.
     /// The presets it names are merged in (`tier_presets::resolve`); one that does not
     /// exist makes every path high risk.
@@ -4598,6 +4618,7 @@ mod tests {
     fn auto_merge_settings() {
         let d = Effective::defaults();
         assert_eq!(d.auto_merge(), "off");
+        assert_eq!(d.merge_queue_attempts(), 3);
         assert!(!d.auto_merge_release_prs());
         assert!(!d.auto_merge_paused());
         // The follow-up guard: warn on 200 per 1,000 over at least 20 merges by default.
@@ -5911,7 +5932,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (40, 8, 42));
+        assert_eq!((gated, never, plain), (41, 8, 42));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

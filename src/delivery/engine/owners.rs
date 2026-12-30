@@ -92,6 +92,7 @@ pub fn metadata(rule: &str) -> (&'static str, &'static [&'static str], &'static 
             &[
                 "delivery.auto_merge",
                 "delivery.auto_merge_tiers",
+                "delivery.merge_queue_attempts",
                 "delivery.auto_merge_guard",
             ],
             "",

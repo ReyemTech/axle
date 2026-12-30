@@ -83,6 +83,7 @@ pub struct LivePr<'a> {
     pub pr: &'a TaskPr,
     pub snapshot: &'a PrSnapshot,
     pub review_max_rounds: i64,
+    pub merge_queue_attempts: i64,
 }
 
 struct Live {
@@ -585,6 +586,12 @@ impl Executor {
             a.kind,
             ActionKind::MergePr { .. } | ActionKind::MergeStack { .. }
         );
+        // Owner requests retain their existing policy.
+        let queue_limit = match a.kind {
+            ActionKind::MergePr { owner: false, .. }
+            | ActionKind::MergeStack { owner: false, .. } => l.merge_queue_attempts,
+            _ => MAX_QUEUE_PENDING_ATTEMPTS,
+        };
         let (state, class, reason, next, outcome) = match &performed {
             Performed::Deferred(why) => (
                 SendState::Failed,
@@ -615,11 +622,15 @@ impl Executor {
                 retry,
             } if merge
                 && (!retry
-                    || (class == "queue_pending"
-                        && queue_pending_attempts >= MAX_QUEUE_PENDING_ATTEMPTS)) =>
+                    || (class == "queue_pending" && queue_pending_attempts >= queue_limit)) =>
             {
                 let why = if *retry {
-                    format!("after {queue_pending_attempts} queue attempts: {message}")
+                    let unit = if queue_pending_attempts == 1 {
+                        "attempt"
+                    } else {
+                        "attempts"
+                    };
+                    format!("after {queue_pending_attempts} queue {unit}: {message}")
                 } else {
                     message.clone()
                 };
@@ -635,17 +646,13 @@ impl Executor {
                 class,
                 message,
                 retry: true,
-            } if class == "queue_pending"
-                && queue_pending_attempts >= MAX_QUEUE_PENDING_ATTEMPTS =>
-            {
-                (
-                    SendState::Skipped,
-                    Some(class.clone()),
-                    format!("gave up after {queue_pending_attempts} queue attempts: {message}"),
-                    None,
-                    ActionOutcome::Failed,
-                )
-            }
+            } if class == "queue_pending" && queue_pending_attempts >= queue_limit => (
+                SendState::Skipped,
+                Some(class.clone()),
+                format!("gave up after {queue_pending_attempts} queue attempts: {message}"),
+                None,
+                ActionOutcome::Failed,
+            ),
             Performed::Failed {
                 class,
                 message,

@@ -2306,6 +2306,7 @@ impl RulePass {
             pr: &f.pr,
             snapshot: &snap,
             review_max_rounds: max,
+            merge_queue_attempts: settings.merge_queue_attempts(),
         };
         self.executor
             .run(

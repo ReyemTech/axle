@@ -285,6 +285,7 @@ impl Fx {
             pr: &self.pr,
             snapshot: &self.snap,
             review_max_rounds: 5,
+            merge_queue_attempts: 3,
         };
         ex.run(
             &PrDecisions {
