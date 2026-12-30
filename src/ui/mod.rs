@@ -1099,6 +1099,10 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/projects/{id}", get(projects::project_page))
         .route("/ui/projects/{id}/rename", post(actions::rename_project))
         .route("/ui/projects/{id}/hidden", post(projects::set_hidden))
+        .route(
+            "/ui/projects/{id}/reprioritize",
+            post(projects::reprioritize),
+        )
         .route("/ui/projects/{id}/findings/{finding}", post(knowledge::act))
         .route("/ui/projects/{id}/docs/{finding}", get(knowledge::doc_page))
         .route(

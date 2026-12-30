@@ -431,7 +431,9 @@ new position is announced ("Moved “…”: now 2 of 5 in normal priority.") an
 on the moved task. Ranked tasks come before unranked ones in their priority; a rank does not
 lift a task above one that others wait on. **Clear rank** puts a task back among the
 unranked, oldest first. Ranking changes only the order: it records no task event and does
-not change the task's version. Only you rank tasks; agents cannot.
+not change the task's version. Only you rank tasks, except an order you approve: agents
+cannot rank, but a [reprioritize plan](#a-projects-page) proposes a new order that Axle
+applies when you approve it.
 
 ### New task
 
@@ -504,6 +506,10 @@ refusal never stops the rest, and lists what happened to each ("Started (+2 subt
 "Started with axl-…" for a subtask an epic above it started, "Plan requested", "Skipped: …")
 under a count such as "3 started, 2 skipped". At most 50 tasks go at once. Wakes follow the
 usual caps, as for one task.
+
+An approved [reprioritize plan](#a-projects-page) reorders the parked items too: the tasks it
+names first, in its order, then the rest in their order. Priority still does not order the
+backlog; a priority the plan gives a parked task is set all the same.
 
 **Cancel task** and **Move to backlog** are on the [task page](#task-page): Move to backlog
 takes an open task nobody holds, or one being planned from the backlog. A backlog task's page
@@ -1006,7 +1012,16 @@ A card is one of:
   reported", a flag only. A plan with [acceptance specs](specs.md) shows them below as an
   **Acceptance specs** list, marked as agent-written: each spec's name, then its labelled
   Given, When, Then and Check command lines (a table where there is room, as on the task
-  page). When the plan offers paths (the
+  page). A reprioritize plan (one with an `order`) shows, under the agent frame, a table
+  for the **Queue** and one for the **Backlog**: each task's new position, its short id and
+  title, "was N" (its place now), the priority change in words ("Raised from normal to
+  high", "Stays normal") and the agent's reason, then **Skipped** rows for tasks that have
+  since left the list or been made urgent. It is read live, so it shows what approving
+  would do now. Its button reads **Approve and apply order**: Axle sets each changed
+  priority as you (a `priority_changed` each), ranks the named tasks in order with the
+  rest below them, and records one `order_applied` event on the plan's task; the agent
+  then completes it, as there is nothing to build. Asking for changes or cancelling
+  changes nothing. When the plan offers paths (the
   agent's `options`, or lettered options in the plan such as `A)`, `Option A:` or a
   `| **A** | … |` table row, 2 to 4 of them; see
   [`task_propose_plan`](mcp-tools.md#task_propose_plan)), each path is a primary
@@ -1857,6 +1872,14 @@ and button, so every act still takes a second, deliberate click.
   source. Without `AXL_GITHUB_MERGE_TOKEN`, a project using the GitHub source shows "Review
   rounds not requested": Axle cannot post `@codex review`, so each PR's agent is asked
   instead (see [review rounds](delivery.md#review-rounds-and-findings)).
+  **Reprioritize backlog** files one plan-first, high-priority task, "Reprioritize the
+  backlog", created by you and routed like any other (autonomy, the fleet, Run on fleet).
+  Its body is the brief: the [Queue](#queue) in pick order and the [Backlog](#backlog) in
+  rank order (at most 200 each, `id · priority · unblocks N · title`) and the rules. The
+  agent that plans it proposes a new order with [`task_propose_plan`](mcp-tools.md#task_propose_plan)'s
+  `order`, a reason for each task. Pressing the button again while that task is live opens
+  it instead of filing another. With fewer than 2 open or backlog tasks the Summary says
+  so instead of showing the button.
 - **Knowledge** (`#knowledge`): the project's [knowledge](concepts.md#knowledge), in two
   subsections.
 - **Findings** (`#findings`): the short notes agents post with

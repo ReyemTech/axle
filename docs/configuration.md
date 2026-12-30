@@ -228,7 +228,9 @@ each machine reported, with the default marked. `task_claim` names the model in 
 `next_step`. When Axle wakes a Codex session about a task in `planning`, the turn starts on
 that model (`turn/start`'s `model`), and the next other wake switches the thread back to
 its own model. The plan's card shows the model the agent reported (or "Model not
-reported"); a plan without one is still accepted.
+reported"); a plan without one is still accepted. It covers the plan of a
+[reprioritize task](concepts.md#reprioritize-plans) too: the new order is written on the
+same model.
 
 **Duplicate warnings.** `tasks.duplicate_min_score` (a number from 0 to 1, default 0.5, per
 project) is the lowest score at which [`task_create`](mcp-tools.md#task_create) and

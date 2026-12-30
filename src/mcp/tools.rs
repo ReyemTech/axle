@@ -643,6 +643,25 @@ pub struct TaskProposePlanParams {
     /// over 240 characters) leaves the plan for manual review. Without it, the owner sees
     /// the declared paths it touches.
     pub auto_reason: Option<String>,
+    /// A reprioritize plan's new order, top first: tasks of this task's project, each
+    /// `{id, priority, reason}`. An open task orders the Queue, a backlog task the Backlog
+    /// (1 to 200 per group, none twice); tasks left out keep their order below the named
+    /// ones. `priority` (low, normal or high) is optional; never urgent, and none for an
+    /// urgent task. `reason`: one line, at most 240 characters. Approving the plan applies
+    /// it. Axle never approves a reorder automatically: an order with `auto_ok` or
+    /// `auto_reason` is refused.
+    pub order: Option<Vec<OrderParam>>,
+}
+
+/// One task of `task_propose_plan`'s `order`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct OrderParam {
+    /// Task id.
+    pub id: String,
+    /// Its new priority; omit to keep it.
+    pub priority: Option<PriorityParam>,
+    /// Why it sits here: one line, at most 240 characters.
+    pub reason: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -2296,6 +2315,7 @@ impl AxleMcp {
             .rev()
             .find(|e| e.kind == crate::domain::TaskEventKind::PlanSubmitted);
         let specs = specs_json(&mut labels, latest_plan, detail.task.project_id).await?;
+        let order = order_json(&mut labels, latest_plan, detail.task.project_id).await?;
         let approved_specs = match crate::service::specs::approved(&detail.events) {
             Some(e) => specs_json(&mut labels, Some(e), detail.task.project_id).await?,
             None => Value::Null,
@@ -2341,6 +2361,7 @@ impl AxleMcp {
             "events": events,
             "thread": messages,
             "specs": specs,
+            "order": order,
             "approved_specs": approved_specs,
             "pending_spec_change": pending_spec_change,
         }))
@@ -3057,6 +3078,24 @@ impl AxleMcp {
         let id: TaskId = parse_id("task", &p.id)?;
         // `auto_ok` is ignored: every plan is checked. A blank reason counts as none.
         let auto = p.auto_reason.clone().filter(|r| !r.trim().is_empty());
+        let order = p
+            .order
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| {
+                Ok(crate::service::rank::OrderItem {
+                    id: parse_id("task", &o.id)?,
+                    priority: o.priority.map(Priority::from),
+                    reason: o.reason,
+                })
+            })
+            .collect::<Result<Vec<_>, ToolError>>()?;
+        // A reorder always needs the owner: asking for automatic approval with one is refused.
+        if p.auto_ok == Some(true) && !order.is_empty() {
+            return Err(ToolError::invalid(
+                "a reorder always needs the owner: submit the order without auto_ok",
+            ));
+        }
         let proposed = self
             .state
             .tasks
@@ -3068,6 +3107,7 @@ impl AxleMcp {
                 p.model,
                 p.specs.unwrap_or_default(),
                 auto,
+                order,
             )
             .await?;
         let mut labels = self.labels();
@@ -3642,6 +3682,28 @@ async fn specs_json(
             "when": frame(&s.when).await?,
             "then": frame(&s.then).await?,
             "run": frame(&s.run).await?,
+        }));
+    }
+    Ok(Value::Array(out))
+}
+
+/// The latest plan's proposed order (`[]`: none), each reason framed as the planner's words.
+async fn order_json(
+    labels: &mut Labels<'_>,
+    event: Option<&crate::domain::TaskEvent>,
+    project: ProjectId,
+) -> Result<Value, ToolError> {
+    let Some(order) = event.and_then(crate::service::rank::order_of) else {
+        return Ok(json!([]));
+    };
+    let actor = event.map_or(crate::domain::Actor::Human, |e| e.actor);
+    let mut out = Vec::new();
+    for e in order {
+        out.push(json!({
+            "id": e.id,
+            "group": e.group,
+            "priority": e.priority,
+            "reason": labels.wrap(actor, Some(project), &e.reason).await?,
         }));
     }
     Ok(Value::Array(out))

@@ -1146,6 +1146,7 @@ async fn auto_plan(app: &App, by: &Resolved, size: axle::domain::TaskSize) -> (T
             None,
             Vec::new(),
             Some("Corrects one example.".into()),
+            Vec::new(),
         )
         .await
         .unwrap()

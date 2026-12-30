@@ -132,6 +132,8 @@ pub struct Input<'a> {
     pub declared: &'a [String],
     pub tiers: &'a RiskTiers,
     pub plan_low: &'a [String],
+    /// The plan carries a reprioritize `order`.
+    pub order: bool,
 }
 
 fn fail(code: &'static str, detail: impl Into<String>) -> Failure {
@@ -245,6 +247,10 @@ pub fn summary(matched: &[(String, String)]) -> String {
 pub fn evaluate(i: &Input<'_>) -> Verdict {
     let mut v = Verdict::default();
     let t = i.task;
+    if i.order {
+        v.failures
+            .push(fail("order", "A reorder always needs the owner."));
+    }
     if let Some(r) = i.reason
         && let Err(why) = check_reason(r)
     {
@@ -445,6 +451,7 @@ mod tests {
                 declared: &[declared.to_string()],
                 tiers: &tiers,
                 plan_low: &lows,
+                order: false,
             });
             assert!(
                 v.failures
@@ -478,5 +485,28 @@ mod tests {
         assert!(check_reason("a\u{200b}b").is_err());
         assert!(check_reason(&"x".repeat(241)).is_err());
         assert!(check_reason(&"x".repeat(240)).is_ok());
+    }
+
+    #[test]
+    fn an_order_always_needs_the_owner() {
+        use crate::delivery::engine::risk_tiers::{RiskTiers, Tier};
+        let tiers = RiskTiers::new::<&str>(&[], &[], Tier::Low);
+        let task = owner_task();
+        let v = evaluate(&Input {
+            task: &task,
+            imported: false,
+            plan: "Reorder the queue.",
+            options: &[],
+            specs: &[],
+            reason: None,
+            creator_home: false,
+            open_questions: 0,
+            declared: &[],
+            tiers: &tiers,
+            plan_low: &[],
+            order: true,
+        });
+        let f = v.failures.iter().find(|f| f.code == "order").expect("order gate");
+        assert_eq!(f.detail, "A reorder always needs the owner.");
     }
 }

@@ -7788,3 +7788,79 @@ store_matrix!(
         assert_eq!(evidence["logout"]["head"], second_head);
     }
 );
+
+// A reprioritize plan's `order` travels with `task_propose_plan`, shows in `task_get`, and
+// never goes with `auto_ok`, even with automatic approval on.
+store_matrix!(task_propose_plan_takes_an_order, |store: Arc<dyn Store>| async move {
+    let server = start(store).await;
+    let lead = server.agent("mac", "claude-code").await;
+    let project = server.project(PROJECT).await;
+    server
+        .store
+        .put_setting(
+            axle::settings::SettingScope::User,
+            "work.plan_auto_approve",
+            Some(&json!("15m")),
+            "human",
+            server.clock.now(),
+        )
+        .await
+        .unwrap();
+    let human = |title: &'static str, requires_plan: bool| {
+        let server = &server;
+        async move {
+            server
+                .tasks
+                .create(
+                    axle::service::tasks::Caller::Human,
+                    axle::service::tasks::NewTask {
+                        project_id: project.id,
+                        title: title.into(),
+                        requires_plan: Some(requires_plan),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id
+                .to_string()
+        }
+    };
+    let carrier = human("Reprioritize the backlog", true).await;
+    let a = human("a", false).await;
+    let b = human("b", false).await;
+    ok(&lead, "task_claim", json!({"id": carrier})).await;
+    let order = json!([
+        {"id": b, "priority": "high", "reason": "unblocks the release"},
+        {"id": a, "reason": "can wait"},
+    ]);
+    assert!(
+        refused(
+            &lead,
+            "task_propose_plan",
+            json!({"id": carrier, "plan": "b first", "order": order, "auto_ok": true,
+                   "auto_reason": "Only ranks."}),
+        )
+        .await
+    );
+    let sent = ok(
+        &lead,
+        "task_propose_plan",
+        json!({"id": carrier, "plan": "b first", "model": "fable", "order": order}),
+    )
+    .await;
+    assert_eq!(sent["plan_state"], "submitted", "{sent}");
+    assert_ne!(sent["auto"], "pending", "{sent}");
+    let got = ok(&lead, "task_get", json!({"id": carrier})).await;
+    let listed = got["order"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{got}");
+    assert_eq!(listed[0]["id"], b);
+    assert_eq!(listed[0]["priority"], "high");
+    assert_eq!(listed[1]["group"], "queue");
+    assert!(listed[0]["reason"].to_string().contains("unblocks the release"));
+
+    let catalog: Value =
+        serde_json::from_str(include_str!("../src/shared/catalog.json")).unwrap();
+    let text = catalog.to_string();
+    assert!(text.contains("A reprioritize plan's new order"), "catalog lists order");
+});

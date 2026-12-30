@@ -212,6 +212,9 @@ pub fn table() -> Vec<OperatorRoute> {
             "Turn a project's autonomy off", Empty, Done, h::autonomy_off),
         op!(POST "/operator/projects/{id}/autonomy/wake-now", Device,
             "Offer a project's waiting tasks to agents now", Empty, Done, h::autonomy_wake_now),
+        op!(POST "/operator/projects/{id}/reprioritize", Device,
+            "File (or return) the project's reprioritize task", Reprioritize, TaskView,
+            h::reprioritize),
         op!(POST "/operator/projects/{id}/released/off", Device,
             "Turn a project's Released stage off", Empty, Done, h::released_off),
         // owner: devices and projects

@@ -822,7 +822,8 @@ event in the task's history (and the wake's lead line) says why a task came firs
 4. your manual rank within the priority, set in the board's [Queue](web-ui.md#queue): ranked
    tasks come before unranked ones, in the order you put them ("ranked by hand"); a rank
    lasts until you clear it. Claiming the next task (`task_claim` without an id) follows
-   the same priority-then-rank order;
+   the same priority-then-rank order. An approved [reprioritize plan](#reprioritize-plans)
+   sets these ranks (and any priorities it changes) for you;
 5. oldest first ("oldest open").
 
 **Capability fit.** A task may list required capabilities, and each agent may declare a
@@ -1207,6 +1208,19 @@ sequenceDiagram
 - An approved plan survives a reopen (a release, a force release, an unblock whose owner has
   no live session): the next claim moves the task straight to `claimed`, keeping plan state
   `approved`, so the human does not approve the same plan twice.
+
+### Reprioritize plans
+
+A project page's **Reprioritize backlog** button ([web UI](web-ui.md#a-projects-page))
+files an ordinary plan-first task whose plan is a new order for the project's Queue (open
+tasks) and Backlog (parked ones): the agent submits it with `task_propose_plan`'s `order`
+(each task with an optional priority and a reason). It goes through the plan gate like any
+plan, and never automatically: an order is refused with `auto_ok`. Approving it applies the
+order at once, as you: changed priorities first (never urgent; an urgent task keeps its
+priority), then ranks, the named tasks in order and the rest below them. A task that left
+its group or was made urgent since the plan was written is skipped. Nothing else changes:
+ids, creation times and threads stay, and the plan's task records one `order_applied`
+event. Asking for changes or cancelling it applies nothing.
 
 ## Messages and delivery
 

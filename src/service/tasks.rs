@@ -9,10 +9,12 @@ use time::Duration;
 use uuid::Uuid;
 
 mod bulk;
+mod order;
 mod plan_auto;
 pub use bulk::{
     BULK_MAX, BulkAction, BulkApplied, BulkInputError, BulkItem, BulkOutcome, SkipReason, bulk_ids,
 };
+pub use order::{REPRIORITIZE_MIN, REPRIORITIZE_TITLE, Reprioritized};
 pub use plan_auto::{
     PlanAutoState, PlanAutoStop, PlanAutoView, plan_auto_views, plan_auto_views_of,
     utc_minute as plan_auto_utc,
@@ -715,6 +717,9 @@ pub enum TaskError {
     /// The plan's acceptance specs break a rule (`service::specs::validate`).
     #[error("invalid specs: {0}")]
     InvalidSpecs(String),
+    /// A plan's proposed order breaks a rule (`task_propose_plan`'s `order`).
+    #[error("invalid order: {0}")]
+    InvalidOrder(String),
     /// The decision named a plan that has since been replaced.
     #[error("the plan changed — review the new version")]
     PlanChanged,
@@ -2417,7 +2422,7 @@ impl TaskService {
         model: Option<String>,
         specs: Vec<crate::service::specs::Spec>,
     ) -> Result<(Task, Message), TaskError> {
-        self.submit_plan(caller, id, plan, options, model, specs, None)
+        self.submit_plan(caller, id, plan, options, model, specs, None, Vec::new())
             .await
             .map(|(task, message, _)| (task, message))
     }
@@ -2429,6 +2434,11 @@ impl TaskService {
     ///
     /// On a `claimed` task with an approved plan it proposes a spec change instead
     /// (`propose_spec_change`): `plan` is the reason and `specs` the full new list.
+    ///
+    /// `order` is a reprioritize plan's proposed order (`rank::OrderItem`, top first; empty:
+    /// none), checked by `check_order` and stored in the payload as `order`. Approving the
+    /// plan applies it. Refused with `auto` (a reorder always needs the owner) and on the
+    /// spec-change path.
     #[allow(clippy::too_many_arguments)]
     pub async fn propose_plan_auto(
         &self,
@@ -2439,14 +2449,20 @@ impl TaskService {
         model: Option<String>,
         specs: Vec<crate::service::specs::Spec>,
         auto: Option<String>,
+        order: Vec<crate::service::rank::OrderItem>,
     ) -> Result<Proposal, TaskError> {
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         if task.status == TaskStatus::Claimed && task.plan_state == PlanState::Approved {
+            if !order.is_empty() {
+                return Err(TaskError::InvalidOrder(
+                    "an order goes with a plan, not with a spec change".into(),
+                ));
+            }
             let (task, proposal) = self.propose_spec_change(caller, id, plan, specs).await?;
             return Ok(Proposal::SpecChange { task, proposal });
         }
         let (task, message, auto) = self
-            .submit_plan(caller, id, plan, options, model, specs, auto)
+            .submit_plan(caller, id, plan, options, model, specs, auto, order)
             .await?;
         Ok(Proposal::Plan {
             task,
@@ -2467,7 +2483,13 @@ impl TaskService {
         model: Option<String>,
         specs: Vec<crate::service::specs::Spec>,
         auto: Option<String>,
+        order: Vec<crate::service::rank::OrderItem>,
     ) -> Result<(Task, Message, PlanAutoState), TaskError> {
+        if !order.is_empty() && auto.is_some() {
+            return Err(TaskError::InvalidOrder(
+                "a reorder always needs the owner: submit it without auto_ok or auto_reason".into(),
+            ));
+        }
         if plan.trim().is_empty() {
             return Err(TaskError::EmptyPlan);
         }
@@ -2490,11 +2512,25 @@ impl TaskService {
             None => crate::service::messages::plan_options(&plan),
         };
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
+        let order = if order.is_empty() {
+            Vec::new()
+        } else {
+            self.check_order(&task, order).await?
+        };
         // A claimed task without an approved plan submits its first one and goes to planning.
         let from_claimed = task.status == TaskStatus::Claimed;
         let message_id = MessageId::new();
         let offer = self
-            .plan_auto_offer(caller, &task, message_id, &plan, &options, &specs, auto)
+            .plan_auto_offer(
+                caller,
+                &task,
+                message_id,
+                &plan,
+                &options,
+                &specs,
+                auto,
+                !order.is_empty(),
+            )
             .await?;
         let message = Message {
             id: message_id,
@@ -2528,14 +2564,20 @@ impl TaskService {
                     message: Some(message.clone()),
                     archive_plans: true,
                     lease_epoch: Some(task.lease_epoch),
-                    payload: (model.is_some() || !specs.is_empty() || offer.evidence.is_some())
-                        .then(|| {
+                    payload: (model.is_some()
+                        || !specs.is_empty()
+                        || !order.is_empty()
+                        || offer.evidence.is_some())
+                    .then(|| {
                             let mut p = serde_json::json!({"plan": message.id});
                             if let Some(m) = model {
                                 p["model"] = m.into();
                             }
                             if !specs.is_empty() {
                                 p["specs"] = serde_json::json!(specs);
+                            }
+                            if !order.is_empty() {
+                                p["order"] = serde_json::json!(order);
                             }
                             if let Some(e) = &offer.evidence {
                                 p["auto"] = e.clone();
@@ -2756,10 +2798,17 @@ impl TaskService {
         }
         let task = self.store.get_task(id).await?.ok_or(TaskError::NotFound)?;
         let until = self.clock.now() + task.lease_ttl.unwrap_or(self.lease_ttl());
+        let order = self.plan_order(id, plan).await?;
         let mut body = if task.plan_only {
             format!(
                 "The human approved your plan for \"{}\". The task is back in the backlog and \
                  no longer yours. Stop here; do not start the work.",
+                task.title
+            )
+        } else if order.is_some() {
+            format!(
+                "The human approved your plan for \"{}\". Axle applied the order; call \
+                 task_complete, there is nothing to build.",
                 task.title
             )
         } else {
@@ -2784,6 +2833,12 @@ impl TaskService {
                 ("plan approved", body, MessageKind::System),
             )
             .await?;
+        if let Some(order) = order {
+            // The plan is approved either way: a failed apply is logged, not undone.
+            if let Err(e) = self.apply_order(&task, plan, &order).await {
+                eprintln!("axl: the approved order of task {id} was not applied: {e}");
+            }
+        }
         // A plan-only task went back to the backlog: its planner has nothing left to do.
         if task.status != TaskStatus::Backlog {
             self.wake_owner(&task, WakeTrigger::HumanDecision).await;

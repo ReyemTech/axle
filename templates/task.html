@@ -5,6 +5,7 @@
 {% import "components/picker.html" as picker %}
 {% import "components/plan_auto.html" as plan_auto %}
 {% import "components/specs.html" as specs %}
+{% import "components/reorder.html" as reorder %}
 {% import "components/spec_change.html" as spec_change %}
 {% block title %}{{ task.title }}{% endblock %}
 {% block content %}
@@ -121,6 +122,7 @@
     <p class="muted plan-model">{{ p.model }}</p>
     <div class="peer-text md plan-body">{{ p.body_html()|safe }}</div>
     {% call specs::table(p.specs) %}{% endcall %}
+    {% call reorder::table(p.order) %}{% endcall %}
     {% else %}
     {% call ui::empty_with() %}{% if task.status == "planning" %}The agent is writing the plan. It will appear here for you to approve.{% else %}No plan yet. The agent that claims this task writes one first.{% endif %}{% endcall %}
     {% endif %}
@@ -142,7 +144,7 @@
       <form method="post" action="/ui/tasks/{{ task.id }}/plan/approve">
         {% call ui::csrf(token) %}{% endcall %}
         <input type="hidden" name="plan" value="{{ p.id }}">
-        {% if task.plan_only %}<button type="submit"{% if !p.options.is_empty() %} class="secondary"{% endif %}>Approve plan (stays in backlog)</button>{% else if p.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
+        {% if task.plan_only %}<button type="submit"{% if !p.options.is_empty() %} class="secondary"{% endif %}>Approve plan (stays in backlog)</button>{% else if p.order.is_some() %}<button type="submit">Approve and apply order</button>{% else if p.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
       </form>
       <form class="stack plan-changes" method="post" action="/ui/tasks/{{ task.id }}/plan/changes">
         {% call ui::csrf(token) %}{% endcall %}

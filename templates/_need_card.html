@@ -1,6 +1,7 @@
 {% import "components/confirm.html" as confirm %}
 {% import "components/ui.html" as ui %}
 {% import "components/specs.html" as specs %}
+{% import "components/reorder.html" as reorder %}
 {% import "components/rules.html" as rules %}
 {% import "components/plan_auto.html" as plan_auto %}
 {% import "components/spec_change.html" as spec_change %}
@@ -34,6 +35,7 @@
   {% if let Some(ph) = n.plan_html %}<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="need-plan peer-text md">{{ ph|safe }}</div>{% endif %}
   {% if let Some(pm) = n.plan_model %}<p class="muted plan-model">{{ pm }}</p>{% endif %}
   {% call specs::table(n.plan_specs) %}{% endcall %}
+  {% call reorder::table(n.plan_order) %}{% endcall %}
   {% if let Some(m) = n.merge %}
   <div class="need-merge" data-merge-state="{{ m.state.as_str() }}">
     <p class="need-merge-summary"><strong>{{ m.ready_words() }}</strong> · {{ m.risk_word() }}</p>
@@ -137,7 +139,7 @@
       {% call ui::csrf(token) %}{% endcall %}
       <input type="hidden" name="back" value="{{ back }}">
       <input type="hidden" name="plan" value="{{ pid }}">
-      {% if n.plan_only %}<button type="submit"{% if !n.options.is_empty() %} class="secondary"{% endif %}>Approve plan (stays in backlog)</button>{% else if n.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
+      {% if n.plan_only %}<button type="submit"{% if !n.options.is_empty() %} class="secondary"{% endif %}>Approve plan (stays in backlog)</button>{% else if n.plan_order.is_some() %}<button type="submit">Approve and apply order</button>{% else if n.options.is_empty() %}<button type="submit">Approve plan</button>{% else %}<button type="submit" class="secondary">Approve as written</button>{% endif %}
     </form>
     <details class="need-changes">
       <summary class="button-like">Request changes</summary>

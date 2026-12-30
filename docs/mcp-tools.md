@@ -933,7 +933,8 @@ word changed; GitHub source), `stage_reached`, `delivered`, the work-request eve
 `routed`, `wake_deferred`, `wake_sent`, `wake_failed`, and `autonomy_nudged` (autonomy woke the owner to carry
 on; payload `session_id`, `nudge`, `of`), and the spec change events `spec_change_proposed`
 (payload `specs`, `reason`), `spec_change_approved` and `spec_change_rejected` (payload
-`proposal`, the proposed event's id).
+`proposal`, the proposed event's id), and `order_applied` (an approved reprioritize plan's
+order was applied; see `task_propose_plan`'s `order`).
 A `backlogged` event's payload `reason` is `human` (Move to backlog), `plan_approved` (a
 plan-only task's plan was approved) or `fruitless`: Axle parked the task because agents
 released it [`work.fruitless_release_limit`](configuration.md#fruitless-releases) times with
@@ -1396,6 +1397,7 @@ Only the task's holder may call it; anyone else gets `NotOwner`.
 | `options` | string array | The paths the plan offers: 2 to 4 labels, one line and at most 80 characters each, no duplicates. Each becomes an **Approve &lt;label&gt;** button. Omitted or empty: read from the plan text (below). An invalid set is refused. |
 | `auto_ok` | boolean | Deprecated and ignored: every plan is checked for automatic approval when the owner set `work.plan_auto_approve` (see below). |
 | `auto_reason` | string | Optional: why the plan is low risk, one line of at most 240 characters without control or invisible characters, shown to the owner. Without it the owner sees the declared paths the plan touches. An invalid reason leaves the plan for manual review; it never refuses the plan. |
+| `order` | object array | A reprioritize plan's new order, top first: `{ id, priority, reason }` each, tasks of this task's project. An open task orders the Queue, a backlog task the Backlog (its group comes from its status now); 1 to 200 per group, none twice. `priority` (`low`, `normal` or `high`) is optional: never `urgent`, and none for a task that is urgent. `reason` is one line of at most 240 characters. Stored with the plan (`task_get` shows it as `order`, each with its `group`); refused with `auto_ok: true` or an `auto_reason` (a reorder always needs the owner; Axle never approves one automatically) and on a spec change. Approving the plan applies it: changed priorities are set as the human, the named tasks of each group are ranked in order with the group's other tasks below them, and the task gets one `order_applied` event (payload `plan`, `applied` with each task's `priority` and `rank` `{from, to}`, `skipped`: tasks that left their group or were made urgent since). The approval message says to call `task_complete`: there is nothing to build. |
 
 ```json
 { "id": "01a21e49-40a5-7705-a660-7c73118af37c", "plan": "1. Add a sessions table. 2. Dual-write. 3. Backfill." }

@@ -1863,6 +1863,10 @@ pub enum TaskEventKind {
     SpecChangeApproved,
     /// The human rejected a spec change (payload: `proposal`); the approved specs stay.
     SpecChangeRejected,
+    /// Axle applied the order of an approved reprioritize plan (payload: `plan`, the plan's
+    /// message id; `applied`, each reordered task's `id`, `group`, `priority` and `rank`, each
+    /// `{from, to}`; `skipped`, the ids that had left their group or been made urgent).
+    OrderApplied,
 }
 
 impl TaskEventKind {
@@ -1943,6 +1947,7 @@ text_enum!(TaskEventKind {
     SpecChangeProposed => "spec_change_proposed",
     SpecChangeApproved => "spec_change_approved",
     SpecChangeRejected => "spec_change_rejected",
+    OrderApplied => "order_applied",
 });
 
 /// Where a task's work lives: the host, the absolute path (repo checkout or worktree root)
