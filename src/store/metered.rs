@@ -4520,6 +4520,11 @@ impl Store for MeteredStore {
         self.timed("pr_snapshot", self.inner.pr_snapshot(key)).await
     }
 
+    async fn pr_snapshots(&self, keys: &[PrKey]) -> StoreResult<Vec<StoredSnapshot>> {
+        self.timed("pr_snapshots", self.inner.pr_snapshots(keys))
+            .await
+    }
+
     async fn repo_pr_snapshots(
         &self,
         forge: &str,

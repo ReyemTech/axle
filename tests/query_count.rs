@@ -944,6 +944,180 @@ async fn needs_you_calls_do_not_grow_with_items() {
     assert!(grew.is_empty(), "calls that grow with the items: {grew:?}");
 }
 
+/// Adds to each of the first `projects` projects of `board` a stack of three open PRs
+/// (`s1` on `main`, `s2` on `s1`, `s3` on `s2`), one delivering task each, with Axle's PR
+/// rows and the engine's snapshots: open, CI passing, mergeable (ready to merge).
+async fn add_stacks(board: &Board, projects: usize) {
+    let state = &board.state;
+    let host = axle::delivery::engine::github::github_host(&state.config.github.api_url);
+    for p in 0..projects {
+        let a = board.agents[p * 2].clone();
+        let repo = format!("acme/p{p}");
+        for i in 1..=3i64 {
+            let number = 300 + i;
+            let (head_ref, base_ref) = (
+                format!("s{i}"),
+                if i == 1 {
+                    "main".into()
+                } else {
+                    format!("s{}", i - 1)
+                },
+            );
+            let head = format!("{i}").repeat(40);
+            let t = state
+                .tasks
+                .create(
+                    Caller::Agent(&a),
+                    NewTask {
+                        project_id: a.agent.project_id.unwrap(),
+                        title: format!("p{p} stack {i}"),
+                        body: "body".into(),
+                        ..NewTask::default()
+                    },
+                )
+                .await
+                .unwrap();
+            state.tasks.claim(&a, t.id).await.unwrap();
+            state
+                .delivery
+                .link_pr(
+                    Caller::Agent(&a),
+                    t.id,
+                    &format!("https://github.com/{repo}/pull/{number}"),
+                )
+                .await
+                .unwrap();
+            let done = state
+                .tasks
+                .complete(&a, t.id, Completion::default())
+                .await
+                .unwrap();
+            assert_eq!(done.status, TaskStatus::Delivering);
+            state
+                .store
+                .update_pr_snapshot(
+                    &axle::store::PrSnapshot {
+                        repo: repo.clone(),
+                        number,
+                        state: axle::domain::PrState::Open,
+                        title: format!("PR {number}"),
+                        head_ref: head_ref.clone(),
+                        head_sha: head.clone(),
+                        base_ref: base_ref.clone(),
+                        default_branch: Some("main".into()),
+                        merged_at: None,
+                        merge_commit_sha: None,
+                        mergeable: Some("clean".into()),
+                        opened_at: None,
+                    },
+                    state.clock.now(),
+                )
+                .await
+                .unwrap();
+            let snap = json!({
+                "repo": {"forge": "github", "host": host, "path": repo},
+                "change": {
+                    "number": number, "state": "open", "draft": false, "title": "t",
+                    "author": {"login": "octo", "bot": false},
+                    "source_branch": head_ref, "target_branch": base_ref,
+                    "default_branch": "main", "head_sha": head, "base_sha": "base",
+                    "mergeable": true, "merge_state": "clean", "commits": [],
+                    "commits_complete": true,
+                    "files": [{"path": "docs/guide.md", "additions": 1, "deletions": 0,
+                               "change": "modified", "previous_path": null}],
+                    "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+                    "merged_at": null, "merge_method": null
+                },
+                "checks": {"rollup": "passing", "complete": true, "items": []},
+                "reviews": {"items": [], "complete": true},
+                "threads": {"items": [], "complete": true},
+                "conversation": {"comments": [], "complete": true},
+                "taken_at": "2026-12-10T09:00:00Z",
+                "observed_with": "env:AXL_GITHUB_TOKEN"
+            });
+            let key = axle::store::PrKey {
+                forge: "github".into(),
+                host: host.clone(),
+                repo_path: repo.clone(),
+                number,
+            };
+            state
+                .store
+                .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+                    key: &key,
+                    head_sha: &head,
+                    base_sha: "base",
+                    state: "open",
+                    draft: false,
+                    ci: "passing",
+                    merge_state: "clean",
+                    patch_hash: None,
+                    snapshot: &snap,
+                    credential: "env:AXL_GITHUB_TOKEN",
+                    taken_at: state.clock.now(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Needs you's store calls do not grow with open stacks: every project's delivering stack
+/// of three PRs, at 5 and at 50 projects, is read in the same calls (no `pr_snapshot` per PR).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn needs_you_calls_do_not_grow_with_stacks() {
+    let mut costs = Vec::new();
+    for n in [5, 50] {
+        let (board, _db) = seed_n(n).await;
+        add_stacks(&board, n).await;
+        let cost = board.ui("/ui/needs").await;
+        println!(
+            "needs with stacks n={n}: {} calls, {:.0} ms, {:?}",
+            cost.calls, cost.millis, cost.by_method
+        );
+        assert!(
+            !cost.by_method.contains_key("pr_snapshot"),
+            "{:?}",
+            cost.by_method
+        );
+        assert!(
+            cost.by_method.contains_key("pr_snapshots"),
+            "the stacks were read: {:?}",
+            cost.by_method
+        );
+        costs.push(cost);
+    }
+    let grew: Vec<_> = costs[1]
+        .by_method
+        .iter()
+        .filter(|(m, n)| costs[0].by_method.get(*m).copied().unwrap_or(0) < **n)
+        .collect();
+    assert!(grew.is_empty(), "calls that grow with the stacks: {grew:?}");
+}
+
+/// The top bar's computed counts keep their budget with ready stacks open (`add_stacks` on
+/// two of `seed`'s projects): the stacks' reads are batched, not one per PR or per chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn top_bar_budget_holds_with_ready_stacks() {
+    let (board, _db) = seed().await;
+    add_stacks(&board, 2).await;
+    for path in ["/ui/", "/ui/board", "/ui/needs", "/ui/pulse"] {
+        board.ui(path).await;
+    }
+    let cold = board.state.clone().with_timing(axle::http::Timing {
+        pulse_warm_for: std::time::Duration::ZERO,
+        ..board.state.timing
+    });
+    let pulse_cold = ui_on(&cold, "/ui/pulse").await;
+    report(&[("GET /ui/pulse (cold, stacks)", &pulse_cold)]);
+    assert!(
+        pulse_cold.calls <= 42,
+        "{} store calls, budget 42: {:?}",
+        pulse_cold.calls,
+        pulse_cold.by_method
+    );
+}
+
 /// The board's store calls do not grow with its cards either (`needs_you_calls_…`'s
 /// shapes at 5 and at 50 projects).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

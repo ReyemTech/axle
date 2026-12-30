@@ -3260,6 +3260,10 @@ impl Store for SqliteStore {
         SqliteStore::pr_snapshot(self, key).await
     }
 
+    async fn pr_snapshots(&self, keys: &[super::PrKey]) -> StoreResult<Vec<super::StoredSnapshot>> {
+        SqliteStore::pr_snapshots(self, keys).await
+    }
+
     async fn repo_pr_snapshots(
         &self,
         forge: &str,

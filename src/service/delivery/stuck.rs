@@ -135,7 +135,7 @@ async fn scan(
                 .map(|a| (id, a))
         })
         .collect();
-    let mut found = Vec::new();
+    let mut waiting = Vec::new();
     for d in on {
         let mut tasks: Vec<(TaskId, OffsetDateTime)> = merged
             .iter()
@@ -146,17 +146,38 @@ async fn scan(
             continue;
         };
         tasks.sort_by_key(|(id, a)| (*a, *id));
+        waiting.push((d, tasks, oldest));
+    }
+    // One versions read for every project that needs it, split up below.
+    let checked = |source: &ReleaseSource, oldest: OffsetDateTime| {
+        *source != ReleaseSource::None && now - oldest >= NO_RELEASE_AFTER
+    };
+    let until = now + Duration::seconds(1);
+    let versions = match waiting
+        .iter()
+        .filter(|(d, _, oldest)| checked(&d.release_source, *oldest))
+        .map(|(_, _, oldest)| *oldest)
+        .min()
+    {
+        Some(since) => {
+            store
+                .release_cadence(&DeliveryMergeFilter {
+                    project: only,
+                    since,
+                    until,
+                })
+                .await?
+                .versions
+        }
+        None => Vec::new(),
+    };
+    let mut found = Vec::new();
+    for (d, tasks, oldest) in waiting {
         let fires = d.release_source == ReleaseSource::None
-            || (now - oldest >= NO_RELEASE_AFTER
-                && store
-                    .release_cadence(&DeliveryMergeFilter {
-                        project: Some(d.project_id),
-                        since: oldest,
-                        until: now + Duration::seconds(1),
-                    })
-                    .await?
-                    .versions
-                    .is_empty());
+            || (checked(&d.release_source, oldest)
+                && !versions.iter().any(|v| {
+                    v.project_id == d.project_id && v.released_at >= oldest && v.released_at < until
+                }));
         if fires {
             found.push(NoReleases {
                 project_id: d.project_id,

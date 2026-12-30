@@ -3744,6 +3744,11 @@ impl Store for PausingStore {
         self.inner.pr_snapshot(key).await
     }
 
+    async fn pr_snapshots(&self, keys: &[PrKey]) -> StoreResult<Vec<StoredSnapshot>> {
+        self.before("pr_snapshots").await;
+        self.inner.pr_snapshots(keys).await
+    }
+
     async fn repo_pr_snapshots(
         &self,
         forge: &str,

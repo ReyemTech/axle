@@ -3277,6 +3277,10 @@ impl Store for PostgresStore {
         PostgresStore::pr_snapshot(self, key).await
     }
 
+    async fn pr_snapshots(&self, keys: &[super::PrKey]) -> StoreResult<Vec<super::StoredSnapshot>> {
+        PostgresStore::pr_snapshots(self, keys).await
+    }
+
     async fn repo_pr_snapshots(
         &self,
         forge: &str,

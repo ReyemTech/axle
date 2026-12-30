@@ -1247,6 +1247,12 @@ default, min default, idle timeout default`.
   opens up to `AXL_DB_POOL_SIZE`, plus one leader connection, one relay listener per scope
   and up to 8 cluster-lock connections. Keep replicas times that sum under the server's
   `max_connections`, less what other clients use.
+- **Leave headroom in the pool.** The UI, MCP, `/v1` and forge webhooks share one pool, and
+  SQLx's default is 10 connections. A server with several open tabs, agents and webhooks
+  needs more: 20–30 is a sound start on Postgres. During a rolling update the old and the
+  new pods are connected at once, so check `max_connections` against
+  (`AXL_DB_POOL_SIZE` + the extra connections above) × the pods during a rollout.
+  Each process computes the top bar's shared counts once at a time, however many tabs ask.
 - **Scale with replicas, not processes per pod.** On Postgres add replicas (the chart's
   `replicaCount`, or `autoscaling` with `worker.enabled`): each is a full server behind the
   Service and its pods spread across nodes. There is no mode that runs several servers in

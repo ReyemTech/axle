@@ -436,8 +436,7 @@ impl DeliveryService {
         }
         let by_id: std::collections::HashMap<TaskId, &Task> =
             tasks.iter().map(|t| (t.id, *t)).collect();
-        let mut settings_of = std::collections::HashMap::new();
-        let mut out = Vec::new();
+        let mut picked: Vec<(ProjectId, Vec<&TaskPr>)> = Vec::new();
         for ((project, _), group) in &groups {
             let edges: Vec<(&str, &str)> = group
                 .iter()
@@ -457,19 +456,60 @@ impl DeliveryService {
                 }) {
                     continue;
                 }
-                if !settings_of.contains_key(project) {
-                    let e =
-                        crate::service::settings::effective(&*self.store, Some(*project)).await?;
-                    settings_of.insert(*project, e);
-                }
-                let settings = &settings_of[project];
-                out.push(
-                    self.stack_status(merger, *project, &chain, &by_id, settings)
-                        .await?,
-                );
+                picked.push((*project, chain));
             }
         }
+        if picked.is_empty() {
+            return Ok(Vec::new());
+        }
+        // One read of each kind for every chain: a board's stacks cost no more store calls
+        // than one stack's (the shared Needs you computation runs on every pulse).
+        let keys: Vec<PrKey> = picked
+            .iter()
+            .flat_map(|(_, chain)| chain.iter().map(|p| self.key_of(p)))
+            .collect();
+        let marks = self.store.engine_marks_of(&keys).await?;
+        let snapshots: std::collections::HashMap<PrKey, crate::store::StoredSnapshot> = self
+            .store
+            .pr_snapshots(&keys)
+            .await?
+            .into_iter()
+            .map(|s| (s.key.clone(), s))
+            .collect();
+        let actions = self
+            .store
+            .latest_engine_actions_of_rule("auto_merge", &keys)
+            .await?;
+        let all = crate::service::settings::all_effective(&*self.store).await?;
+        let mut out = Vec::with_capacity(picked.len());
+        for (project, chain) in &picked {
+            let read = Reads {
+                marks: &marks,
+                snapshots: &snapshots,
+                actions: &actions,
+            };
+            out.push(
+                self.stack_status(
+                    merger,
+                    *project,
+                    chain,
+                    &by_id,
+                    all.get(Some(*project)),
+                    read,
+                )
+                .await,
+            );
+        }
         Ok(out)
+    }
+
+    fn key_of(&self, p: &TaskPr) -> PrKey {
+        PrKey {
+            forge: "github".into(),
+            host: self.engine_host.clone(),
+            repo_path: p.repo.clone(),
+            number: p.number.unwrap_or_default(),
+        }
     }
 
     async fn stack_status(
@@ -479,17 +519,16 @@ impl DeliveryService {
         chain: &[&TaskPr],
         tasks: &std::collections::HashMap<TaskId, &Task>,
         settings: &crate::settings::Effective,
-    ) -> Result<MergeStatus, DeliveryError> {
-        let keys: Vec<PrKey> = chain
+        read: Reads<'_>,
+    ) -> MergeStatus {
+        let keys: Vec<PrKey> = chain.iter().map(|p| self.key_of(p)).collect();
+        // Only this chain's marks: `requested_of` matches on the number alone.
+        let marks: Vec<EngineMark> = read
+            .marks
             .iter()
-            .map(|p| PrKey {
-                forge: "github".into(),
-                host: self.engine_host.clone(),
-                repo_path: p.repo.clone(),
-                number: p.number.unwrap_or_default(),
-            })
+            .filter(|m| keys.contains(&m.key))
+            .cloned()
             .collect();
-        let marks = self.store.engine_marks_of(&keys).await?;
         let tiers = settings.auto_merge_tiers();
         let growth = settings.approval_max_growth();
         let cutoff = settings.blocking_severity();
@@ -500,11 +539,10 @@ impl DeliveryService {
                 .filter(|m| m.key.number == k.number && m.key.repo_path == k.repo_path)
                 .cloned()
                 .collect();
-            let snapshot = self
-                .store
-                .pr_snapshot(k)
-                .await?
-                .and_then(|s| PrSnapshot::from_stored(&s).ok());
+            let snapshot = read
+                .snapshots
+                .get(k)
+                .and_then(|s| PrSnapshot::from_stored(s).ok());
             let task = tasks.get(&p.task_id).copied();
             let why = match task {
                 Some(t) => why_not(t, snapshot.as_ref(), &own, cutoff, i == 0),
@@ -587,7 +625,7 @@ impl DeliveryService {
                         p.number,
                         crate::delivery::engine::owner_merge::CHANGED_WORDS
                     )),
-                    _ => self.stopped(&keys, p).await?,
+                    _ => stopped(newest_auto_merge(read.actions, &keys, p)),
                 };
                 match stop {
                     Some(why) => {
@@ -621,8 +659,7 @@ impl DeliveryService {
                     && matches!(state, MergeState::Ready | MergeState::Unavailable)
                     && ready > 0 =>
             {
-                self.newest_auto_merge(&keys, p)
-                    .await?
+                newest_auto_merge(read.actions, &keys, p)
                     .filter(|a| {
                         matches!(a.action_kind.as_deref(), Some("merge_pr" | "merge_stack"))
                     })
@@ -661,7 +698,7 @@ impl DeliveryService {
         );
         parts.extend(reasons.iter().cloned());
         let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-        Ok(MergeStatus {
+        MergeStatus {
             state,
             project,
             task: prs[0].task_id,
@@ -673,50 +710,7 @@ impl DeliveryService {
             intent,
             auto_takes,
             gave_up,
-        })
-    }
-
-    /// Why the bottom of a run (`p`, its request current) stopped, from its newest
-    /// auto-merge decision at its head: a removal from the merge queue, or a merge that
-    /// failed for good. `None`: it is still under way.
-    async fn stopped(&self, keys: &[PrKey], p: &StackPr) -> Result<Option<String>, DeliveryError> {
-        let Some(a) = self.newest_auto_merge(keys, p).await? else {
-            return Ok(None);
-        };
-        if a.reason
-            .contains("removed from the merge queue at this head")
-        {
-            return Ok(Some(format!(
-                "PR #{} was removed from the merge queue at this head",
-                p.number
-            )));
         }
-        let merge = matches!(a.action_kind.as_deref(), Some("merge_pr" | "merge_stack"));
-        if merge && a.outcome == crate::store::ActionOutcome::Failed {
-            return Ok(Some(format!(
-                "the merge of PR #{} failed: {}",
-                p.number, a.reason
-            )));
-        }
-        Ok(None)
-    }
-
-    /// The newest `auto_merge` decision on PR `p` at its head.
-    async fn newest_auto_merge(
-        &self,
-        keys: &[PrKey],
-        p: &StackPr,
-    ) -> Result<Option<crate::store::EngineAction>, DeliveryError> {
-        let Some(key) = keys.iter().find(|k| k.number == p.number) else {
-            return Ok(None);
-        };
-        Ok(self
-            .store
-            .latest_engine_actions_of_rule("auto_merge", std::slice::from_ref(key))
-            .await?
-            .into_iter()
-            .filter(|a| a.head_sha.eq_ignore_ascii_case(&p.head))
-            .max_by_key(|a| a.last_seen_at))
     }
 
     /// Why Merge cannot be offered for a stack whose bottom is `bottom`: the project's
@@ -1081,6 +1075,48 @@ impl DeliveryService {
 }
 
 /// The newest request mark of PR `number` among `marks`, cancelled or not lapsed alike.
+/// The rows `stacks_of` read once for every chain.
+#[derive(Clone, Copy)]
+struct Reads<'a> {
+    marks: &'a [EngineMark],
+    snapshots: &'a std::collections::HashMap<PrKey, crate::store::StoredSnapshot>,
+    /// The newest `auto_merge` decision on each PR.
+    actions: &'a [crate::store::EngineAction],
+}
+
+/// Why the bottom of a run stopped, from `a`, its newest auto-merge decision at its head: a
+/// removal from the merge queue, or a merge that failed for good. `None`: it is still
+/// under way.
+fn stopped(a: Option<&crate::store::EngineAction>) -> Option<String> {
+    let a = a?;
+    let number = a.key.number;
+    if a.reason
+        .contains("removed from the merge queue at this head")
+    {
+        return Some(format!(
+            "PR #{number} was removed from the merge queue at this head"
+        ));
+    }
+    let merge = matches!(a.action_kind.as_deref(), Some("merge_pr" | "merge_stack"));
+    if merge && a.outcome == crate::store::ActionOutcome::Failed {
+        return Some(format!("the merge of PR #{number} failed: {}", a.reason));
+    }
+    None
+}
+
+/// The newest `auto_merge` decision on PR `p` (one of `keys`) at its head, in `actions`.
+fn newest_auto_merge<'a>(
+    actions: &'a [crate::store::EngineAction],
+    keys: &[PrKey],
+    p: &StackPr,
+) -> Option<&'a crate::store::EngineAction> {
+    let key = keys.iter().find(|k| k.number == p.number)?;
+    actions
+        .iter()
+        .filter(|a| &a.key == key && a.head_sha.eq_ignore_ascii_case(&p.head))
+        .max_by_key(|a| a.last_seen_at)
+}
+
 fn requested_of(marks: &[EngineMark], number: i64) -> Option<OwnerMerge> {
     let own: Vec<EngineMark> = marks
         .iter()
