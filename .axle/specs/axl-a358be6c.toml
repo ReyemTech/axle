@@ -5,7 +5,7 @@
 # then: each is eligible, while src/secrets.rs, src and docs/*.md fail path_high
 [[spec]]
 name = "literal-file-not-high-by-overlap"
-run = "cargo nextest run --features pg-tests -E 'test(/service::plan_auto::tests::literal_files_match_high_globs_exactly/)'"
+run = "cargo nextest run --features pg-tests -E 'test(/^service::plan_auto::tests::literal_files_match_high_globs_exactly/)'"
 
 # given: work.plan_auto_approve 15m, docs/** in work.plan_low and delivery.auto_merge_tiers high **/*secret*
 # when: a plan saying "No migration; no new query, setting or migration." is submitted on docs/web-ui.md, then on docs/secrets.md
@@ -19,7 +19,7 @@ run = "cargo nextest run --features pg-tests -E 'test(/^store_plan::plan_auto_ga
 # then: each fails the setting or migration gate
 [[spec]]
 name = "broad-and-forbidden-paths-stay-manual"
-run = "cargo nextest run --features pg-tests -E 'test(/service::plan_auto::tests::broad_declarations_never_reach_the_registry_or_schema/)'"
+run = "cargo nextest run --features pg-tests -E 'test(/^service::plan_auto::tests::broad_declarations_never_reach_the_registry_or_schema/)'"
 
 # given: the same settings and owner-filed tasks each breaking one gate (size M, options, open question, no paths, non-low path, high path, migrations/** or src/settings.rs path, invalid reason)
 # when: a plan is submitted on each
