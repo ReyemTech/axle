@@ -239,6 +239,7 @@ fn chart_series_meet_three_to_one_and_are_not_lines() {
         "sig-red",
         "sig-green",
         "muted",
+        "text",
     ];
     assert_pairs(&series, &["card", "bg"], 3.0);
     for (which, theme) in themes() {
