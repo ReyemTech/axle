@@ -1,0 +1,22 @@
+# .axle/specs/axl-b0f5da87.toml: chart x-axis labels wrap and thin to fit
+
+# Given a chart with more periods than its plot width can label (12 weeks at 390 px),
+# when the x labels are laid out,
+# then they wrap to the plot width (not the element's) with a 3-character floor, and only
+# every step-th label is drawn, so no two collide.
+[[spec]]
+name = "x-labels-wrap-and-thin-to-fit"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::x_labels_wrap_and_thin_to_fit/)'"
+expect = "fail"
+
+# Given a thinned x axis, when labels are skipped, then the newest period keeps its label.
+[[spec]]
+name = "newest-period-keeps-its-label"
+run = "grep -q '(x.length - 1 - i) % step === 0' static/charts.js"
+expect = "fail"
+
+# Given the Metrics page, when it renders, then its charts still carry their data and
+# text (a regression guard; passes before the change).
+[[spec]]
+name = "charts-still-carry-data-and-text"
+run = "cargo nextest run --features pg-tests -E 'test(/^process_metrics::process_metrics_charts_carry_data_and_text/)'"
