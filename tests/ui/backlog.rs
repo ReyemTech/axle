@@ -764,3 +764,33 @@ async fn bulk_refuses_more_than_the_cap() {
         ["Start 50 tasks"]
     );
 }
+
+#[tokio::test]
+async fn bulk_start_of_a_child_before_its_parent_still_starts_the_parent() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let csrf = csrf_for(&app, &cookie).await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let parent = parked(&app, &infra, "parent", None).await;
+    let first = parked(&app, &infra, "first child", Some(parent.id)).await;
+    let second = parked(&app, &infra, "second child", Some(parent.id)).await;
+    let ids = vec![first.id.to_string(), parent.id.to_string()];
+
+    let page = app
+        .post_form(
+            "/ui/backlog/bulk",
+            Some(&cookie),
+            &bulk_form(&csrf, "start", &ids),
+        )
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    assert_eq!(
+        select_texts(&page, "[data-bulk-outcome]"),
+        ["Started", "Started"],
+        "the parent's own Start ran after the child lifted it"
+    );
+    for id in [parent.id, first.id, second.id] {
+        assert_eq!(task_of(&app, id).await.status, TaskStatus::Open, "{id}");
+    }
+    assert!(task_of(&app, second.id).await.sanctioned);
+}

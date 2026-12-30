@@ -251,8 +251,13 @@ impl TaskService {
         ids: &[TaskId],
     ) -> Result<Vec<BulkApplied>, TaskError> {
         let mut tasks = self.read_all(ids).await?;
-        // Each task an earlier Start in this request moved, and the task it was started on.
+        // Each task an earlier Start in this request moved with its subtree, and the task it
+        // was started on.
         let mut moved: HashMap<TaskId, TaskId> = HashMap::new();
+        // Backlog ancestors an earlier Start lifted as containers: their own Start still runs
+        // (it moves their other parked subtasks); with nothing left to move they count as
+        // started with that task.
+        let mut lifted: HashMap<TaskId, TaskId> = HashMap::new();
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let task = tasks.remove(id);
@@ -264,19 +269,29 @@ impl TaskService {
             } else {
                 let done = match action {
                     BulkAction::Start => self.start(*id).await.map(|ts| {
+                        let ups = ancestors_in(*id, &ts);
                         for t in &ts {
-                            moved.insert(t.id, *id);
+                            if ups.contains(&t.id) {
+                                lifted.entry(t.id).or_insert(*id);
+                            } else {
+                                moved.insert(t.id, *id);
+                            }
                         }
-                        BulkOutcome::Started { moved: ts.len() }
+                        BulkOutcome::Started {
+                            moved: ts.len() - ups.len(),
+                        }
                     }),
                     BulkAction::Plan => self
                         .plan_this(*id)
                         .await
                         .map(|_| BulkOutcome::PlanRequested),
                 };
-                match done {
-                    Ok(o) => o,
-                    Err(e) => refused(*id, e),
+                match (done, lifted.get(id)) {
+                    (Ok(o), _) => o,
+                    (Err(TaskError::BacklogAction(_)), Some(with)) => {
+                        BulkOutcome::StartedWith { with: *with }
+                    }
+                    (Err(e), _) => refused(*id, e),
                 }
             };
             out.push(BulkApplied {
@@ -287,6 +302,23 @@ impl TaskService {
         }
         Ok(out)
     }
+}
+
+/// The tasks of `moved` (what a Start on `root` moved) that are `root`'s ancestors: the
+/// backlog parents it lifted as containers, not part of its subtree.
+fn ancestors_in(root: TaskId, moved: &[Task]) -> Vec<TaskId> {
+    let by_id: HashMap<TaskId, &Task> = moved.iter().map(|t| (t.id, t)).collect();
+    let mut ups = Vec::new();
+    let mut at = by_id.get(&root).and_then(|t| t.parent_id);
+    while let Some(p) = at {
+        let Some(t) = by_id.get(&p) else { break };
+        if ups.contains(&p) {
+            break;
+        }
+        ups.push(p);
+        at = t.parent_id;
+    }
+    ups
 }
 
 fn refused(id: TaskId, e: TaskError) -> BulkOutcome {
