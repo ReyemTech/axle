@@ -638,6 +638,64 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn delivery_merge_outcomes_by_project(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, MergeOutcome)>> {
+        // The project the filtered read's `EXISTS` matches: the merge's project, or the
+        // project it was merged into.
+        let rows = sqlx::query(
+            "SELECT COALESCE(p.merged_into, p.id) AS project, m.repo, m.number, m.merged_at,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'revert') AS reverted,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'fix_forward'
+                               AND (f.followup_link_of = f.followup_of_number
+                                    OR f.followup_hunk_of = f.followup_of_number))
+                        AS fixed_forward,
+                    EXISTS (SELECT 1 FROM delivery_merges f
+                             WHERE f.scope_id = axl_current_scope() AND f.repo = m.repo
+                               AND f.followup_of_number = m.number
+                               AND f.followup_kind = 'fix_forward'
+                               AND f.followup_hunk_of = f.followup_of_number) AS fixed_by_hunk
+               FROM delivery_merges m
+               JOIN projects p
+                 ON p.scope_id = axl_current_scope()
+                AND p.id = COALESCE(
+                    (SELECT t.project_id FROM task_prs t
+                      WHERE t.scope_id = axl_current_scope() AND t.repo = m.repo AND t.number = m.number
+                      LIMIT 1),
+                    m.project_id)
+              WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
+                AND m.merged_at >= $1 AND m.merged_at < $2
+              ORDER BY m.merged_at, m.repo, m.number",
+        )
+        .bind(since)
+        .bind(until)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    ProjectId::from(r.try_get::<Uuid, _>("project")?),
+                    MergeOutcome {
+                        repo: r.try_get("repo")?,
+                        number: r.try_get("number")?,
+                        merged_at: r.try_get("merged_at")?,
+                        reverted: r.try_get("reverted")?,
+                        fixed_forward: r.try_get("fixed_forward")?,
+                        fixed_by_hunk: r.try_get("fixed_by_hunk")?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
     /// `delivery_merge_outcomes` counted by whole day before `until` in SQL (see the SQLite
     /// backend); the day from the exact microsecond interval.
     pub(super) async fn delivery_followup_days(

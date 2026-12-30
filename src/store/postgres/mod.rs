@@ -3012,6 +3012,14 @@ impl Store for PostgresStore {
         PostgresStore::delivery_merge_outcomes(self, filter).await
     }
 
+    async fn delivery_merge_outcomes_by_project(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, MergeOutcome)>> {
+        PostgresStore::delivery_merge_outcomes_by_project(self, since, until).await
+    }
+
     async fn delivery_followup_days(
         &self,
         filter: &DeliveryMergeFilter,

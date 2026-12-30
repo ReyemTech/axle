@@ -2289,6 +2289,17 @@ impl Store for PausingStore {
         self.inner.delivery_merge_outcomes(filter).await
     }
 
+    async fn delivery_merge_outcomes_by_project(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, MergeOutcome)>> {
+        self.before("delivery_merge_outcomes_by_project").await;
+        self.inner
+            .delivery_merge_outcomes_by_project(since, until)
+            .await
+    }
+
     async fn delivery_followup_days(
         &self,
         filter: &DeliveryMergeFilter,

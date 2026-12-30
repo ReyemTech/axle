@@ -2840,6 +2840,14 @@ pub trait Store: Send + Sync {
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<MergeOutcome>>;
+    /// `delivery_merge_outcomes` over every project at once, in the same order, each merge
+    /// keyed by the live project the project filter matches it to (a merged project's
+    /// merges under its survivor); merges with no project are left out.
+    async fn delivery_merge_outcomes_by_project(
+        &self,
+        since: OffsetDateTime,
+        until: OffsetDateTime,
+    ) -> StoreResult<Vec<(ProjectId, MergeOutcome)>>;
     // ---- velocity (see `store::velocity`) ----
 
     /// The non-release merges in `filter`'s window, oldest first, with their size and
