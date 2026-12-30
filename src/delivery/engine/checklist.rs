@@ -6,7 +6,10 @@
 use std::sync::Arc;
 
 use super::decide::Action;
-use super::decide::pr_checklist::{BODY_MAX, RULE, append_section, replace_section};
+use super::decide::pr_checklist::{
+    BODY_MAX, ExtraItem, RULE, Ticks, append_section, digest, replace_section, ticks_after,
+    with_ticks,
+};
 use super::registry::{ActionHandler, ActionTarget, HandlerOutcome};
 use crate::clock::Clock;
 use crate::delivery::github::client::GithubClient;
@@ -32,12 +35,15 @@ impl PrChecklistHandler {
         &self,
         action: &Action,
         target: &ActionTarget<'_>,
+        written: &str,
+        ticks: &Ticks,
         inserted: bool,
         removed: bool,
     ) -> Result<(), String> {
         let planned = action.kind.detail();
         let detail = serde_json::json!({
-            "digest": planned["digest"],
+            "digest": digest(written),
+            "ticks": ticks,
             "ci_green_head": planned["ci_green_head"],
             "seq": planned["seq"],
             "action_key": action.idempotency_key,
@@ -93,6 +99,19 @@ impl ActionHandler for PrChecklistHandler {
             Ok(body) => body.unwrap_or_default().replace("\r\n", "\n"),
             Err(e) => return failed(&e),
         };
+        // Ticks people made on the PR's extra items are kept: read them from the body, so a
+        // re-render never unticks them (`reset_on_push` items untick on a new head).
+        let items: Vec<ExtraItem> = planned
+            .get("items")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let previous: Ticks = planned
+            .get("ticks")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let ticks = ticks_after(&items, &body, &previous, target.head_sha);
+        let section = with_ticks(section, &items, &ticks, target.head_sha);
+        let section = section.as_str();
         // `present`: the body has (or had, once removed) a section of Axle's.
         let (next, present, removed) = match replace_section(&body, section) {
             Some(next) => (next, true, false),
@@ -129,7 +148,10 @@ impl ActionHandler for PrChecklistHandler {
                 Err(e) => return failed(&e),
             }
         };
-        if let Err(message) = self.mark(action, target, inserted, removed).await {
+        if let Err(message) = self
+            .mark(action, target, &section, &ticks, inserted, removed)
+            .await
+        {
             return HandlerOutcome::Failed {
                 class: "store".into(),
                 message,

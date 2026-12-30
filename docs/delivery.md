@@ -2227,3 +2227,17 @@ head: an unchanged render makes no GitHub request; a changed one costs two (a GE
 body and, when it differs, one PATCH with the write credential). The checklist is cosmetic:
 no gate reads it, and merge readiness and auto-merge do not change. To opt out, set
 `delivery.pr_checklist = false` for the project (Settings, or the repo config file).
+
+### Extra items
+
+`delivery.pr_checklist_items` adds your own items after Axle's, inside the same section, for
+example `[{"id": "qa", "text": "QA signed off", "reset_on_push": true}]`. Each renders
+unticked, with an invisible `<!-- axl:item:<id> -->` tag on its line. Tick it on GitHub and
+Axle keeps the tick whenever it rewrites the section: it reads the ticks from the body before
+each write and records them in its mark, so a tick alone never makes Axle rewrite the body.
+A push keeps the tick unless the item has `reset_on_push = true`; then a new head unticks it.
+Renaming an item's `text` keeps its tick (the `id` names it); removing the item from the
+setting removes its line on the next write. The ids, the 20-item limit and the 120-character
+text limit are checked when the setting is saved. A `check` field (such as
+`"extension:<name>"`) is reserved for items an extension will tick in a later release; it is
+refused for now.

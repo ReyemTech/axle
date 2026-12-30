@@ -35,6 +35,90 @@ pub struct ChecklistFacts {
     pub guardrails: Option<bool>,
     /// The local review at the head: reviewer and outcome (`clean`, `findings`).
     pub local_review: Option<(String, String)>,
+    /// `delivery.pr_checklist_items`: the project's own items, after Axle's.
+    pub items: Vec<ExtraItem>,
+}
+
+/// One `delivery.pr_checklist_items` entry. It renders unticked; a tick someone makes on
+/// the PR is kept (the mark's `ticks`), across pushes unless `reset_on_push`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct ExtraItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub reset_on_push: bool,
+}
+
+/// The extra items' ticks a mark records: item id → the head its tick was first seen at.
+pub type Ticks = std::collections::BTreeMap<String, String>;
+
+const TAG_START: &str = "<!-- axl:item:";
+
+/// The invisible tag that names an extra item's line.
+pub fn item_tag(id: &str) -> String {
+    format!("{TAG_START}{id} -->")
+}
+
+/// Whether `item` is ticked at `head` under the recorded `ticks`.
+fn kept(item: &ExtraItem, ticks: &Ticks, head: &str) -> bool {
+    ticks
+        .get(&item.id)
+        .is_some_and(|seen| !item.reset_on_push || seen.eq_ignore_ascii_case(head))
+}
+
+/// The ids of the extra items ticked in `body`'s verification section.
+fn ticked_in(body: &str) -> std::collections::HashSet<String> {
+    let section = body
+        .find(START)
+        .and_then(|start| body[start..].find(END).map(|end| &body[start..start + end]))
+        .unwrap_or_default();
+    section
+        .lines()
+        .filter(|l| l.starts_with("- [x]") || l.starts_with("- [X]"))
+        .filter_map(|l| {
+            let l = l.trim_end().strip_suffix(" -->")?;
+            Some(l[l.rfind(TAG_START)? + TAG_START.len()..].to_string())
+        })
+        .collect()
+}
+
+/// The ticks to record at `head` once the PR `body` is read: each of `items` ticked there,
+/// at the head its tick was first seen (`previous`, else `head`). A `reset_on_push` item
+/// whose tick was seen at an older head is unticked.
+pub fn ticks_after(items: &[ExtraItem], body: &str, previous: &Ticks, head: &str) -> Ticks {
+    let ticked = ticked_in(body);
+    items
+        .iter()
+        .filter(|i| ticked.contains(&i.id))
+        .filter_map(|i| match previous.get(&i.id) {
+            Some(seen) if i.reset_on_push && !seen.eq_ignore_ascii_case(head) => None,
+            Some(seen) => Some((i.id.clone(), seen.clone())),
+            None => Some((i.id.clone(), head.to_string())),
+        })
+        .collect()
+}
+
+/// `section` with each of `items`' lines ticked as `ticks` say at `head`.
+pub fn with_ticks(section: &str, items: &[ExtraItem], ticks: &Ticks, head: &str) -> String {
+    section
+        .split_inclusive('\n')
+        .map(|line| {
+            let item = items
+                .iter()
+                .find(|i| line.trim_end().ends_with(&item_tag(&i.id)));
+            match (item, line.get(5..)) {
+                (Some(i), Some(rest)) if line.starts_with("- [") => {
+                    format!("- [{}]{rest}", if kept(i, ticks, head) { "x" } else { " " })
+                }
+                _ => line.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// The digest a mark keeps for a rendered section.
+pub fn digest(section: &str) -> String {
+    hex(section.as_bytes())
 }
 
 /// The facts at `head` from the task's `events` (oldest first) and the PR's review
@@ -87,6 +171,7 @@ pub fn facts(
         specs,
         guardrails: check.map(crate::service::guardrails::event_passed),
         local_review: receipt.or(recorded),
+        items: Vec::new(),
     }
 }
 
@@ -99,7 +184,13 @@ fn item(done: bool, text: String) -> String {
 }
 
 /// The section, markers included, for `s` with CI ticked or not.
-pub fn render(s: &PrSnapshot, facts: &ChecklistFacts, ci: bool, marks: &[EngineMark]) -> String {
+pub fn render(
+    s: &PrSnapshot,
+    facts: &ChecklistFacts,
+    ci: bool,
+    marks: &[EngineMark],
+    ticks: &Ticks,
+) -> String {
     let at = format!("`{}`", sha7(&s.change.head_sha));
     let mut out = format!(
         "{START}\n### Verification\n\nKept by Axle from facts at the PR's head; edits inside \
@@ -141,6 +232,12 @@ pub fn render(s: &PrSnapshot, facts: &ChecklistFacts, ci: bool, marks: &[EngineM
     } else {
         item(false, "Review threads: some are unresolved".to_string())
     };
+    for extra in &facts.items {
+        out += &item(
+            kept(extra, ticks, &s.change.head_sha),
+            format!("{} {}", extra.text, item_tag(&extra.id)),
+        );
+    }
     out + END
 }
 
@@ -204,8 +301,12 @@ impl crate::delivery::engine::registry::Rule for PrChecklist {
         let ci = s.checks.rollup == CheckRollup::Passing
             || (s.checks.rollup == CheckRollup::Pending
                 && detail("ci_green_head").is_some_and(|h| h.eq_ignore_ascii_case(head)));
-        let section = render(s, facts, ci, marks);
-        let digest = hex(section.as_bytes());
+        // Extra items' ticks carry across heads: the last render's, whatever its head.
+        let ticks: Ticks = latest
+            .and_then(|m| serde_json::from_value(m.detail.get("ticks")?.clone()).ok())
+            .unwrap_or_default();
+        let section = render(s, facts, ci, marks, &ticks);
+        let digest = digest(&section);
         let previous = latest
             .and_then(|m| m.detail.get("action_key")?.as_str())
             .unwrap_or("initial");
@@ -231,6 +332,8 @@ impl crate::delivery::engine::registry::Rule for PrChecklist {
                     "ci_green_head": ci.then_some(head),
                     "inserted": flag(&own, "inserted"),
                     "seq": latest.map_or(0, seq) + 1,
+                    "items": facts.items,
+                    "ticks": ticks,
                 }),
             },
             idempotency_key,

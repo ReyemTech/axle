@@ -6,7 +6,7 @@ use crate::common;
 use axle::clock::TestClock;
 use axle::delivery::engine::checklist::PrChecklistHandler;
 use axle::delivery::engine::decide::pr_checklist::{
-    ChecklistFacts, END, PrChecklist, START, facts,
+    ChecklistFacts, END, ExtraItem, PrChecklist, START, facts,
 };
 use axle::delivery::engine::decide::{
     Action, Decision, DeliveryContext, RuleContext, TaskLink, auto_merge, stack_order,
@@ -92,6 +92,7 @@ fn ticked() -> ChecklistFacts {
         specs: Some((3, 3)),
         guardrails: Some(true),
         local_review: Some(("codex".into(), "clean".into())),
+        ..ChecklistFacts::default()
     }
 }
 
@@ -202,6 +203,7 @@ fn a_new_head_unticks_head_items() {
         specs: Some((0, 3)),
         guardrails: None,
         local_review: None,
+        ..ChecklistFacts::default()
     };
     let text = section(&acted(decide(&snapshot(HEAD_B, "pending"), &[mark], at_b)));
     for line in [
@@ -281,12 +283,16 @@ async fn fixture() -> Fixture {
 
 impl Fixture {
     async fn run(&self, a: &Action) -> HandlerOutcome {
+        self.run_at(a, HEAD_A).await
+    }
+
+    async fn run_at(&self, a: &Action, head: &str) -> HandlerOutcome {
         self.handler
             .execute(
                 a,
                 &ActionTarget {
                     key: &self.key,
-                    head_sha: HEAD_A,
+                    head_sha: head,
                     task_id: None,
                 },
             )
@@ -437,4 +443,86 @@ async fn an_oversized_body_is_not_written_and_not_marked() {
         marks.iter().all(|m| m.rule != "pr_checklist"),
         "no mark: it retries"
     );
+}
+
+fn with_items(items: &[(&str, &str, bool)]) -> ChecklistFacts {
+    ChecklistFacts {
+        items: items
+            .iter()
+            .map(|(id, text, reset)| ExtraItem {
+                id: id.to_string(),
+                text: text.to_string(),
+                reset_on_push: *reset,
+            })
+            .collect(),
+        ..ticked()
+    }
+}
+
+#[tokio::test]
+async fn extra_item_ticks_survive_rerender() {
+    let f = fixture().await;
+    let qa = with_items(&[("qa", "QA signed off", false)]);
+    let line = |x: &str| format!("- [{x}] QA signed off <!-- axl:item:qa -->");
+    let body_of = |section: &str| format!("Summary\n\n{section}\n");
+    f.stub.on(
+        "PATCH",
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({}))],
+    );
+
+    // Axle's section, with qa unticked; then a human ticks it on GitHub.
+    let first = acted(decide(&snapshot(HEAD_A, "pending"), &[], qa.clone()));
+    assert!(section(&first).contains(&line(" ")), "{}", section(&first));
+    let ticked_body = body_of(&section(&first)).replace(&line(" "), &line("x"));
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": body_of(&section(&first))}))],
+    );
+    assert_eq!(
+        f.run(&first).await,
+        HandlerOutcome::Skipped {
+            reason: "the verification section is already current".into()
+        }
+    );
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": ticked_body}))],
+    );
+
+    // CI turns green: the re-render keeps the human's tick.
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    let green = acted(decide(&snapshot(HEAD_A, "passing"), &marks, qa.clone()));
+    assert_eq!(f.run(&green).await, HandlerOutcome::Done);
+    let patched = f.patches().pop().unwrap();
+    assert!(patched.contains(&line("x")), "{patched}");
+    assert!(patched.contains("- [x] CI: green"), "{patched}");
+    f.stub.get(
+        "/repos/acme/web/pulls/4",
+        vec![StubResponse::ok(json!({"body": patched}))],
+    );
+    let marks = f.store.engine_marks(&f.key).await.unwrap();
+    assert!(
+        matches!(
+            decide(&snapshot(HEAD_A, "passing"), &marks, qa.clone()),
+            Decision::Satisfied { .. }
+        ),
+        "the kept tick is part of the render: nothing to rewrite"
+    );
+
+    // A push keeps it (no reset_on_push).
+    let at_b = acted(decide(&snapshot(HEAD_B, "passing"), &marks, qa.clone()));
+    assert!(section(&at_b).contains(&line("x")), "{}", section(&at_b));
+
+    // With reset_on_push, a new head unticks it, in the render and on GitHub.
+    let reset = with_items(&[("qa", "QA signed off", true)]);
+    let at_b = acted(decide(&snapshot(HEAD_B, "passing"), &marks, reset));
+    assert!(section(&at_b).contains(&line(" ")), "{}", section(&at_b));
+    assert_eq!(f.run_at(&at_b, HEAD_B).await, HandlerOutcome::Done);
+    assert!(f.patches().pop().unwrap().contains(&line(" ")));
+
+    // Removed from the setting: its line is gone.
+    let gone = acted(decide(&snapshot(HEAD_A, "passing"), &marks, ticked()));
+    assert_eq!(f.run(&gone).await, HandlerOutcome::Done);
+    assert!(!f.patches().pop().unwrap().contains("axl:item:qa"));
 }

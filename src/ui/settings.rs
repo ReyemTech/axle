@@ -1393,6 +1393,11 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
             1 => "1 trigger".into(),
             n => format!("{n} triggers"),
         },
+        Kind::ChecklistItems => match v.as_array().map_or(0, |a| a.len()) {
+            0 => "None".into(),
+            1 => "1 item".into(),
+            n => format!("{n} items"),
+        },
         Kind::LabelPolicy => {
             let mode = str_at(v, "mode").unwrap_or("shadow");
             let names = v
@@ -1734,6 +1739,15 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
         // One group per schedule, then an empty one, as for presets; `RowContext::view`
         // builds them, since their "Next run" needs the clock.
         Kind::Schedules => Vec::new(),
+        Kind::ChecklistItems => vec![Field {
+            name: "value".into(),
+            label: "Items (JSON)",
+            control: "textarea",
+            value: serde_json::to_string_pretty(v).unwrap_or_default(),
+            placeholder: r#"[{"id": "qa", "text": "QA signed off", "reset_on_push": true}]"#,
+            rows: 8,
+            ..Field::default()
+        }],
         Kind::Triggers => vec![Field {
             name: "value".into(),
             label: "Rules (JSON)",
@@ -2317,6 +2331,7 @@ fn row(
                 | Kind::PlanningModels
                 | Kind::Schedules
                 | Kind::Triggers
+                | Kind::ChecklistItems
                 | Kind::Labels
                 | Kind::Globs
         ),
@@ -2328,6 +2343,7 @@ fn row(
                 | Kind::PlanningModels
                 | Kind::Schedules
                 | Kind::Triggers
+                | Kind::ChecklistItems
                 | Kind::Labels
                 | Kind::Globs
         ) {
@@ -2420,6 +2436,7 @@ fn first_field(kind: Kind) -> &'static str {
         // The empty group is always there, so `s0:name` is always posted.
         Kind::Schedules => "s0:name",
         Kind::Triggers => "value",
+        Kind::ChecklistItems => "value",
         // The empty group is always there, so `p0:name` is always posted.
         Kind::RiskPresets => "p0:name",
         Kind::LabelPolicy => "mode",
@@ -2585,6 +2602,11 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
         })?,
         Kind::Triggers => serde_json::from_str(get("value")).map_err(|e| {
             UiError::Invalid(format!("Not saved: the triggers are not valid JSON ({e})."))
+        })?,
+        Kind::ChecklistItems => serde_json::from_str(get("value")).map_err(|e| {
+            UiError::Invalid(format!(
+                "Not saved: the checklist items are not valid JSON ({e})."
+            ))
         })?,
         Kind::RiskPresets => serde_json::from_str(get("value")).map_err(|e| {
             UiError::Invalid(format!("Not saved: the presets are not valid JSON ({e})."))

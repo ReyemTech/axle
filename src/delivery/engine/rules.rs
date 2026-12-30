@@ -1950,6 +1950,9 @@ impl RulePass {
                 &snap.change.head_sha,
                 &receipts,
             );
+            // Validated when saved, so a value that does not read is only an older shape.
+            delivery.checklist.items =
+                serde_json::from_value(settings.pr_checklist_items()).unwrap_or_default();
         }
         let terminal = snap.change.state != CrState::Open;
         let mut marks = if terminal && snap.change.state == CrState::Merged {

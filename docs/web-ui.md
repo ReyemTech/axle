@@ -2429,6 +2429,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.auto_merge_presets` | JSON `{"<name>": {"description", "high", "low", "default"}}` | Auto-merge: your own presets, named `custom:<name>` in risk tiers. Edited as one group of fields per preset, see [Your presets](#lists-of-globs). Your defaults only. |
 | `delivery.pr_labels` | JSON `{"mode": "shadow" or "live", "names": {key: name}}` | Pull request labels: record the labels Axle would apply (shadow) or create and reconcile them (live, needs Issues: write), with optional names of your own. Edited as a mode and `key = Name` lines, see [Pull request labels](#lists-of-globs). |
 | `delivery.pr_checklist` | on, off; default on | Keep a verification checklist in each linked PR's body, between Axle's markers. Cosmetic; off leaves PR bodies alone. See [Verification checklist](delivery.md#verification-checklist). |
+| `delivery.pr_checklist_items` | JSON list, default none | Your own items for the verification checklist, after Axle's; ticks people make on the PR are kept. Edited as JSON in one text box. See [Extra items](delivery.md#extra-items). |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
 | `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
 | `delivery.auto_merge_guard` | off, warn, pause | Auto-merge: what the follow-up guard does when the follow-up rate is too high ([the guard](delivery.md#the-follow-up-guard)). |
