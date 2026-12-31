@@ -4,4 +4,3 @@
 [[spec]]
 name = "cli-accounts-reauth-tests-portable"
 run = "cargo nextest run -E 'test(/^cli_accounts::.*reauth/)'"
-expect = "fail"

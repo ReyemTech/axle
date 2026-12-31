@@ -120,7 +120,7 @@ fn codex_reauth_stages_then_promotes_only_auth_and_preserves_history() {
     home.fake(
         "codex",
         &["CODEX_HOME", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"],
-        "stat -c %a \"$CODEX_HOME\" >> \"$log\"; echo new-auth > \"$CODEX_HOME/auth.json\"",
+        "(stat -c %a \"$CODEX_HOME\" 2>/dev/null || stat -f %Lp \"$CODEX_HOME\") >> \"$log\"; echo new-auth > \"$CODEX_HOME/auth.json\"",
     );
     let out = home.axl(&["account", "reauth", "codex", "work", "--", "--device-auth"]);
     ok(&out);
@@ -278,6 +278,47 @@ fn reauth_refuses_a_live_account_lock() {
     assert!(home.log("codex").is_empty());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_reauth_is_refused_on_macos_without_touching_live_files() {
+    let home = Home::new("claude-reauth-macos");
+    let live = home.path().join(".axl/accounts/claude/work");
+    std::fs::create_dir_all(&live).unwrap();
+    let metadata = r#"{"oauthAccount":{"accountUuid":"old"},"projects":{"keep":true}}"#;
+    std::fs::write(live.join(".credentials.json"), "old-secret").unwrap();
+    std::fs::write(live.join(".claude.json"), metadata).unwrap();
+    home.fake(
+        "claude",
+        &[],
+        "echo new-secret > \"$CLAUDE_CONFIG_DIR/.credentials.json\"",
+    );
+    let out = home.axl(&["account", "reauth", "claude", "work"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("macOS Keychain storage"),
+        "stderr: {stderr}"
+    );
+    assert!(home.log("claude").is_empty(), "the harness ran");
+    assert_eq!(
+        std::fs::read_to_string(live.join(".credentials.json")).unwrap(),
+        "old-secret"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live.join(".claude.json")).unwrap(),
+        metadata
+    );
+    let parent = home.path().join(".axl/accounts/claude");
+    assert!(!std::fs::read_dir(parent).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".work.reauth-")
+    }));
+}
+
+// macOS refuses isolated Claude re-auth (Keychain storage); see the test above.
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn claude_reauth_merges_oauth_identity_without_replacing_account_state() {
     let home = Home::new("claude-reauth");
