@@ -1943,7 +1943,10 @@ async fn round_cap_lock_is_per_pr() {
                 detail: &detail,
                 now: T0,
             };
-            store.put_engine_mark_capped(&w, &["a", "b"], 1).await.unwrap()
+            store
+                .put_engine_mark_capped(&w, &["a", "b"], 1)
+                .await
+                .unwrap()
         }
     };
     let (k1, k2): (&'static _, &'static _) = (Box::leak(Box::new(k1)), Box::leak(Box::new(k2)));
@@ -1975,10 +1978,12 @@ async fn round_cap_lock_is_per_pr() {
         "the same PR waits for the lock"
     );
     tx.commit().await.unwrap();
-    assert!(tokio::time::timeout(Wait::from_secs(30), same)
-        .await
-        .unwrap()
-        .unwrap());
+    assert!(
+        tokio::time::timeout(Wait::from_secs(30), same)
+            .await
+            .unwrap()
+            .unwrap()
+    );
 
     // Two rules racing for the one round of a fresh PR.
     let k3: &'static _ = Box::leak(Box::new(key(3)));
