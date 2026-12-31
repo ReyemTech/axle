@@ -534,6 +534,7 @@ async fn decide_source_update(
         Err(crate::store::StoreError::NotFound(_)) => {
             return Err(UiError::Invalid("source update is no longer open".into()));
         }
+        Err(crate::store::StoreError::Invalid(why)) => return Err(UiError::Invalid(why)),
         Err(error) => return Err(error.into()),
     };
     if !done {

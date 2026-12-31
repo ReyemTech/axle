@@ -73,7 +73,7 @@ pub async fn subscribe_builtins(
             && s.live_commit.is_none()
             && !is_official(&s.repo, official.as_deref())
         {
-            store.remove_source(s.id).await?;
+            remove(store, s.id, now).await?;
         }
     }
     let Some(official) = official else {
@@ -315,8 +315,33 @@ pub async fn subscribe(
     }
 }
 
-pub async fn remove(store: &dyn Store, id: Uuid) -> StoreResult<()> {
-    store.remove_source(id).await
+/// Unsubscribes source `id` and supersedes its open cards: its update cards, and the install
+/// cards of its repository (`<repo> @ <commit>`; a repository is subscribed once).
+pub async fn remove(store: &dyn Store, id: Uuid, now: OffsetDateTime) -> StoreResult<()> {
+    let repo = store
+        .list_sources()
+        .await?
+        .into_iter()
+        .find(|s| s.id == id)
+        .map(|s| s.repo);
+    store.remove_source(id).await?;
+    let id_text = id.to_string();
+    let install = repo.map(|r| format!("{r} @ "));
+    let cards: Vec<Uuid> = store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .filter(|c| match c.kind.as_str() {
+            updates::KIND => c
+                .to_value
+                .as_ref()
+                .is_some_and(|v| v["source_id"] == id_text.as_str()),
+            "source_install" => install.as_ref().is_some_and(|p| c.subject.starts_with(p)),
+            _ => false,
+        })
+        .map(|c| c.id)
+        .collect();
+    supersede(store, &cards, now).await
 }
 
 /// Fetch a bounded repository tree and its small text files from exactly `commit`, then inspect
@@ -1286,9 +1311,13 @@ pub async fn set_policy(
 }
 
 /// `axl sources remove`: unsubscribe a repo.
-pub async fn remove_repo(store: &dyn Store, repo: &str) -> StoreResult<AgentSource> {
+pub async fn remove_repo(
+    store: &dyn Store,
+    repo: &str,
+    now: OffsetDateTime,
+) -> StoreResult<AgentSource> {
     let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
-    remove(store, s.id).await?;
+    remove(store, s.id, now).await?;
     Ok(s)
 }
 

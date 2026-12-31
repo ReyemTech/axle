@@ -1348,3 +1348,125 @@ store_matrix!(
         assert_eq!(official_card(&*store, B).await.state, "superseded");
     }
 );
+
+/// The one card of `kind` for `subject`, whatever its state.
+async fn card(store: &dyn Store, kind: &str, subject: &str) -> axle::store::PendingChange {
+    store
+        .find_pending_change(kind, subject)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+store_matrix!(
+    an_update_on_an_unapproved_official_source_is_refused,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::decide_install;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        let repo = "reyemtech/axle-plugins"; // The forge path is lower case.
+        commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
+        commit_files(&stub, repo, B, &[(SKILL, "2", &skill("new"))]);
+        head(&stub, repo, B);
+        let s = store
+            .put_source(&AgentSourceWrite {
+                id: uuid::Uuid::now_v7(),
+                repo: OFFICIAL.into(),
+                path: String::new(),
+                reference: "main".into(),
+                revision: A.into(),
+                policy: "review".into(),
+                mode: "serve".into(),
+                applies_to: json!("all"),
+                audience: json!([]),
+                live_commit: None,
+                seen_commit: Some(A.into()),
+                origin: Some("official".into()),
+                now: now(),
+            })
+            .await
+            .unwrap();
+        let install = store
+            .create_pending_change(&install_card(&format!("{OFFICIAL} @ {A}"), now()))
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+            PollOutcome::Review
+        );
+        let update = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.kind == KIND)
+            .unwrap()
+            .id;
+
+        let err = decide(&*store, update, true, "owner", now())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("install card first"), "{err}");
+        let after = source(&*store, OFFICIAL).await;
+        assert_eq!((after.revision.as_str(), after.live_commit), (A, None));
+        assert_eq!(card(&*store, KIND, OFFICIAL).await.state, "open");
+
+        // Once the install is approved, the same update moves it on.
+        assert!(
+            decide_install(&*store, install, true, "owner", now())
+                .await
+                .unwrap()
+        );
+        assert!(decide(&*store, update, true, "owner", now()).await.unwrap());
+        assert_eq!(source(&*store, OFFICIAL).await.revision, B);
+    }
+);
+
+store_matrix!(
+    removing_a_source_supersedes_its_open_update_card_and_install_card,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::remove_repo;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        for repo in ["acme/skills", "acme/other"] {
+            commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
+            commit_files(&stub, repo, B, &[(SKILL, "2", &skill("new"))]);
+            head(&stub, repo, B);
+            let s = subscribe(&*store, repo, "review").await;
+            assert_eq!(
+                poll_source(&*store, &t, &s, &[], now()).await.unwrap(),
+                PollOutcome::Review
+            );
+        }
+        store
+            .create_pending_change(&install_card(&format!("acme/skills @ {A}"), now()))
+            .await
+            .unwrap();
+        store
+            .create_pending_change(&install_card(&format!("acme/other @ {A}"), now()))
+            .await
+            .unwrap();
+
+        remove_repo(&*store, "acme/skills", now()).await.unwrap();
+        for c in [
+            card(&*store, KIND, "acme/skills").await,
+            card(&*store, "source_install", &format!("acme/skills @ {A}")).await,
+        ] {
+            assert_eq!(
+                (c.state.as_str(), c.decided_by.as_deref()),
+                ("superseded", Some("axle")),
+                "{}",
+                c.kind
+            );
+        }
+        // Another repository's cards stay open.
+        assert_eq!(card(&*store, KIND, "acme/other").await.state, "open");
+        assert_eq!(
+            card(&*store, "source_install", &format!("acme/other @ {A}"))
+                .await
+                .state,
+            "open"
+        );
+    }
+);

@@ -2242,7 +2242,9 @@ token and calls the same service as [`axl sources`](cli.md#axl-sources).
 
 - **Needs you** shows each open source update (a review, an automatic update, or a repository
   that moved) with its reasons and every changed file's diff. **Approve** and **Reject** make
-  the same decision as the card on the home page's Needs you, and return here.
+  the same decision as the card on the home page's Needs you, and return here. Approving an
+  update to the official marketplace before its install card says to approve the install
+  first; removing a source closes its open cards as superseded.
 - **Sources** lists every source, labelled **official** (the official marketplace,
   `registry.official_repo`) or **untrusted**: where it applies, its mode and why it is or is not served,
   the live commit, its policy and how many commits its ref is ahead of the live one, the

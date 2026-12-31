@@ -739,7 +739,7 @@ pub async fn source_action(
                 .await
                 .map(drop)
         }
-        "remove" => sources::remove_repo(&*state.store, &form.repo)
+        "remove" => sources::remove_repo(&*state.store, &form.repo, now)
             .await
             .map(drop),
         // Owner only: the UI is the one place this switch is set (no MCP tool, no CLI).

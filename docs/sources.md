@@ -20,7 +20,8 @@ and the commit, and lists its contents whatever they are; **Approve install** is
 click that makes that commit live, and plugins install from this marketplace at that commit.
 If the subscription moves to another commit before you decide (it is removed and made again),
 the card for the new commit replaces the old one, which closes as superseded. Later commits
-follow the `review` policy.
+follow the `review` policy; an update card for it is refused until its install card is approved.
+Removing any source closes its open update and install cards as superseded.
 
 Two [settings](configuration.md#agent-context-source-updates), both lockable from
 `axle.toml`, control it: `registry.official` (`on` or `off`) and `registry.official_repo`
