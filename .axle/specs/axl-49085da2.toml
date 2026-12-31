@@ -1,0 +1,25 @@
+# .axle/specs/axl-49085da2.toml: re-check label on the review-round card, reply verdict in the rules
+
+# given a PR whose newest reviewed commit is clean and a new head wanted, no write token
+# when the review-round card renders
+# then it says "re-check (not counted; 1 of 5 rounds used)", not "round 2 of 5"
+[[spec]]
+name = "recheck-card-label"
+run = "cargo nextest run -E 'test(/a_recheck_round_without_a_write_token_says_not_counted/)'"
+expect = "fail"
+
+# given a counted round without a write token
+# when the card renders
+# then the text is unchanged
+[[spec]]
+name = "counted-card-unchanged"
+run = "cargo nextest run -E 'test(/a_review_round_without_a_write_token_shows_in_needs_you/)'"
+expect = "fail"
+
+# given the install instructions and the claude-code fixtures
+# when rendered
+# then the reply bullet names `verdict: invalid` or `stale`, the rules stay under their cap
+[[spec]]
+name = "instructions-verdict-and-fixtures"
+run = "cargo nextest run -E 'test(/instructions_mention_reply_verdict|rules_stay_under_their_byte_cap/) | test(/^install_claude_code::/)'"
+expect = "fail"
