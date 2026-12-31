@@ -14,7 +14,7 @@
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use crate::delivery::engine::risk_tiers::{RiskTiers, TierGlob};
+use crate::delivery::engine::risk_tiers::{RiskTiers, Tier, TierGlob};
 use crate::domain::{Actor, Message, MessageKind, SessionId, Task, TaskId, TaskSize};
 use crate::service::specs::Spec;
 use crate::settings::PlanAutoPolicy;
@@ -75,7 +75,7 @@ pub struct Failure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
 pub struct Verdict {
     pub failures: Vec<Failure>,
-    /// Each declared path and the low rule that covers it.
+    /// Each declared path and the low rule (or "default tier") that covers it.
     pub matched: Vec<(String, String)>,
 }
 
@@ -331,12 +331,26 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
         }
         match lows.iter().find(|l| covers(l, p)) {
             Some(l) => v.matched.push((p.clone(), (*l).to_string())),
+            None if i.tiers.default_tier() == Tier::Low => {
+                // Nothing proves a dotted name (`vendor.v1`) is a file, so check it as a
+                // directory too, as a wildcard path is (so a `**/x/**` high glob refuses every dotted name).
+                let tree = format!("{p}/**");
+                if let Some(h) = i
+                    .tiers
+                    .high_globs()
+                    .find(|h| crate::store::globs_overlap(&tree, h))
+                {
+                    v.failures.push(fail(
+                        "path_high",
+                        format!("Declared path {p} may touch high-risk files ({h})."),
+                    ));
+                    continue;
+                }
+                v.matched.push((p.clone(), "default tier".to_string()));
+            }
             None => v.failures.push(fail(
                 "path_not_low",
-                format!(
-                    "Declared path {p} has no explicit low-risk rule (the default tier never \
-                     counts)."
-                ),
+                format!("Declared path {p} has no low-risk rule and the default tier is high."),
             )),
         }
     }
@@ -396,6 +410,59 @@ mod tests {
             plan_only: false,
             docs: Vec::new(),
         }
+    }
+
+    fn verdict_for(tiers: &RiskTiers, declared: &[&str]) -> Verdict {
+        let task = owner_task();
+        let declared: Vec<String> = declared.iter().map(|d| d.to_string()).collect();
+        evaluate(&Input {
+            task: &task,
+            imported: false,
+            plan: "Tidy things.",
+            options: &[],
+            specs: &[],
+            reason: Some("Small tidy-up."),
+            creator_home: false,
+            open_questions: 0,
+            declared: &declared,
+            tiers,
+            plan_low: &[],
+            order: false,
+        })
+    }
+
+    #[test]
+    fn default_low_tier_counts_for_plan_auto_approve() {
+        let tiers = RiskTiers::new::<&str>(&[], &[], Tier::Low);
+        let v = verdict_for(&tiers, &["src/lib.rs"]);
+        assert!(v.eligible(), "{:?}", v.failures);
+        assert_eq!(v.matched, [("src/lib.rs".into(), "default tier".into())]);
+    }
+
+    #[test]
+    fn high_glob_still_blocks() {
+        let tiers = RiskTiers::new(&["src/store/**"], &[], Tier::Low);
+        for p in ["src/store/postgres/mod.rs", "src"] {
+            let v = verdict_for(&tiers, &[p]);
+            assert!(
+                v.failures.iter().any(|f| f.code == "path_high"),
+                "{p}: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dotted_name_under_default_low_may_be_a_directory() {
+        let tiers = RiskTiers::new(&["**/secrets/**"], &[], Tier::Low);
+        let v = verdict_for(&tiers, &["vendor.v1"]);
+        assert!(v.failures.iter().any(|f| f.code == "path_high"), "{v:?}");
+    }
+
+    #[test]
+    fn default_high_still_blocks() {
+        let tiers = RiskTiers::new::<&str>(&[], &[], Tier::High);
+        let v = verdict_for(&tiers, &["src/lib.rs"]);
+        assert!(v.failures.iter().any(|f| f.code == "path_not_low"), "{v:?}");
     }
 
     #[test]
