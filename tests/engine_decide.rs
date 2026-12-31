@@ -1197,6 +1197,7 @@ async fn complete_then_reopen_on(
                 body: "fix this".into(),
                 created_at: T0 + Duration::minutes(4),
                 url: None,
+                reply: None,
             }),
         });
         store_snapshot(store, &s).await;

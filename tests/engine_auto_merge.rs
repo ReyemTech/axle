@@ -401,6 +401,7 @@ fn old_p1(id: &str, title: &str) -> Thread {
             body: format!("**![P1 Badge](x) {title}**\n\nWhy."),
             created_at: T0 - Duration::hours(8),
             url: None,
+            reply: None,
         }),
         number: None,
         repliers: Vec::new(),

@@ -294,6 +294,7 @@ async fn reviewed(
                 review_cursor: 0,
                 rounds: Some(rounds),
                 next_counted: None,
+                recount: None,
                 repo: "acme/web".into(),
                 codex_commits: vec![],
                 codex_clean_commits: vec![],
@@ -476,6 +477,7 @@ async fn a_clean_round_at_the_cap_is_no_review_cap() {
                 review_cursor: 0,
                 rounds: Some(1),
                 next_counted: None,
+                recount: None,
                 repo: "acme/web".into(),
                 codex_commits: vec!["aaaaaaa1".into()],
                 codex_clean_commits: vec!["aaaaaaa1".into()],
@@ -523,6 +525,7 @@ async fn a_recheck_round_without_a_write_token_says_not_counted() {
                 settled: Vec::new(),
                 note: None,
                 next_counted: None,
+                recount: None,
                 now: app.clock.now(),
             })
             .await
@@ -617,6 +620,7 @@ async fn a_review_round_without_a_write_token_shows_in_needs_you() {
                 review_cursor: 0,
                 rounds: Some(2),
                 next_counted: None,
+                recount: None,
                 repo: "acme/web".into(),
                 codex_commits: vec!["aa1".into()],
                 codex_clean_commits: vec![],
@@ -659,6 +663,7 @@ async fn a_rejected_round_at_the_cap_is_no_review_cap() {
         review_cursor: 0,
         rounds: Some(1),
         next_counted,
+        recount: None,
         repo: "acme/web".into(),
         codex_commits: vec!["aaaaaaa1".into()],
         codex_clean_commits: Vec::new(),
@@ -688,6 +693,70 @@ async fn a_rejected_round_at_the_cap_is_no_review_cap() {
             .unwrap()
     );
     assert_eq!(caps().await, 1);
+}
+
+/// A recount that turns a counted round into a re-check (its findings all rejected later)
+/// lowers the stored count: the cap card clears and the task page shows the lower count.
+#[tokio::test]
+async fn a_lowered_recount_clears_the_review_cap() {
+    use axle::store::{RecountBase, ReviewWrite};
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    set_setting(&app, &agent, "review.max_rounds", serde_json::json!(2)).await;
+    let write = |rounds, base: &axle::domain::TaskPr| ReviewWrite {
+        task: task.id,
+        number: 12,
+        review_state: axle::domain::ReviewState::Commented,
+        comment_cursor: 0,
+        review_cursor: 0,
+        rounds: Some(rounds),
+        next_counted: Some(true),
+        recount: Some(RecountBase {
+            rounds: base.review_rounds,
+            requested_head: base.review_marks.requested_head.clone(),
+            codex_commits: base.review_marks.codex_commits.clone(),
+        }),
+        repo: "acme/web".into(),
+        codex_commits: vec!["aaaaaaa1".into(), "bbbbbbb2".into()],
+        codex_clean_commits: Vec::new(),
+        findings: Vec::new(),
+        settled: Vec::new(),
+        note: None,
+        now: app.clock.now(),
+    };
+    let pr = || async { app.state.store.task_pr(task.id).await.unwrap().unwrap() };
+    let caps = || async {
+        let board = app.get("/ui/needs", Some(&cookie)).await;
+        texts(&board, "article[data-need=review-cap]").len()
+    };
+    let page = || async {
+        flat(
+            &app.get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+                .await,
+        )
+    };
+    assert!(
+        app.state
+            .store
+            .record_review(&write(2, &pr().await))
+            .await
+            .unwrap()
+    );
+    assert_eq!(caps().await, 1);
+    assert!(page().await.contains("review cap reached (2 of 2 rounds)"));
+    assert!(
+        app.state
+            .store
+            .record_review(&write(1, &pr().await))
+            .await
+            .unwrap()
+    );
+    assert_eq!(caps().await, 0);
+    let text = page().await;
+    assert!(text.contains("1 of 2 review rounds"), "{text}");
+    assert!(!text.contains("review cap reached"), "{text}");
 }
 
 /// The task page and the card show the merge-queue entry the delivery engine recorded on

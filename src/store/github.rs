@@ -197,12 +197,18 @@ pub struct ReviewWrite {
     pub review_state: ReviewState,
     pub comment_cursor: i64,
     pub review_cursor: i64,
-    /// The review rounds counted on the PR (`None`: not read this time). The stored count
-    /// never goes down.
+    /// The review rounds counted on the PR (`None`: not read this time). Without `recount`
+    /// the stored count never goes down.
     pub rounds: Option<i64>,
     /// Whether the engine counts the PR's next round toward `review.max_rounds`
     /// (`ReviewMarks::next_counted`; `None`: not read this time, the stored value stays).
     pub next_counted: Option<bool>,
+    /// With `rounds` and `next_counted`, `rounds` is the engine's full recount of the PR as
+    /// it read the row in `RecountBase`: it replaces the stored count, lower too (a counted
+    /// round became a re-check once its findings were all rejected), but only while the row
+    /// still holds that base (no request reserved and no commit observed since; otherwise
+    /// it only raises the count). `None`: `rounds` only raises the count.
+    pub recount: Option<RecountBase>,
     /// The PR's `owner/name`, which findings are recorded under.
     pub repo: String,
     /// Commits this read says Codex reviewed (a review's commit, a receipt in the
@@ -219,6 +225,28 @@ pub struct ReviewWrite {
     /// The thread note with the new reviews and comments, if there are any to tell.
     pub note: Option<Message>,
     pub now: OffsetDateTime,
+}
+
+/// The linked PR's row as an authoritative recount read it (`ReviewWrite::recount`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecountBase {
+    pub rounds: i64,
+    pub requested_head: Option<String>,
+    pub codex_commits: Vec<String>,
+}
+
+/// Whether `w` is an authoritative recount (`ReviewWrite::recount`) whose base still holds
+/// the commits stored now (`known`), and its base: the SQL checks the rest of it (the stored
+/// count and requested head) in the same statement that writes the count.
+pub(crate) fn recount_base<'a>(
+    w: &'a ReviewWrite,
+    known: &[String],
+) -> (bool, Option<&'a RecountBase>) {
+    let base = w
+        .recount
+        .as_ref()
+        .filter(|_| w.rounds.is_some() && w.next_counted.is_some());
+    (base.is_some_and(|b| b.codex_commits == known), base)
 }
 
 /// One of the marks Axle keeps on a linked PR to request review rounds itself (see

@@ -341,6 +341,23 @@ pub struct Comment {
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     pub url: Option<String>,
+    /// What a thread reply's full body said before it was cut at `COMMENT_BODY_MAX`
+    /// (`github::map`). `None`: not read so (an older snapshot, or not a thread reply); the
+    /// kept `body` is read instead (`review::reply_marks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<ReplyMarks>,
+}
+
+/// The review marks of a thread reply, read from its whole body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplyMarks {
+    /// Its verdict marker (`review::reply_verdict`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// It ends in Axle's terminal attribution (`review::axle_attributed`); who posted it is
+    /// checked apart.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub axle: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1322,6 +1339,7 @@ mod tests {
             body: "looks off".into(),
             created_at: datetime!(2026-12-09 10:00 UTC),
             url: Some("https://example.test/c/1".into()),
+            reply: None,
         }
     }
 
@@ -1799,6 +1817,7 @@ mod tests {
                 created_at: datetime!(2026-12-09 10:00 UTC)
                     + time::Duration::minutes(minute.into()),
                 url: None,
+                reply: None,
             }),
             number: None,
             repliers: Vec::new(),

@@ -675,7 +675,7 @@ impl DeliveryService {
         }
         if facts.state == pr.review_state
             && !new_commits
-            && rounds <= pr.review_rounds
+            && rounds == pr.review_rounds
             && findings.is_empty()
             && settled.is_empty()
             && pr.review_marks.next_counted == Some(facts.next_counted)
@@ -692,6 +692,13 @@ impl DeliveryService {
                 review_cursor: pr.review_cursor,
                 rounds: Some(rounds),
                 next_counted: Some(facts.next_counted),
+                // A full recount: it lowers the stored count too, when a counted round
+                // became a re-check (its findings all rejected later).
+                recount: Some(crate::store::RecountBase {
+                    rounds: pr.review_rounds,
+                    requested_head: pr.review_marks.requested_head.clone(),
+                    codex_commits: pr.review_marks.codex_commits.clone(),
+                }),
                 repo: pr.repo.clone(),
                 codex_commits: facts.codex_commits,
                 codex_clean_commits: facts.codex_clean_commits,

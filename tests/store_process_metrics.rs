@@ -179,6 +179,7 @@ store_matrix!(
             review_cursor: 0,
             rounds: Some(commits.len() as i64),
             next_counted: None,
+            recount: None,
             codex_commits: commits.iter().map(|sha| (*sha).into()).collect(),
             codex_clean_commits: vec![],
             findings: vec![],

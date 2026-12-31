@@ -672,6 +672,7 @@ impl PostgresStore {
         if merged.len() > known.len() {
             observe_reviews(&mut tx, w, &merged[known.len()..]).await?;
         }
+        let (lower, base) = crate::store::recount_base(w, &known);
         let mut moved = 0;
         if merged != known || merged_clean != known_clean {
             moved += sqlx::query(
@@ -695,11 +696,17 @@ impl PostgresStore {
                 SET review_state = $1,
                     review_comment_cursor = GREATEST(review_comment_cursor, $2),
                     review_cursor = GREATEST(review_cursor, $3),
-                    review_rounds = GREATEST(review_rounds, $6),
+                    review_rounds = CASE
+                        WHEN $9 AND review_rounds = $10
+                             AND review_requested_head IS NOT DISTINCT FROM $11::text THEN $6
+                        ELSE GREATEST(review_rounds, $6) END,
                     review_next_counted = COALESCE($8::boolean, review_next_counted)
               WHERE task_id = $4 AND number = $5 AND repo = $7
                 AND (review_state <> $1 OR review_comment_cursor < $2 OR review_cursor < $3
                      OR review_rounds < $6
+                     OR ($9 AND review_rounds = $10
+                         AND review_requested_head IS NOT DISTINCT FROM $11::text
+                         AND review_rounds <> $6)
                      OR ($8::boolean IS NOT NULL AND review_next_counted IS DISTINCT FROM $8))",
         )
         .bind(w.review_state.as_str())
@@ -710,6 +717,9 @@ impl PostgresStore {
         .bind(w.rounds.unwrap_or(0))
         .bind(&w.repo)
         .bind(w.next_counted)
+        .bind(lower)
+        .bind(base.map(|b| b.rounds))
+        .bind(base.and_then(|b| b.requested_head.as_deref()))
         .execute(&mut *tx)
         .await?
         .rows_affected();
