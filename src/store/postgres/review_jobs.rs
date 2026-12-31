@@ -229,10 +229,15 @@ impl PostgresStore {
         lease_for: Duration,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
+        // The job row first, then its queue row: the order every review-job write takes.
+        if !self.touch_leased_job(&mut tx, id, None, now).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let n = sqlx::query("UPDATE effects_queue SET lease_until=$3,updated_at=$4 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2")
             .bind(id).bind(lease_token).bind(now + lease_for).bind(now)
             .execute(&mut *tx).await?.rows_affected();
-        if n != 1 || !self.touch_leased_job(&mut tx, id, None, now).await? {
+        if n != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -240,8 +245,8 @@ impl PostgresStore {
         Ok(true)
     }
 
-    /// Sets the leased job's state (`None` keeps it) and `updated_at`, after the queue row
-    /// fenced the caller's lease. False when the job is not leased.
+    /// Sets the leased job's state (`None` keeps it) and `updated_at`, locking its row before
+    /// the queue row fences the caller's lease. False when the job is not leased.
     async fn touch_leased_job(
         &self,
         tx: &mut sqlx::PgConnection,
@@ -262,14 +267,18 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
+        // The job row first, then its queue row: the order every review-job write takes.
+        if !self
+            .touch_leased_job(&mut tx, id, Some("queued"), now)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         // The `WHERE` is the rule: a live lease under this token (a lapsed one is lost).
         let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=GREATEST(attempts-1,0),lease_token=NULL,lease_until=NULL,next_attempt_at=$3,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2 AND lease_until>$3")
             .bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
-        if n != 1
-            || !self
-                .touch_leased_job(&mut tx, id, Some("queued"), now)
-                .await?
-        {
+        if n != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
@@ -285,13 +294,17 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
+        // The job row first, then its queue row: the order every review-job write takes.
+        if !self
+            .touch_leased_job(&mut tx, id, Some(end.state().as_str()), now)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         let n = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2")
             .bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
-        if n != 1
-            || !self
-                .touch_leased_job(&mut tx, id, Some(end.state().as_str()), now)
-                .await?
-        {
+        if n != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
