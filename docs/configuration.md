@@ -403,6 +403,7 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | `delivery.pr_checklist` | per project | on / off | on | Keep a [verification checklist](delivery.md#verification-checklist) in each linked PR's body (specs, guardrails, local review, CI, review threads at the head). Cosmetic: no gate reads it. Set it to `false` (in the Settings page or the repo config file) to opt out; Axle then leaves PR bodies alone. |
 | `delivery.pr_checklist_items` | your default, per project | JSON list `[{"id": text, "text": text, "reset_on_push": bool, "check": "extension:<name>"}]` | `[]` | Your own items for the [verification checklist](delivery.md#extra-items), after Axle's. An `id` is lowercase letters, digits and `-`, unique; `text` is one line of at most 120 characters; at most 20 items; `reset_on_push` defaults to false. `"check": "extension:<name>"` makes an item one only that extension ticks (`axle.pr_checklist_item`, per head; not with `reset_on_push`). Allowed in the repo config file. |
 | `delivery.auto_merge_release_prs` | per project | on / off | off | Let auto-merge merge release pull requests too. |
+| `delivery.triage_unlinked_prs` | per project | on / off | off | Open a "Triage PR #N" task for each open pull request in the project's repo that no task holds, so an agent links it to its task or creates one. Drafts, bot authors and release branches are skipped; at most 3 are open per project. See [Unlinked-PR triage](delivery.md#unlinked-pr-triage). |
 | `delivery.approval_max_growth` | per project | 0–1000 | 25 | How much a high-risk pull request you approved may grow, in percent of its changed lines at approval, before auto-merge asks you again. Growth of 20 lines or less never asks again; a changed path outside the approved files and the task's declared paths always does. |
 | `delivery.auto_merge_paused` | your defaults only | on / off | off | Stops auto-merge in every project at once, whatever each project sets. |
 | `delivery.auto_restack` | per project | `off`, `shadow`, `on` | `shadow` | When a stacked parent PR is force-pushed: `on` rebases a child onto the new head with the write credential when its own commits touch none of the paths the rewrite changed, leased on the child head Axle last saw, and otherwise sends the restack note; `shadow` records what it would do on the Engine page; `off` only sends the note. See [Auto-restack](delivery.md#auto-restack). |
@@ -535,8 +536,8 @@ delivery.auto_merge_tiers = { high = ["migrations/**"], low = [], default = "low
   the workspace repo's binding trusts merges (then its gated keys apply at once as well; a
   repo file's never do).
 
-**Gated** (41) include `delivery.auto_merge`, `delivery.merge_queue_attempts`, `delivery.auto_merge_tiers`,
-`delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.auto_merge_guard`,
+**Gated** (42) include `delivery.auto_merge`, `delivery.merge_queue_attempts`, `delivery.auto_merge_tiers`,
+`delivery.auto_merge_presets`, `delivery.auto_merge_release_prs`, `delivery.triage_unlinked_prs`, `delivery.auto_merge_guard`,
 `delivery.auto_merge_guard_rate`, `delivery.auto_merge_guard_min_merges`,
 `delivery.approval_max_growth`, `delivery.allow_ui_merge`, `delivery.auto_complete`,
 `delivery.write_credential`, `delivery.auto_restack`, `delivery.engine_rules`, all eleven

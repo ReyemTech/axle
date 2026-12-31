@@ -455,6 +455,26 @@ store_matrix!(
     }
 );
 
+store_matrix!(linked_pr_numbers_of_repo, |store: Arc<dyn Store>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    g.linked(12).await;
+    g.linked(14).await;
+    let mut got = store
+        .linked_pr_numbers("acme/web", &[12, 13, 14, 15])
+        .await
+        .unwrap();
+    got.sort_unstable();
+    assert_eq!(got, [12, 14]);
+    assert!(store.linked_pr_numbers("acme/web", &[]).await.unwrap().is_empty());
+    assert!(
+        store
+            .linked_pr_numbers("acme/other", &[12])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
+
 store_matrix!(snapshot_updates_row, |store: Arc<dyn Store>| async move {
     let g = Gx::new(store.clone(), "github.com/acme/web").await;
     let t = g.linked(12).await;

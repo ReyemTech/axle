@@ -962,6 +962,10 @@ impl Store for PostgresStore {
         PostgresStore::fallback_candidates(self, repo).await
     }
 
+    async fn linked_pr_numbers(&self, repo: &str, numbers: &[i64]) -> StoreResult<Vec<i64>> {
+        PostgresStore::linked_pr_numbers(self, repo, numbers).await
+    }
+
     async fn update_pr_snapshot(
         &self,
         s: &PrSnapshot,

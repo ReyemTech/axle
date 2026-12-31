@@ -356,7 +356,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 93] = [
+pub static KEYS: [KeySpec; 94] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -809,6 +809,20 @@ pub static KEYS: [KeySpec; 93] = [
         label: "Auto-merge release PRs",
         help: "Let auto-merge merge release pull requests (release-plz and the like) too. Off \
                by default: a release goes out when you merge it.",
+        kind: Kind::Bool,
+        per_project: true,
+        enforced: true,
+        gated: true,
+        from_file: true,
+        default: || json!(false),
+    },
+    KeySpec {
+        key: "delivery.triage_unlinked_prs",
+        label: "Triage unlinked PRs",
+        help: "Open a \"Triage PR #N\" task for each open pull request in the project's repo \
+               that no task holds, so an agent links it to its task or creates one. Drafts, \
+               bot and release PRs are skipped; at most 3 triage tasks are open at once. Off \
+               by default.",
         kind: Kind::Bool,
         per_project: true,
         enforced: true,
@@ -3403,6 +3417,13 @@ impl Effective {
     /// `delivery.auto_merge_release_prs`.
     pub fn auto_merge_release_prs(&self) -> bool {
         self.value("delivery.auto_merge_release_prs")
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    /// `delivery.triage_unlinked_prs`.
+    pub fn triage_unlinked_prs(&self) -> bool {
+        self.value("delivery.triage_unlinked_prs")
             .as_bool()
             .unwrap_or(false)
     }
@@ -6128,7 +6149,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (41, 8, 44));
+        assert_eq!((gated, never, plain), (42, 8, 44));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",

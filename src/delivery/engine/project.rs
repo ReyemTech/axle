@@ -1152,6 +1152,16 @@ impl Projector {
             return Ok(());
         };
         let several = self.delivery.link_fallback(&r, recent).await?;
+        if let Some(tasks) = &self.tasks {
+            // A triage failure is logged, never the fallback match's.
+            if let Err(e) = self
+                .delivery
+                .triage_unlinked(tasks, repo, &r, recent)
+                .await
+            {
+                eprintln!("axl: unlinked-PR triage of {r} failed: {e}");
+            }
+        }
         let mut refresh = self
             .handle
             .as_ref()

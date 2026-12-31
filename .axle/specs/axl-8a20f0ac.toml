@@ -3,11 +3,9 @@
 [[spec]]
 name = "triage-task-for-unlinked-pr"
 run = "cargo nextest run -E 'test(/^engine_project::triage_opens_one_task_per_unlinked_pr/)'"
-expect = "fail"
 
 # Given draft, bot and release-plz PRs, then they get no triage task; when a PR with an open
 # triage task gets linked, then the next pass cancels that task.
 [[spec]]
 name = "triage-skips-and-closes"
 run = "cargo nextest run -E 'test(/^engine_project::triage_closes_when_pr_linked/)'"
-expect = "fail"

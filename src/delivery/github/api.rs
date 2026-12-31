@@ -62,6 +62,9 @@ pub struct BaseRepo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct User {
     pub login: String,
+    /// `User`, `Bot` or `Organization`.
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
 }
 
 /// One entry of `GET /repos/{o}/{r}/pulls/{n}/files` (a changed file; GitHub lists at most

@@ -487,6 +487,23 @@ impl PostgresStore {
         .collect()
     }
 
+    pub(super) async fn linked_pr_numbers(
+        &self,
+        repo: &str,
+        numbers: &[i64],
+    ) -> StoreResult<Vec<i64>> {
+        if numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT number FROM task_prs WHERE repo = $1 AND number = ANY($2)",
+        )
+        .bind(repo)
+        .bind(numbers)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?)
+    }
+
     pub(super) async fn update_pr_snapshot(
         &self,
         s: &PrSnapshot,

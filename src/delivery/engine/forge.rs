@@ -286,6 +286,9 @@ pub struct RecentChange {
     pub title: String,
     pub source_branch: String,
     pub open: bool,
+    pub draft: bool,
+    /// The author is a bot account (GitHub's user `type` is `Bot`).
+    pub author_bot: bool,
 }
 
 /// How many recently updated change requests `Forge::recent_changes` reads.
