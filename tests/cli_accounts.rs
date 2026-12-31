@@ -111,6 +111,247 @@ fn account_add_creates_dir_links_config_and_logs_in_inside_it() {
 }
 
 #[test]
+fn codex_reauth_stages_then_promotes_only_auth_and_preserves_history() {
+    let home = Home::new("reauth");
+    let live = home.path().join(".axl/accounts/codex/work");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("auth.json"), "old-auth").unwrap();
+    std::fs::write(live.join("history.jsonl"), "history\n").unwrap();
+    home.fake(
+        "codex",
+        &["CODEX_HOME", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"],
+        "stat -c %a \"$CODEX_HOME\" >> \"$log\"; echo new-auth > \"$CODEX_HOME/auth.json\"",
+    );
+    let out = home.axl(&["account", "reauth", "codex", "work", "--", "--device-auth"]);
+    ok(&out);
+    let log = home.log("codex");
+    assert!(
+        log.contains("OPENAI_API_KEY=\n") && log.contains("CODEX_ACCESS_TOKEN=\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("args=-c cli_auth_credentials_store=\\\"file\\\" login --device-auth"),
+        "{log}"
+    );
+    assert!(log.lines().any(|line| line == "700"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(live.join("auth.json"))
+            .unwrap()
+            .trim(),
+        "new-auth"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live.join("history.jsonl")).unwrap(),
+        "history\n"
+    );
+    let stage = home.path().join(".axl/accounts/codex");
+    assert!(!std::fs::read_dir(stage).unwrap().any(|e| {
+        e.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".work.reauth-")
+    }));
+}
+
+#[test]
+fn failed_reauth_leaves_live_credentials_and_history_untouched() {
+    let home = Home::new("reauth-fail");
+    let live = home.path().join(".axl/accounts/codex/work");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("auth.json"), "old-auth").unwrap();
+    std::fs::write(live.join("history.jsonl"), "history\n").unwrap();
+    home.fake(
+        "codex",
+        &["CODEX_HOME"],
+        "echo staged > \"$CODEX_HOME/auth.json\"; exit 9",
+    );
+    let out = home.axl(&["account", "reauth", "codex", "work"]);
+    assert!(!out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(live.join("auth.json")).unwrap(),
+        "old-auth"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live.join("history.jsonl")).unwrap(),
+        "history\n"
+    );
+}
+
+#[test]
+fn reauth_recovers_interrupted_promotion_backup_before_new_login() {
+    let home = Home::new("reauth-recover");
+    let parent = home.path().join(".axl/accounts/codex");
+    let live = parent.join("work");
+    let stale = parent.join(".work.reauth-stale");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(stale.join(".rollback")).unwrap();
+    std::fs::write(live.join("auth.json"), "partial-new-auth").unwrap();
+    std::fs::write(stale.join(".rollback/auth.json"), "old-auth").unwrap();
+    home.fake(
+        "codex",
+        &["CODEX_HOME"],
+        "echo fresh-auth > \"$CODEX_HOME/auth.json\"",
+    );
+    ok(&home.axl(&["account", "reauth", "codex", "work"]));
+    assert_eq!(
+        std::fs::read_to_string(live.join("auth.json"))
+            .unwrap()
+            .trim(),
+        "fresh-auth"
+    );
+    assert!(!stale.exists());
+}
+
+#[test]
+fn reauth_does_not_follow_an_unsafe_stale_staging_symlink() {
+    use std::os::unix::fs::symlink;
+    let home = Home::new("reauth-stale-symlink");
+    let parent = home.path().join(".axl/accounts/codex");
+    let live = parent.join("work");
+    let outside = home.path().join("outside");
+    let stale = parent.join(".work.reauth-stale");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::create_dir_all(outside.join(".rollback")).unwrap();
+    std::fs::write(live.join("auth.json"), "partial-new-auth").unwrap();
+    std::fs::write(outside.join(".rollback/auth.json"), "outside-data").unwrap();
+    symlink(&outside, &stale).unwrap();
+    home.fake("codex", &["CODEX_HOME"], "exit 9");
+    let out = home.axl(&["account", "reauth", "codex", "work"]);
+    assert!(!out.status.success());
+    assert!(!stale.exists());
+    assert_eq!(
+        std::fs::read_to_string(live.join("auth.json")).unwrap(),
+        "partial-new-auth"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join(".rollback/auth.json")).unwrap(),
+        "outside-data"
+    );
+}
+
+#[test]
+fn reauth_rejects_successful_login_without_verifiable_credentials() {
+    let home = Home::new("reauth-unverified");
+    let live = home.path().join(".axl/accounts/codex/work");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join("auth.json"), "old-auth").unwrap();
+    home.fake("codex", &["CODEX_HOME"], "exit 0");
+    let out = home.axl(&["account", "reauth", "codex", "work"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("could not be verified"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(live.join("auth.json")).unwrap(),
+        "old-auth"
+    );
+}
+
+#[test]
+fn reauth_refuses_symlink_account_directory_without_running_harness() {
+    use std::os::unix::fs::symlink;
+    let home = Home::new("reauth-symlink");
+    let external = home.path().join("external");
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::create_dir_all(home.path().join(".axl/accounts/codex")).unwrap();
+    symlink(&external, home.path().join(".axl/accounts/codex/work")).unwrap();
+    home.fake("codex", &["CODEX_HOME"], "");
+    let out = home.axl(&["account", "reauth", "codex", "work"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsafe account path"));
+    assert!(home.log("codex").is_empty());
+}
+
+#[test]
+fn reauth_refuses_a_live_account_lock() {
+    let home = Home::new("reauth-lock");
+    let live = home.path().join(".axl/accounts/codex/work");
+    std::fs::create_dir_all(&live).unwrap();
+    let _lock =
+        axle::accounts::lock_account(home.path(), axle::accounts::Harness::Codex, "work").unwrap();
+    home.fake("codex", &["CODEX_HOME"], "");
+    let out = home.axl(&["account", "reauth", "codex", "work"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already being changed"));
+    assert!(home.log("codex").is_empty());
+}
+
+#[test]
+fn claude_reauth_merges_oauth_identity_without_replacing_account_state() {
+    let home = Home::new("claude-reauth");
+    let live = home.path().join(".axl/accounts/claude/work");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(live.join(".credentials.json"), "old-secret").unwrap();
+    std::fs::write(
+        live.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"old"},"projects":{"keep":true},"history":"keep"}"#,
+    )
+    .unwrap();
+    home.fake(
+        "claude",
+        &["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY"],
+        "echo new-secret > \"$CLAUDE_CONFIG_DIR/.credentials.json\"; echo '{\"oauthAccount\":{\"accountUuid\":\"new\"},\"projects\":{\"discard\":true}}' > \"$CLAUDE_CONFIG_DIR/.claude.json\"",
+    );
+    ok(&home.axl(&["account", "reauth", "claude", "work"]));
+    let log = home.log("claude");
+    assert!(log.contains("ANTHROPIC_API_KEY=\n"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(live.join(".credentials.json"))
+            .unwrap()
+            .trim(),
+        "new-secret"
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(live.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        metadata
+            .pointer("/oauthAccount/accountUuid")
+            .and_then(|v| v.as_str()),
+        Some("new")
+    );
+    assert_eq!(
+        metadata.pointer("/projects/keep").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        metadata.get("history").and_then(|v| v.as_str()),
+        Some("keep")
+    );
+    assert!(metadata.pointer("/projects/discard").is_none());
+}
+
+#[test]
+fn claude_duplicate_warning_names_accounts_without_printing_identity() {
+    let home = Home::new("duplicates");
+    for n in ["alpha", "beta", "other"] {
+        let dir = home.path().join(format!(".axl/accounts/claude/{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = if n == "other" {
+            "different-secret-canary"
+        } else {
+            "same-secret-canary"
+        };
+        std::fs::write(
+            dir.join(".claude.json"),
+            format!(r#"{{"oauthAccount":{{"accountUuid":"{id}"}}}}"#),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(home.path().join(".axl/accounts/claude/unknown")).unwrap();
+    let out = home.axl(&["account", "list"]);
+    ok(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("alpha, beta") && err.contains("same login"),
+        "{err}"
+    );
+    assert!(!err.contains("secret-canary"), "{err}");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("secret-canary"));
+}
+
+#[test]
 fn claude_launch_sets_config_dir_for_account_and_strips_flag() {
     let home = Home::new("claude");
     home.fake(

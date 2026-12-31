@@ -118,6 +118,422 @@ impl Harness {
     }
 }
 
+/// Environment for a login into a unique staging directory. Explicitly clear credentials
+/// that could cause the CLI to skip OAuth or select an unrelated credential source.
+pub fn isolated_login_env(h: Harness, stage: &Path) -> Vec<(String, Option<OsString>)> {
+    let mut env = vec![(h.dir_env().to_string(), Some(stage.as_os_str().to_owned()))];
+    env.push(("AXL_ACCOUNT".into(), None));
+    match h {
+        Harness::Claude => env.extend(CLAUDE_TOKEN_ENV.iter().map(|k| (k.to_string(), None))),
+        Harness::Codex => env.extend(
+            ["OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"]
+                .into_iter()
+                .map(|k| (k.into(), None)),
+        ),
+    }
+    env
+}
+
+/// Re-authentication holds a per-account lock while an isolated login is promoted.
+pub async fn reauth<F, Fut>(home: &Path, h: Harness, name: &str, login: F) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    if !valid_name(name) {
+        return Err(format!("`{name}` is not a valid account name"));
+    }
+    let _guard = lock_account(home, h, name)?;
+    let dir = account_dir(home, h, name);
+    recover_staging(&harness_dir(home, h), &dir, h, name)?;
+    login().await
+}
+
+/// Locks an existing named account while its credentials or directory are changed.
+pub fn lock_account(home: &Path, h: Harness, name: &str) -> Result<AccountMutationLock, String> {
+    if !valid_name(name) {
+        return Err(format!("`{name}` is not a valid account name"));
+    }
+    let dir = account_dir(home, h, name);
+    let meta = dir
+        .symlink_metadata()
+        .map_err(|_| format!("no {} account `{name}`", h.name()))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to change unsafe account path for `{name}`"
+        ));
+    }
+    let lock = harness_dir(home, h).join(format!(".{name}.reauth.lock"));
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock)
+        .map_err(|_| format!("cannot open account lock for `{name}`"))?;
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600))
+        .map_err(|_| format!("cannot secure account lock for `{name}`"))?;
+    use std::os::fd::AsRawFd;
+    // The persistent inode and kernel lock avoid a PID publication window and stale-lock
+    // deletion race. Closing the held file descriptor releases it even after a crash.
+    let locked = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if locked != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(format!("account `{name}` is already being changed"));
+        }
+        return Err(format!("cannot lock account `{name}`"));
+    }
+    Ok(AccountMutationLock { _file: lock_file })
+}
+
+pub struct AccountMutationLock {
+    _file: std::fs::File,
+}
+
+fn recover_staging(parent: &Path, live: &Path, h: Harness, name: &str) -> Result<(), String> {
+    let prefix = format!(".{name}.reauth-");
+    let entries =
+        std::fs::read_dir(parent).map_err(|e| format!("cannot inspect account staging: {e}"))?;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let stage = entry.path();
+        match stage.symlink_metadata() {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                std::fs::remove_file(&stage)
+                    .map_err(|e| format!("cannot remove unsafe account staging entry: {e}"))?;
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot inspect account staging entry: {e}")),
+        }
+        let backup = stage.join(".rollback");
+        let committed = is_regular_file(&stage.join(".committed"));
+        let backup_meta = backup.symlink_metadata().ok();
+        if !committed
+            && backup_meta
+                .as_ref()
+                .is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        {
+            let files: &[&str] = match h {
+                Harness::Claude => &[".credentials.json", ".claude.json"],
+                Harness::Codex => &["auth.json"],
+            };
+            for file in files {
+                let old = backup.join(file);
+                if is_regular_file(&old) {
+                    remove_file_if_present(&live.join(file)).map_err(|e| {
+                        format!("cannot clear interrupted credential promotion: {e}")
+                    })?;
+                    std::fs::rename(&old, live.join(file)).map_err(|e| {
+                        format!("cannot restore interrupted account promotion: {e}")
+                    })?;
+                }
+            }
+        }
+        std::fs::remove_dir_all(stage)
+            .map_err(|e| format!("cannot clean interrupted account staging: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Promote only verified file-backed credentials from staging, with rollback on any rename
+/// failure. Claude's macOS keychain mode is path/user scoped and is deliberately unsupported.
+pub fn promote_staged(h: Harness, stage: &Path, live: &Path) -> Result<(), String> {
+    if h == Harness::Claude && cfg!(target_os = "macos") {
+        return Err("isolated Claude re-auth is unavailable with macOS Keychain storage; use `claude auth login` in the account's normal config directory".into());
+    }
+    let files: &[&str] = match h {
+        Harness::Claude => &[".credentials.json", ".claude.json"],
+        Harness::Codex => &["auth.json"],
+    };
+    ensure_real_directory(stage, "staging")?;
+    ensure_real_directory(live, "account")?;
+    let valid = match h {
+        Harness::Claude => {
+            has_oauth_uuid(&stage.join(".claude.json"))
+                && is_regular_file(&stage.join(".credentials.json"))
+        }
+        Harness::Codex => is_regular_file(&stage.join("auth.json")),
+    };
+    if !valid {
+        return Err(format!(
+            "{} login completed but file-backed credentials could not be verified; existing account was left unchanged. Recover with `{}={}` and `{}`",
+            h.name(),
+            h.dir_env(),
+            live.display(),
+            match h {
+                Harness::Claude => "claude auth login --claudeai",
+                Harness::Codex => "codex login",
+            }
+        ));
+    }
+    if h == Harness::Claude {
+        merge_claude_account_metadata(stage, live)?;
+    }
+    let backup = stage.join(".rollback");
+    std::fs::create_dir(&backup).map_err(|e| format!("cannot prepare promotion rollback: {e}"))?;
+    let mut moved = Vec::new();
+    for file in files {
+        let source = stage.join(file);
+        if !source.exists() {
+            continue;
+        }
+        let destination = live.join(file);
+        let old = backup.join(file);
+        if let Ok(meta) = destination.symlink_metadata() {
+            if meta.file_type().is_symlink() {
+                let rollback = rollback_files(live, &backup, &moved);
+                return Err(with_rollback_error(
+                    format!("refusing to replace symlinked credential file {file}"),
+                    rollback,
+                ));
+            }
+            if let Err(e) = std::fs::rename(&destination, &old) {
+                let rollback = rollback_files(live, &backup, &moved);
+                return Err(with_rollback_error(
+                    format!("cannot preserve existing {file} for rollback: {e}"),
+                    rollback,
+                ));
+            }
+            moved.push((*file, true));
+        } else {
+            moved.push((*file, false));
+        }
+        if let Err(e) = std::fs::rename(&source, &destination) {
+            let rollback = rollback_files(live, &backup, &moved);
+            return Err(with_rollback_error(
+                format!("cannot promote {file}: {e}"),
+                rollback,
+            ));
+        }
+    }
+    let promoted_ok = match h {
+        Harness::Claude => {
+            has_oauth_uuid(&live.join(".claude.json"))
+                && is_regular_file(&live.join(".credentials.json"))
+        }
+        Harness::Codex => is_regular_file(&live.join("auth.json")),
+    };
+    if !promoted_ok {
+        let rollback = rollback_files(live, &backup, &moved);
+        return Err(with_rollback_error(
+            format!(
+                "{} credentials failed post-promotion verification",
+                h.name()
+            ),
+            rollback,
+        ));
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let committed = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(stage.join(".committed"))
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(b"committed\n")
+        });
+    if let Err(e) = committed {
+        let rollback = rollback_files(live, &backup, &moved);
+        return Err(with_rollback_error(
+            format!("cannot mark credential promotion committed: {e}"),
+            rollback,
+        ));
+    }
+    // Keep unrelated settings/history in live; discard only rollback copies after promotion.
+    std::fs::remove_dir_all(&backup)
+        .map_err(|e| format!("credentials promoted but rollback cleanup failed: {e}"))?;
+    Ok(())
+}
+
+fn ensure_real_directory(path: &Path, label: &str) -> Result<(), String> {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|_| format!("{label} directory is unavailable"))?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(format!("refusing unsafe {label} directory"));
+    }
+    Ok(())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+}
+
+fn remove_file_if_present(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn with_rollback_error(message: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => format!("{message}; existing credentials were restored"),
+        Err(e) => format!("{message}; rollback is incomplete and staging was retained: {e}"),
+    }
+}
+
+fn merge_claude_account_metadata(stage: &Path, live: &Path) -> Result<(), String> {
+    let staged_path = stage.join(".claude.json");
+    let staged = std::fs::read(&staged_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .ok_or(
+            "Claude login metadata could not be verified; existing account was left unchanged",
+        )?;
+    let oauth = staged
+        .get("oauthAccount")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or(
+            "Claude login metadata could not be verified; existing account was left unchanged",
+        )?;
+    if oauth
+        .get("accountUuid")
+        .and_then(serde_json::Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err(
+            "Claude login identity could not be verified; existing account was left unchanged"
+                .into(),
+        );
+    }
+    let live_path = live.join(".claude.json");
+    if live_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err("existing Claude account metadata is a symlink; refusing promotion".into());
+    }
+    let mut merged = match std::fs::read(&live_path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|_| "existing Claude account metadata is unreadable; refusing promotion")?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => {
+            return Err(
+                "existing Claude account metadata could not be read; refusing promotion".into(),
+            );
+        }
+    };
+    if !merged.is_object() {
+        return Err(
+            "existing Claude account metadata has an unsupported format; refusing promotion".into(),
+        );
+    }
+    merged["oauthAccount"] = oauth;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = stage.join(".claude.json.promote");
+    let bytes =
+        serde_json::to_vec(&merged).map_err(|_| "cannot prepare Claude account metadata")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(&bytes)
+        })
+        .map_err(|e| format!("cannot prepare Claude account metadata: {e}"))?;
+    std::fs::rename(tmp, staged_path)
+        .map_err(|e| format!("cannot stage Claude account metadata: {e}"))
+}
+
+fn rollback_files(live: &Path, backup: &Path, moved: &[(&str, bool)]) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for (file, had_old) in moved.iter().rev() {
+        let destination = live.join(file);
+        if let Err(e) = remove_file_if_present(&destination) {
+            errors.push(format!("cannot remove promoted {file}: {e}"));
+            continue;
+        }
+        if *had_old {
+            if let Err(e) = std::fs::rename(backup.join(file), destination) {
+                errors.push(format!("cannot restore {file}: {e}"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn has_oauth_uuid(path: &Path) -> bool {
+    is_regular_file(path)
+        && std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                v.pointer("/oauthAccount/accountUuid")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .is_some_and(|uuid| !uuid.trim().is_empty())
+}
+
+/// Deterministic advisory groups. Only Claude's stable account UUID is currently available
+/// without reading credentials or invoking a provider; unknowns are intentionally omitted.
+pub fn duplicate_warnings(home: &Path) -> Vec<String> {
+    let names = list(home, Harness::Claude);
+    let mut ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in names {
+        if let Some(id) = stable_account_identity(home, Harness::Claude, &name) {
+            ids.entry(id).or_default().push(name);
+        }
+    }
+    ids.into_values()
+        .filter(|names| names.len() > 1)
+        .map(|mut names| {
+            names.sort();
+            format!(
+                "Claude accounts {} appear to use the same login",
+                names.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// Stable provider identity for local comparisons. The returned value must stay in memory:
+/// callers may compare it but must never display or persist it.
+pub(crate) fn stable_account_identity(home: &Path, h: Harness, name: &str) -> Option<String> {
+    match h {
+        Harness::Claude => {
+            let path = if name == DEFAULT {
+                home.join(".claude.json")
+            } else {
+                account_dir(home, h, name).join(".claude.json")
+            };
+            if has_oauth_uuid(&path) {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| {
+                        v.pointer("/oauthAccount/accountUuid")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned)
+                    })
+            } else {
+                None
+            }
+        }
+        // Codex's bounded `codex login status` output has no stable account metadata. Never
+        // inspect auth.json, which contains credentials, or guess from plan metadata.
+        Harness::Codex => None,
+    }
+}
+
 /// Whether `account` (`None`: the normal login) is signed in, by [`Harness::signed_in`]. The
 /// normal Claude login keeps `.claude.json` in the home dir, not in `~/.claude`.
 pub fn signed_in(home: &Path, h: Harness, account: Option<&str>) -> bool {

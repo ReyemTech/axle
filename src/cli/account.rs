@@ -27,6 +27,16 @@ enum AccountCommand {
         #[arg(last = true)]
         login_args: Vec<String>,
     },
+    /// Sign in again to an existing named account without disturbing its live credentials
+    Reauth {
+        /// claude or codex
+        harness: String,
+        /// Existing account name
+        name: String,
+        /// Extra arguments for the harness's login
+        #[arg(last = true)]
+        login_args: Vec<String>,
+    },
     /// List the accounts on this machine, with their sign-in state
     List,
     /// Sign a named account out (through the harness) and delete its dir
@@ -105,6 +115,20 @@ async fn dispatch(home: &Path, path: Option<&str>, cmd: AccountCommand) -> Resul
             login_args,
         } => {
             let h = Harness::parse(&harness)?;
+            if accounts::account_dir(home, h, &name).exists() {
+                accounts::reauth(home, h, &name, || async {
+                    run_isolated_login(home, h, &name, path, &login_args).await
+                })
+                .await?;
+                println!(
+                    "Signed in. Start it with `axl {} --account {name}`.",
+                    h.name()
+                );
+                for warning in accounts::duplicate_warnings(home) {
+                    eprintln!("Warning: {warning}");
+                }
+                return Ok(());
+            }
             let dir = accounts::create(home, h, &name)?;
             println!("Account {} {name}: {}", h.name(), dir.display());
             let status = run_in(home, h, &name, path, h.login_args(), &login_args).await?;
@@ -119,6 +143,28 @@ async fn dispatch(home: &Path, path: Option<&str>, cmd: AccountCommand) -> Resul
                 "Signed in. Start it with `axl {} --account {name}`.",
                 h.name()
             );
+            for warning in accounts::duplicate_warnings(home) {
+                eprintln!("Warning: {warning}");
+            }
+            Ok(())
+        }
+        AccountCommand::Reauth {
+            harness,
+            name,
+            login_args,
+        } => {
+            let h = Harness::parse(&harness)?;
+            accounts::reauth(home, h, &name, || async {
+                run_isolated_login(home, h, &name, path, &login_args).await
+            })
+            .await?;
+            println!(
+                "Signed in. Start it with `axl {} --account {name}`.",
+                h.name()
+            );
+            for warning in accounts::duplicate_warnings(home) {
+                eprintln!("Warning: {warning}");
+            }
             Ok(())
         }
         AccountCommand::List => {
@@ -150,6 +196,9 @@ async fn dispatch(home: &Path, path: Option<&str>, cmd: AccountCommand) -> Resul
             }
             let on = if settings.auto_switch { "on" } else { "off" };
             println!("Auto-switch: {on}");
+            for warning in accounts::duplicate_warnings(home) {
+                eprintln!("Warning: {warning}");
+            }
             Ok(())
         }
         AccountCommand::Remove { harness, name, yes } => {
@@ -165,6 +214,7 @@ async fn dispatch(home: &Path, path: Option<&str>, cmd: AccountCommand) -> Resul
                     dir.display()
                 ));
             }
+            let _account_lock = accounts::lock_account(home, h, &name)?;
             // Sign out through the harness first, so a keychain entry goes too.
             if let Err(e) = run_in(home, h, &name, path, h.logout_args(), &[]).await {
                 eprintln!("axl account: {e}; deleting the dir anyway");
@@ -207,6 +257,78 @@ async fn dispatch(home: &Path, path: Option<&str>, cmd: AccountCommand) -> Resul
             }
             println!("Auto-switch is {state}.");
             Ok(())
+        }
+    }
+}
+
+async fn run_isolated_login(
+    home: &Path,
+    h: Harness,
+    _name: &str,
+    path: Option<&str>,
+    extra: &[String],
+) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if h == Harness::Claude && cfg!(target_os = "macos") {
+        return Err("isolated Claude re-auth is unavailable with macOS Keychain storage; use `claude auth login` in the account's normal config directory".into());
+    }
+    let parent = accounts::harness_dir(home, h);
+    let stage = parent.join(format!(".{_name}.reauth-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(|e| format!("cannot create isolated sign-in directory: {e}"))?;
+    std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot secure isolated sign-in directory: {e}"))?;
+    let mut stage_cleanup = StageCleanup {
+        path: stage.clone(),
+        preserve: false,
+    };
+    accounts::link_shared(home, h, &stage)
+        .map_err(|e| format!("cannot link shared config into isolated sign-in directory: {e}"))?;
+    let mut cmd = tokio::process::Command::new(program(h, path));
+    cmd.kill_on_drop(true);
+    if h == Harness::Codex {
+        cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
+    }
+    cmd.args(h.login_args()).args(extra);
+    accounts::apply(&mut cmd, &accounts::isolated_login_env(h, &stage));
+    let result = cmd
+        .status()
+        .await
+        .map_err(|e| format!("cannot start {} login: {e}", h.name()));
+    let promoted = match result {
+        Ok(status) if status.success() => {
+            accounts::promote_staged(h, &stage, &accounts::account_dir(home, h, _name))
+        }
+        Ok(status) => Err(format!(
+            "the {} login did not finish ({status}); the existing account was left unchanged",
+            h.name()
+        )),
+        Err(e) => Err(e),
+    };
+    stage_cleanup.preserve = promoted.is_err() && rollback_needs_recovery(&stage);
+    promoted
+}
+
+fn rollback_needs_recovery(stage: &Path) -> bool {
+    match std::fs::read_dir(stage.join(".rollback")) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+struct StageCleanup {
+    path: PathBuf,
+    preserve: bool,
+}
+
+impl Drop for StageCleanup {
+    fn drop(&mut self) {
+        if !self.preserve {
+            let _ = std::fs::remove_dir_all(&self.path);
         }
     }
 }

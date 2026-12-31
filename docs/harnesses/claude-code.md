@@ -584,6 +584,13 @@ reach it; its login, `.claude.json` and sessions are its own. An install in user
 keeps the MCP server in `~/.claude.json`, which named accounts do not share. See
 [`axl account`](../cli.md#axl-account).
 
+To re-authenticate without replacing account history, run `axl account reauth claude work`.
+It stages sign-in next to the account and promotes only verified file-backed credentials. On
+macOS, Claude's Keychain mode is not path-isolated, so Axle refuses this flow before starting
+login; run `claude auth login` in the account's normal config directory instead. `axl account
+list` may warn when distinct named accounts report the same Claude account UUID; the UUID is
+never shown or stored by Axle.
+
 ## Fleet runs
 
 On a [fleet node](../fleets.md), `axl node` starts Claude Code headless for each run:
