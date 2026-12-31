@@ -385,6 +385,7 @@ store_matrix!(
                     review_cursor: 1,
                     rounds: Some(2),
                     next_counted: None,
+                    recount: None,
                     repo: "o/r".into(),
                     codex_commits: vec!["bbbbbbb".into()],
                     codex_clean_commits: vec!["bbbbbbb".into()],

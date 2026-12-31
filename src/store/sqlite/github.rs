@@ -735,6 +735,7 @@ impl SqliteStore {
         if merged.len() > known.len() {
             observe_reviews(&mut tx, in_scope, w, &merged[known.len()..]).await?;
         }
+        let (lower, base) = crate::store::recount_base(w, &known);
         let mut moved = 0;
         if merged != known || merged_clean != known_clean {
             moved += sqlx::query(
@@ -759,11 +760,15 @@ impl SqliteStore {
                 SET review_state = ?2,
                     review_comment_cursor = MAX(review_comment_cursor, ?3),
                     review_cursor = MAX(review_cursor, ?4),
-                    review_rounds = MAX(review_rounds, ?5),
+                    review_rounds = CASE
+                        WHEN ?14 AND review_rounds = ?15 AND review_requested_head IS ?16 THEN ?5
+                        ELSE MAX(review_rounds, ?5) END,
                     review_next_counted = COALESCE(?13, review_next_counted)
               WHERE scope_id = ?1 AND task_id = ?6 AND number = ?7 AND repo = ?12
                 AND (review_state <> ?8 OR review_comment_cursor < ?9 OR review_cursor < ?10
                      OR review_rounds < ?11
+                     OR (?14 AND review_rounds = ?15 AND review_requested_head IS ?16
+                         AND review_rounds <> ?5)
                      OR (?13 IS NOT NULL AND review_next_counted IS NOT ?13))",
         )
         .bind(in_scope)
@@ -779,6 +784,9 @@ impl SqliteStore {
         .bind(rounds)
         .bind(&w.repo)
         .bind(w.next_counted)
+        .bind(lower)
+        .bind(base.map(|b| b.rounds))
+        .bind(base.and_then(|b| b.requested_head.as_deref()))
         .execute(&mut *tx)
         .await?
         .rows_affected();

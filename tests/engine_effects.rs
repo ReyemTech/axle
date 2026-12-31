@@ -2179,6 +2179,7 @@ fn with_thread(mut snap: PrSnapshot, id: &str, line: i64, at: OffsetDateTime) ->
             body: "fix this".into(),
             created_at: at,
             url: Some(format!("{URL}#discussion_{id}")),
+            reply: None,
         }),
     });
     snap

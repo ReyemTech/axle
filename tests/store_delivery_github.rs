@@ -15,8 +15,8 @@ use axle::service::delivery::DeliveryService;
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, Completion, NewTask, TaskService};
 use axle::store::{
-    CiWrite, EngineMarkWrite, EngineSendClaim, NewFinding, PrKey, PrSnapshot, ReviewMark,
-    ReviewMarkWrite, ReviewWrite, Store,
+    CiWrite, EngineMarkWrite, EngineSendClaim, NewFinding, PrKey, PrSnapshot, RecountBase,
+    ReviewMark, ReviewMarkWrite, ReviewWrite, Store,
 };
 use time::macros::datetime;
 
@@ -708,6 +708,7 @@ store_matrix!(
             review_cursor: reviews,
             rounds: None,
             next_counted: None,
+            recount: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -779,6 +780,7 @@ store_matrix!(
             review_cursor: 0,
             rounds,
             next_counted: None,
+            recount: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -876,6 +878,7 @@ store_matrix!(findings_and_rounds_follow_the_linked_pr, |store: Arc<
                 review_cursor: 0,
                 rounds: Some(4),
                 next_counted: None,
+                recount: None,
                 repo: "acme/web".into(),
                 codex_commits: vec![],
                 codex_clean_commits: vec![],
@@ -936,6 +939,7 @@ store_matrix!(
             review_cursor: 0,
             rounds: Some(1),
             next_counted: None,
+            recount: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -1027,6 +1031,7 @@ store_matrix!(clean_codex_rounds_are_kept_apart, |store: Arc<
         review_cursor: 0,
         rounds: None,
         next_counted: None,
+        recount: None,
         repo: "acme/web".into(),
         codex_commits: commits.iter().map(|c| c.to_string()).collect(),
         codex_clean_commits: clean.iter().map(|c| c.to_string()).collect(),
@@ -1099,6 +1104,7 @@ store_matrix!(
             review_cursor: 0,
             rounds: None,
             next_counted,
+            recount: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -1129,6 +1135,131 @@ store_matrix!(
         assert_eq!(stored().await, Some(false));
         assert!(store.record_review(&write(Some(true))).await.unwrap());
         assert_eq!(stored().await, Some(true));
+    }
+);
+
+store_matrix!(
+    authoritative_recount_moves_rounds_both_ways,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let t = g.linked(12).await;
+        store
+            .update_pr_snapshot(&g.snap(12, "cc33"), T1)
+            .await
+            .unwrap();
+        let pr = || async { store.task_pr(t.id).await.unwrap().unwrap() };
+        // A write as the engine sends it: its count, and the row it read (`base`).
+        let recount = |rounds: Option<i64>, base: &axle::domain::TaskPr| ReviewWrite {
+            task: t.id,
+            number: 12,
+            review_state: ReviewState::None,
+            comment_cursor: 0,
+            review_cursor: 0,
+            rounds,
+            next_counted: Some(true),
+            recount: Some(RecountBase {
+                rounds: base.review_rounds,
+                requested_head: base.review_marks.requested_head.clone(),
+                codex_commits: base.review_marks.codex_commits.clone(),
+            }),
+            repo: "acme/web".into(),
+            codex_commits: vec!["aa11".into(), "bb22".into()],
+            codex_clean_commits: vec![],
+            findings: vec![],
+            settled: vec![],
+            note: None,
+            now: T1,
+        };
+        // Two counted rounds.
+        assert!(
+            store
+                .record_review(&recount(Some(2), &pr().await))
+                .await
+                .unwrap()
+        );
+        assert_eq!(pr().await.review_rounds, 2);
+        // A count-only write never lowers it.
+        let legacy = ReviewWrite {
+            next_counted: None,
+            recount: None,
+            ..recount(Some(1), &pr().await)
+        };
+        assert!(!store.record_review(&legacy).await.unwrap());
+        // So is a recount without `next_counted`, and a recount without a count.
+        let half = ReviewWrite {
+            next_counted: None,
+            ..recount(Some(1), &pr().await)
+        };
+        assert!(!store.record_review(&half).await.unwrap());
+        assert!(
+            !store
+                .record_review(&recount(None, &pr().await))
+                .await
+                .unwrap()
+        );
+        assert_eq!(pr().await.review_rounds, 2);
+        // The first round's findings all rejected: the second is a re-check.
+        let before = pr().await;
+        assert!(
+            store
+                .record_review(&recount(Some(1), &before))
+                .await
+                .unwrap()
+        );
+        assert_eq!(pr().await.review_rounds, 1);
+        // Replayed on the old base: nothing changes.
+        assert!(
+            !store
+                .record_review(&recount(Some(1), &before))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .record_review(&recount(Some(0), &before))
+                .await
+                .unwrap()
+        );
+        assert_eq!(pr().await.review_rounds, 1);
+        // A newly observed commit since the read: the count only rises.
+        let mut stale = pr().await;
+        stale.review_marks.codex_commits.pop();
+        assert!(
+            !store
+                .record_review(&recount(Some(0), &stale))
+                .await
+                .unwrap()
+        );
+        assert_eq!(pr().await.review_rounds, 1);
+        // A request reserved since the read (round 2 on `cc33`): kept.
+        let read = pr().await;
+        assert!(
+            store
+                .mark_review(&ReviewMarkWrite {
+                    at: T1,
+                    task: t.id,
+                    repo: "acme/web".into(),
+                    number: 12,
+                    mark: ReviewMark::Request {
+                        head: "cc33".into(),
+                        rounds: 2,
+                    },
+                    note: None,
+                })
+                .await
+                .unwrap()
+        );
+        assert!(!store.record_review(&recount(Some(1), &read)).await.unwrap());
+        assert_eq!(pr().await.review_rounds, 2);
+        // A reviewer reply reopening a finding: the recount rises again.
+        let now = pr().await;
+        assert!(!store.record_review(&recount(Some(2), &now)).await.unwrap());
+        assert!(store.record_review(&recount(Some(3), &now)).await.unwrap());
+        assert_eq!(pr().await.review_rounds, 3);
+        // The reservation and the commits are kept through every recount.
+        let m = pr().await.review_marks;
+        assert_eq!(m.requested_head.as_deref(), Some("cc33"));
+        assert_eq!(m.codex_commits, ["aa11", "bb22"]);
     }
 );
 
@@ -1198,6 +1329,7 @@ store_matrix!(
             review_cursor: 0,
             rounds: Some(commits.len() as i64),
             next_counted: None,
+            recount: None,
             repo: "acme/web".into(),
             codex_commits: commits.iter().map(|c| c.to_string()).collect(),
             codex_clean_commits: vec![],
@@ -1406,6 +1538,7 @@ store_matrix!(record_reviews_scopes_findings_by_repo, |store: Arc<
                     review_cursor: 0,
                     rounds: None,
                     next_counted: None,
+                    recount: None,
                     repo: repo.into(),
                     codex_commits: vec![],
                     codex_clean_commits: vec![],

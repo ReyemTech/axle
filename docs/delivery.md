@@ -1277,8 +1277,12 @@ effect while requests are off; its saved value is retained for when requests are
 - **Rounds.** A round is one commit the reviewer (`review.reviewer_login`, Codex by default)
   reviewed: the commit of one of its reviews, or one its receipt or summary in the
   conversation names. Reviews and receipts from any other account are not rounds. A request Axle posted that Codex has
-  not answered yet counts as one more. The count never goes down; a PR linked again starts
-  from zero.
+  not answered yet counts as one more. A PR linked again starts from zero. The count goes
+  down only when a counted round becomes a re-check (below): if every blocking finding of
+  round 1 is later rejected, round 2 no longer counts, and the Needs-you card and task page
+  show one round fewer. Rejecting only some of them, or only the latest round's findings,
+  leaves the count as it is (the latest round's verdicts decide whether the next request
+  counts). A reviewer reply that reopens a finding counts the round again.
 - **Re-checks.** Only rounds that follow real findings count toward `review.max_rounds`.
   A round counts when it is the first, or when the round before it found valid blocking
   findings: it was not clean, and a thread the reviewer opened in that round has a finding at or above `review.blocking_severity`
@@ -1286,7 +1290,9 @@ effect while requests are off; its saved value is retained for when requests are
   from [`pr_thread_reply`](mcp-tools.md#pr_thread_reply) (`invalid` or `stale`) posted by
   Axle (with its attribution line) or by the PR's author, and the reviewer has not replied
   after the latest such reply; a marker copied by anyone else is ignored, and replies by
-  anyone but the reviewer leave the rejection standing. Only the thread's latest 20 replies
+  anyone but the reviewer leave the rejection standing. The verdict and Axle's attribution
+  are read from the whole reply, even when it is longer than the 4,000 characters Axle keeps
+  of a comment. Only the thread's latest 20 replies
   are read: a marker older than those no longer counts. Every other round, for example the review after a CI fix pushed on a
   clean-reviewed head, is a re-check: it is requested as usual, its comment says
   `re-check (not counted; 2 of 5 rounds used)` instead of `round 3 of 5`, and it does not

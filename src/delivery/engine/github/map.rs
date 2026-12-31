@@ -59,6 +59,7 @@ fn comment(c: &GqlComment) -> Option<Comment> {
         body: c.body.chars().take(COMMENT_BODY_MAX).collect(),
         created_at: parse_time(c.created_at.as_deref())?,
         url: c.url.clone(),
+        reply: None,
     })
 }
 
@@ -68,7 +69,12 @@ fn replies(t: &GqlThread) -> Vec<Comment> {
     t.latest
         .items()
         .filter(|c| Some(&c.id) != first)
-        .filter_map(comment)
+        .filter_map(|c| {
+            // Verdicts and Axle's attribution are read before the body is cut.
+            let mut reply = comment(c)?;
+            reply.reply = Some(crate::delivery::engine::review::read_reply_marks(&c.body));
+            Some(reply)
+        })
         .collect()
 }
 
@@ -795,6 +801,57 @@ mod tests {
             COMMENT_BODY_MAX
         );
         assert!(s.conversation.comments[0].author.as_ref().unwrap().bot);
+    }
+
+    /// A thread reply's verdict and Axle's attribution are read from its whole body, past
+    /// the cut and across multibyte text; the kept body stays bounded.
+    #[test]
+    fn reply_marks_are_read_before_the_cut() {
+        use crate::delivery::engine::model::ReplyMarks;
+        use crate::delivery::engine::review::{AXLE_REVIEW_REPLY_MARKER, verdict_marker};
+        let reply = |body: String| {
+            let th = json!({"reviewThreads": {"totalCount": 1, "nodes": [{
+                "isResolved": false, "isOutdated": false,
+                "comments": {"nodes": [{"id": "f", "body": "finding",
+                    "createdAt": "2026-12-09T11:00:00Z"}]},
+                "latest": {"nodes": [{"id": "r1",
+                    "author": {"__typename": "Bot", "login": "axle-engine"},
+                    "body": body, "createdAt": "2026-12-09T11:05:00Z"}]}}]}});
+            snap(&pr(th)).threads.items[0].replies[0].clone()
+        };
+        let long = "é".repeat(COMMENT_BODY_MAX + 500);
+        let footer = format!("\n\n— mac/claude-code · axl-0123abcd\n{AXLE_REVIEW_REPLY_MARKER}");
+        // Marker and attribution both past the cut.
+        let r = reply(format!("{long}\n{}{footer}", verdict_marker("invalid")));
+        assert_eq!(r.body.chars().count(), COMMENT_BODY_MAX);
+        assert!(!r.body.contains("axl:verdict"));
+        assert_eq!(
+            r.reply,
+            Some(ReplyMarks {
+                verdict: Some("invalid".into()),
+                axle: true
+            })
+        );
+        // The marker straddling the cut.
+        let pad = "é".repeat(COMMENT_BODY_MAX - 10);
+        let r = reply(format!("{pad}{}", verdict_marker("stale")));
+        assert_eq!(r.reply.unwrap().verdict.as_deref(), Some("stale"));
+        // A footer that is not the last thing (copied, then more text): no attribution.
+        let r = reply(format!("{}{footer}\nmore", verdict_marker("invalid")));
+        assert!(!r.reply.unwrap().axle);
+        // A malformed task id: no attribution.
+        let r = reply(format!(
+            "x\n\n— a · axl-0123abcz\n{AXLE_REVIEW_REPLY_MARKER}"
+        ));
+        assert_eq!(r.reply, Some(ReplyMarks::default()));
+        // A prefix that ends with a footer, its body cut right after it, is no attribution.
+        let head = format!(
+            "{}{footer}",
+            "x".repeat(COMMENT_BODY_MAX - footer.chars().count())
+        );
+        let r = reply(format!("{head} and then more text"));
+        assert!(r.body.ends_with(AXLE_REVIEW_REPLY_MARKER));
+        assert!(!r.reply.unwrap().axle);
     }
 
     #[test]

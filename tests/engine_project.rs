@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axle::clock::{Clock, TestClock};
 use axle::delivery::engine::model::{CheckRollup, CheckState, CrState, MergeState, PrSnapshot};
 use axle::delivery::engine::project::Projector;
-use axle::delivery::engine::review::Codex;
+use axle::delivery::engine::review::{Codex, verdict_marker};
 use axle::domain::{
     CiState, DeliveryStage, FindingState, PrState, ReviewState, SessionId, TaskEventKind, TaskId,
     TaskStatus,
@@ -388,6 +388,79 @@ store_matrix!(stored_rounds_skip_rechecks, |store| async move {
     // PR keeps although round 3 was not clean.
     assert_eq!(pr.review_marks.next_counted, Some(false));
     assert!(!pr.review_marks.next_counted());
+});
+
+store_matrix!(rejected_round_lowers_stored_rounds, |store| async move {
+    let f = fx(store).await;
+    let review = |head: &str, at: &str| {
+        serde_json::from_value(serde_json::json!({
+            "reviewer": {"login": CODEX, "bot": true}, "access": "none",
+            "verdict": "commented", "head_sha": head, "submitted_at": at, "comments": 1
+        }))
+        .unwrap()
+    };
+    let finding = |id: i64, at: &str| {
+        let mut t = thread(
+            id,
+            CODEX,
+            "![P1 Badge](https://img.shields.io/badge/P1-orange) **Fix it**",
+        );
+        t.first.as_mut().unwrap().created_at =
+            OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).unwrap();
+        t
+    };
+    let reply = |who: &str, body: &str, at: &str| -> axle::delivery::engine::model::Comment {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("{who}-{at}"), "author": {"login": who, "bot": who == CODEX},
+            "body": body, "created_at": at, "url": null
+        }))
+        .unwrap()
+    };
+    let reject = |t: &mut axle::delivery::engine::model::Thread| {
+        let r = reply(
+            "octo",
+            &format!("Not a bug.\n\n{}", verdict_marker("invalid")),
+            "2026-12-09T09:10:00Z",
+        );
+        t.replies.push(r.clone());
+        t.last = Some(r);
+    };
+    // Two counted rounds: round 1 with two P1s, round 2 (on the head) with one.
+    let mut s = snap(9, "bbbb2222");
+    s.reviews.items = vec![
+        review("aaaa1111", "2026-12-09T08:00:00Z"),
+        review("bbbb2222", "2026-12-09T08:30:00Z"),
+    ];
+    s.threads.items = vec![
+        finding(101, "2026-12-09T08:00:01Z"),
+        finding(102, "2026-12-09T08:00:02Z"),
+        finding(201, "2026-12-09T08:30:01Z"),
+    ];
+    f.projector().project(&s, None).await.unwrap();
+    assert_eq!(f.pr().await.review_rounds, 2);
+    // Only some of round 1's findings rejected: still two.
+    reject(&mut s.threads.items[0]);
+    f.projector().project(&s, Some(&s.clone())).await.unwrap();
+    assert_eq!(f.pr().await.review_rounds, 2);
+    // All of them: round 2 was a re-check, the stored count says one.
+    reject(&mut s.threads.items[1]);
+    f.projector().project(&s, Some(&s.clone())).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.review_rounds, 1);
+    assert!(!pr.review_marks.capped(pr.review_rounds, 2));
+    // Replayed: nothing written.
+    let events = f.store.task_events(f.task).await.unwrap().len();
+    f.projector().project(&s, Some(&s.clone())).await.unwrap();
+    assert_eq!(f.pr().await.review_rounds, 1);
+    assert_eq!(f.store.task_events(f.task).await.unwrap().len(), events);
+    // The reviewer answers the rejection: round 1 blocks again, two rounds.
+    let again = reply(CODEX, "Still a bug.", "2026-12-09T09:20:00Z");
+    s.threads.items[1].replies.push(again.clone());
+    s.threads.items[1].last = Some(again);
+    f.projector().project(&s, Some(&s.clone())).await.unwrap();
+    let pr = f.pr().await;
+    assert_eq!(pr.review_rounds, 2);
+    assert!(pr.review_marks.capped(pr.review_rounds, 2));
 });
 
 store_matrix!(

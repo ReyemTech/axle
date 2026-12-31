@@ -1491,8 +1491,10 @@ pub struct TaskPr {
     pub review_comment_cursor: i64,
     /// The newest review id already posted to the task's thread.
     pub review_cursor: i64,
-    /// Review rounds on the PR: the distinct commits Codex reviewed, plus one for a request
-    /// Axle posted that Codex has not answered yet. Never goes down.
+    /// Counted review rounds on the PR: the distinct commits Codex reviewed less re-checks,
+    /// plus one for a counted request Axle posted that Codex has not answered yet. Goes down
+    /// only on the engine's recount, when a counted round became a re-check
+    /// (`store::ReviewWrite::recount`).
     pub review_rounds: i64,
     /// What Axle keeps to request review rounds itself (see `ReviewMarks`).
     pub review_marks: ReviewMarks,

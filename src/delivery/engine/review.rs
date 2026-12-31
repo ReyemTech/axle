@@ -5,7 +5,7 @@
 
 use time::OffsetDateTime;
 
-use super::model::{Comment, Person, PrSnapshot};
+use super::model::{COMMENT_BODY_MAX, Comment, Person, PrSnapshot, ReplyMarks};
 use crate::delivery::github::findings::{ReviewerConfig, severity_badge};
 use crate::domain::Severity;
 use crate::service::delivery::auto_complete::receipts;
@@ -17,11 +17,14 @@ pub const AXLE_REVIEW_REPLY_MARKER: &str = "<!-- axl:review-thread-reply -->";
 /// The marker is third-party text once posted to GitHub. Require the bot author and Axle's
 /// terminal attribution too, so a reviewer quoting the marker cannot suppress a finding.
 fn is_axle_reply(comment: &Comment) -> bool {
-    if !comment.author.as_ref().is_some_and(|author| author.bot) {
-        return false;
-    }
+    comment.author.as_ref().is_some_and(|author| author.bot) && reply_marks(comment).axle
+}
+
+/// Whether a reply's whole `body` ends in Axle's terminal attribution: a `— <author> ·
+/// axl-<8 hex>` line, then `AXLE_REVIEW_REPLY_MARKER` (`review_thread_reply`).
+pub fn axle_attributed(body: &str) -> bool {
     let suffix = format!("\n{AXLE_REVIEW_REPLY_MARKER}");
-    let Some(body) = comment.body.strip_suffix(&suffix) else {
+    let Some(body) = body.strip_suffix(&suffix) else {
         return false;
     };
     let Some(footer) = body.lines().last() else {
@@ -31,6 +34,23 @@ fn is_axle_reply(comment: &Comment) -> bool {
         return false;
     };
     author.starts_with("— ") && task.len() == 8 && task.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The review marks of a reply's whole `body` (`Comment::reply`).
+pub fn read_reply_marks(body: &str) -> ReplyMarks {
+    ReplyMarks {
+        verdict: reply_verdict(body).map(str::to_string),
+        axle: axle_attributed(body),
+    }
+}
+
+/// `c`'s review marks: as read from its whole body (`Comment::reply`), else from the kept
+/// body. A kept body at the cut may be a prefix, so its end is no attribution.
+fn reply_marks(c: &Comment) -> ReplyMarks {
+    c.reply.clone().unwrap_or_else(|| ReplyMarks {
+        verdict: reply_verdict(&c.body).map(str::to_string),
+        axle: c.body.chars().count() < COMMENT_BODY_MAX && axle_attributed(&c.body),
+    })
 }
 
 /// One commit a reviewer reviewed.
@@ -229,8 +249,8 @@ fn round_of(rounds: &[ReviewRound], t: OffsetDateTime) -> Option<usize> {
 
 /// For each of `rounds` (oldest first), whether it left valid blocking findings: it was not
 /// clean, and a thread the reviewer opened in it (`round_of`) has a finding at or above
-/// `cutoff` that is not rejected: a reply carries a trusted marker (`reply_verdict` in a
-/// reply Axle posted, or one by the PR's author: the agent replying as the owner; anyone
+/// `cutoff` that is not rejected: a reply carries a trusted marker (`reply_verdict` of its
+/// whole body, `reply_marks`, in a reply Axle posted, or one by the PR's author: the agent replying as the owner; anyone
 /// else could copy the marker) and the reviewer has not replied after the latest one. Only
 /// the thread's latest 20 replies are read (`Thread::replies`); a marker older than those is
 /// lost and the finding blocks. A round whose time or threads are unknown (no time, not every thread read) is
@@ -265,7 +285,7 @@ pub fn blocking_rounds(
                     !reviewer.is_reviewer(a)
                         && s.change.author.as_ref().is_some_and(|o| o.login == a.login)
                 });
-            trusted && reply_verdict(&l.body).is_some()
+            trusted && reply_marks(l).verdict.is_some()
         });
         // Only the reviewer answering the rejection reopens the finding.
         let rejected = marker.is_some_and(|i| {
@@ -492,6 +512,7 @@ pub(crate) mod tests {
             body: body.into(),
             created_at: at,
             url: None,
+            reply: None,
         }
     }
 
@@ -750,6 +771,55 @@ pub(crate) mod tests {
             (person("octo", false), &marker),
         ]);
         assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [false]);
+    }
+
+    /// A verdict is read from the reply's whole body (`Comment::reply`, set where the body
+    /// is cut); a kept body at the cut is never a trusted attribution.
+    #[test]
+    fn verdict_read_from_the_whole_reply() {
+        let bot = person("axle-engine[bot]", true);
+        let trusted = |marks: Option<ReplyMarks>, body: &str| {
+            let (rounds, mut s) = rejected_round(&[(bot.clone(), body)]);
+            let r = &mut s.threads.items[0].replies[0];
+            r.reply = marks;
+            s.threads.items[0].last = Some(r.clone());
+            blocking_rounds(&rounds, &s, &Codex, Severity::P2) == [false]
+        };
+        let cut = "é".repeat(COMMENT_BODY_MAX);
+        let whole = |verdict: Option<&str>, axle| {
+            Some(ReplyMarks {
+                verdict: verdict.map(str::to_string),
+                axle,
+            })
+        };
+        // Marker and attribution past the cut: read from the whole body.
+        assert!(trusted(whole(Some("invalid"), true), &cut));
+        // Attributed but no verdict, or a verdict without Axle's attribution.
+        assert!(!trusted(whole(None, true), &cut));
+        assert!(!trusted(whole(Some("stale"), false), &cut));
+        // The marks of the whole body win over a kept body that looks attributed.
+        let footer = format!(
+            "{}\n\n— mac/claude-code · axl-0123abcd\n{AXLE_REVIEW_REPLY_MARKER}",
+            verdict_marker("invalid")
+        );
+        assert!(!trusted(whole(Some("invalid"), false), &footer));
+        // Without marks (an older snapshot) the kept body is read, unless it is at the cut.
+        assert!(trusted(None, &footer));
+        let at_cut: String = "x"
+            .repeat(COMMENT_BODY_MAX - footer.chars().count())
+            .chars()
+            .chain(footer.chars())
+            .collect();
+        assert_eq!(at_cut.chars().count(), COMMENT_BODY_MAX);
+        assert!(!trusted(None, &at_cut));
+        // Valid marks on a human's reply still need the PR's author.
+        let (rounds, mut s) = rejected_round(&[(person("mallory", false), "x")]);
+        s.threads.items[0].replies[0].reply = whole(Some("invalid"), true);
+        assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [true]);
+        // The reviewer reopening after a whole-body verdict blocks again.
+        let (rounds, mut s) = rejected_round(&[(bot.clone(), &cut), (codex(), "Still a bug.")]);
+        s.threads.items[0].replies[0].reply = whole(Some("invalid"), true);
+        assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [true]);
     }
 
     #[test]
