@@ -1,0 +1,23 @@
+# given a task whose stack is PR #7 then #8 (current), and a review thread on #7
+# when the owner replies to that thread
+# then the reply is accepted, not refused as another pull request
+[[spec]]
+name = "accepts-thread-on-lower-pr-of-stack"
+run = "cargo nextest run -E 'test(/^review_thread_reply::accepts_thread_on_lower_pr_of_stack/)'"
+expect = "fail"
+
+# given a task whose stack is #7 and #8, and a review thread on #9
+# when the owner replies to that thread
+# then it is a ThreadMismatch and nothing is posted
+[[spec]]
+name = "rejects-thread-outside-stack"
+run = "cargo nextest run -E 'test(/^review_thread_reply::rejects_thread_outside_stack/)'"
+expect = "fail"
+
+# given a PR follow-up subtask without a PR of its own, whose round tag names its parent's PR
+# when its owner replies to a thread on that PR
+# then the reply is accepted
+[[spec]]
+name = "followup-subtask-replies-on-parent-pr"
+run = "cargo nextest run -E 'test(/^review_thread_reply::followup_subtask_replies_on_parent_pr/)'"
+expect = "fail"
