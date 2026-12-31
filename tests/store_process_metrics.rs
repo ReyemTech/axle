@@ -671,6 +671,7 @@ store_matrix!(velocity_merges_read_the_window_with_sizes, |store: Arc<
     use axle::delivery::followups::RevertMarks;
     use axle::store::DeliveryMergeWrite;
     let work = Work::new(&store, "github.com/acme/metrics").await;
+    let other_forge = Work::new(&store, "github.com/acme/other").await;
     let other = store
         .local_project(
             "metrics",
@@ -697,7 +698,7 @@ store_matrix!(velocity_merges_read_the_window_with_sizes, |store: Arc<
     work.link(&mine, "acme/metrics", 1).await;
     work.link(&mine, "acme/metrics", 2).await;
     work.link(&mine, "acme/metrics", 3).await;
-    work.link(&theirs, "acme/other", 4).await;
+    other_forge.link(&theirs, "acme/other", 4).await;
     let revert = RevertMarks::default();
     let in_window = SINCE + Duration::days(1);
     for (repo, number, title, merged_at, release) in [
