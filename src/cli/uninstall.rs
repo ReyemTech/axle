@@ -277,6 +277,12 @@ fn remove_service(env: &mut InstallEnv<'_>, dir: &AxlDir, purge: bool) -> Result
             return Err(format!("could not remove the service: {e}"));
         }
     }
+    if let Some(factory) = env.reviewer_service {
+        let reviewer = factory().map_err(|e| e.to_string())?;
+        reviewer
+            .uninstall()
+            .map_err(|e| format!("could not remove the reviewer service: {e}"))?;
+    }
     if !f.styled() {
         let _ = writeln!(env.out, "Service removed");
     }

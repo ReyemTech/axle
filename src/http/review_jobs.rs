@@ -17,6 +17,7 @@ use crate::service::review_jobs::{ReceiptRequest, ReviewJobError, ReviewJobServi
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/review-jobs/claim", post(claim))
+        .route("/review-jobs/{id}/release", post(release))
         .route("/review-jobs/{id}/renew", post(renew))
         .route("/review-jobs/{id}/receipt", post(receipt))
 }
@@ -55,13 +56,48 @@ async fn claim(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
     Extension(AuthKind(kind)): Extension<AuthKind>,
+    body: Option<Json<ClaimRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     agent_only(kind)?;
+    let reviewer = body
+        .and_then(|Json(body)| body.reviewer)
+        .map(|r| {
+            r.parse().map_err(|_| {
+                ApiError::new(StatusCode::BAD_REQUEST, "reviewer must be codex or claude")
+            })
+        })
+        .transpose()?;
     let job = service(&state)
-        .claim(token, None)
+        .claim(token, None, reviewer)
         .await
         .map_err(api_error)?;
     Ok(Json(json!({ "job": job })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimRequest {
+    reviewer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseRequest {
+    lease_token: Uuid,
+}
+
+/// `POST /v1/review-jobs/{id}/release`: requeues the job immediately; 409 when the lease is lost.
+async fn release(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Extension(AuthKind(kind)): Extension<AuthKind>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReleaseRequest>,
+) -> Result<Json<Value>, ApiError> {
+    agent_only(kind)?;
+    service(&state)
+        .release(token, id, req.lease_token)
+        .await
+        .map_err(api_error)?;
+    Ok(Json(json!({"released": true})))
 }
 
 #[derive(Debug, Deserialize)]

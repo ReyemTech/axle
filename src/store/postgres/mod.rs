@@ -1022,6 +1022,15 @@ impl Store for PostgresStore {
         PostgresStore::renew_review_job(self, id, lease_token, now, lease_for).await
     }
 
+    async fn release_review_job(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::release_review_job(self, id, lease_token, now).await
+    }
+
     async fn finish_review_job(
         &self,
         id: Uuid,

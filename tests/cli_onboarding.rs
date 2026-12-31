@@ -306,6 +306,7 @@ async fn run_exe_with_path(
             prompt,
             out: &mut out,
             service: &factory,
+            reviewer_service: None,
             login_hooks,
             now,
         };
@@ -1705,6 +1706,7 @@ async fn run_uninstall(
             prompt: &NoPrompt,
             out: &mut out,
             service: &factory,
+            reviewer_service: Some(&factory),
             login_hooks: hooks(),
             now,
         };
@@ -1895,6 +1897,11 @@ async fn uninstall_service_keeps_db_without_purge() {
             .unwrap()
             .contains(&"uninstall".to_string())
     );
+    assert_eq!(
+        service.calls.lock().unwrap().len(),
+        2,
+        "server and reviewer units removed"
+    );
     assert!(dir.db_path().exists(), "{out}");
     assert!(out.contains("--purge"), "{out}");
 
@@ -2021,6 +2028,7 @@ async fn run_status(
         prompt: &NoPrompt,
         out: &mut out,
         service: &factory,
+        reviewer_service: None,
         login_hooks: hooks(),
         now: T2,
     };

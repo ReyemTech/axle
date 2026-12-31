@@ -998,6 +998,15 @@ impl Store for SqliteStore {
         SqliteStore::renew_review_job(self, id, lease_token, now, lease_for).await
     }
 
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::release_review_job(self, id, lease_token, now).await
+    }
+
     async fn finish_review_job(
         &self,
         id: uuid::Uuid,

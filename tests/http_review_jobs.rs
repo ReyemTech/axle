@@ -242,6 +242,74 @@ async fn a_worker_claims_renews_and_posts_a_receipt() {
 }
 
 #[tokio::test]
+async fn claim_filter_selects_reviewer_and_omitted_filter_keeps_oldest_behavior() {
+    let app = app().await;
+    let (task, codex_id) = app.queued().await;
+    let claude_id = app
+        .store
+        .enqueue_review_job(&NewReviewJob {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            repo: REPO,
+            number: 8,
+            head_sha: HEAD,
+            base_sha: "base",
+            base_ref: "main",
+            reviewer: ReviewerKind::Claude,
+            exclude_agent: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let (_, worker) = app.state.auth.create("reviewer").await.unwrap();
+
+    let (status, body) = app
+        .post(
+            &worker,
+            "/v1/review-jobs/claim",
+            json!({"reviewer":"claude"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job"]["id"], json!(claude_id));
+    let (_, omitted) = app.post(&worker, "/v1/review-jobs/claim", json!({})).await;
+    assert_eq!(omitted["job"]["id"], json!(codex_id));
+}
+
+#[tokio::test]
+async fn release_requires_live_holder_and_returns_job_to_queue() {
+    let app = app().await;
+    let (_, id) = app.queued().await;
+    let (_, worker) = app.state.auth.create("reviewer").await.unwrap();
+    let (_, other) = app.state.auth.create("other").await.unwrap();
+    let (_, claim) = app.post(&worker, "/v1/review-jobs/claim", json!({})).await;
+    let lease = claim["job"]["lease_token"].clone();
+    let path = format!("/v1/review-jobs/{id}/release");
+
+    let (status, _) = app.post(&other, &path, json!({"lease_token":lease})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app
+        .post(&worker, &path, json!({"lease_token":Uuid::nil()}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app.post(&worker, &path, json!({"lease_token":lease})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reclaimed) = app.post(&other, "/v1/review-jobs/claim", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reclaimed}");
+    assert_eq!(reclaimed["job"]["id"], json!(id));
+
+    app.clock.advance(time::Duration::minutes(11));
+    let (status, _) = app
+        .post(
+            &other,
+            &path,
+            json!({"lease_token": reclaimed["job"]["lease_token"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "expired lease is stale");
+}
+
+#[tokio::test]
 async fn a_receipt_for_a_head_that_moved_is_refused_and_cancels_the_job() {
     let app = app().await;
     let (_, id) = app.queued().await;

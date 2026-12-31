@@ -399,7 +399,7 @@ Codex fleet profile (`~/.codex/axl-fleet.config.toml`); the node's settings and 
 | Flag | Meaning |
 |---|---|
 | `--harness NAME` | Only undo this harness (repeatable). |
-| `--service` | Also stop and remove the local background service. The database is kept. |
+| `--service` | Also stop and remove the local background service and local reviewer worker. The database is kept. |
 | `--purge` | With `--service`: also delete the local database. |
 | `--revoke` | Revoke this machine's token on the server and forget it. |
 | `--git-guard` | Only remove the git pre-commit and pre-push guards, in every repository they were installed in. |
@@ -1647,8 +1647,8 @@ failed review: no receipt, its first lines go to the log, and the worker backs o
 
 A job it cannot run gets no receipt: no checkout of the repository here, a reviewer that
 fails, times out, gives a reply it does not recognise, or loses its lease (a push moved the
-PR on). Its lease then lapses after
-10 minutes and another worker can take it; this worker does not try that job again. With no
+PR on). The worker releases its claim immediately so another worker can take it; this worker
+does not try that job again. With no
 job, or after a job it could not review, it waits 15 seconds, doubling to 5 minutes,
 before the next claim.
 
@@ -1656,7 +1656,7 @@ before the next claim.
 |---|---|
 | `--once` | Take at most one job, then exit: 0 when there was none or its receipt was posted, 1 otherwise. |
 | `--repo PATH` | A checkout to look for a job's repository in first; repeat for several. |
-| `--reviewer codex\|claude` | Review only jobs that ask for this reviewer (`review.local_reviewer`). The claim cannot filter by reviewer, so a job asking for the other one is still claimed, then left without a receipt until its lease lapses and another worker takes it. |
+| `--reviewer codex\|claude` | Review only jobs that ask for this reviewer (`review.local_reviewer`); claims are filtered so other jobs stay available to their workers. |
 
 `axl service install --reviewer` runs it in the background ([`axl service`](#axl-service)).
 

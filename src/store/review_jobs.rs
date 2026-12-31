@@ -165,6 +165,7 @@ pub struct ReviewJob {
 pub struct ReviewClaimer {
     pub token: TokenId,
     pub agent: Option<AgentId>,
+    pub reviewer: Option<ReviewerKind>,
 }
 
 /// A receipt to record (`Store::insert_review_receipt`). Head, base, task, reviewer and

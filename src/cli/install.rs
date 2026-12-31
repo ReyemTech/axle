@@ -150,6 +150,8 @@ pub struct InstallEnv<'a> {
     pub prompt: &'a dyn Prompt,
     pub out: &'a mut dyn Write,
     pub service: ServiceFactory<'a>,
+    /// Factory for the local reviewer unit, used by full service uninstall.
+    pub reviewer_service: Option<ServiceFactory<'a>>,
     pub login_hooks: LoginHooks,
     /// Names this run's backups.
     pub now: OffsetDateTime,

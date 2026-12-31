@@ -3962,6 +3962,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "release_review_job",
+            self.inner.release_review_job(id, lease_token, now),
+        )
+        .await
+    }
+
     async fn finish_review_job(
         &self,
         id: uuid::Uuid,

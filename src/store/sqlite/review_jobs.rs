@@ -160,6 +160,7 @@ impl SqliteStore {
                     SELECT j.id FROM review_jobs j
                      WHERE j.scope_id = ?1
                        AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?5 AND (q.lease_until IS NULL OR q.lease_until<=?5) AND q.attempts<q.max_attempts)
+                       AND (?7 IS NULL OR j.reviewer = ?7)
                        AND (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < ?5) OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                        AND (j.exclude_agent IS NULL OR (
                             (?6 IS NULL OR (?6 <> j.exclude_agent AND ?6 <> COALESCE(
@@ -185,6 +186,7 @@ impl SqliteStore {
         .bind(ts::enc(now + lease_for))
         .bind(ts::enc(now))
         .bind(claimer.agent.map(|a| a.to_string()))
+        .bind(claimer.reviewer.map(|r| r.as_str()))
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = row.as_ref() {
@@ -229,6 +231,31 @@ impl SqliteStore {
             if synced != 1 {
                 return Err(StoreError::Corrupt(
                     "review job queue row missing during renewal".into(),
+                ));
+            }
+        }
+        tx.commit().await?;
+        Ok(n == 1)
+    }
+
+    pub(super) async fn release_review_job(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let n = sqlx::query("UPDATE review_jobs SET state='queued',lease_token=NULL,lease_until=NULL,attempts=MAX(attempts-1,0),updated_at=?4 WHERE scope_id=?1 AND id=?2 AND state='leased' AND lease_token=?3")
+            .bind(in_scope).bind(id.to_string()).bind(lease_token.to_string()).bind(ts::enc(now))
+            .execute(&mut *tx).await?.rows_affected();
+        if n == 1 {
+            let synced = sqlx::query("UPDATE effects_queue SET state='pending',attempts=MAX(attempts-1,0),lease_token=NULL,lease_until=NULL,next_attempt_at=?3,updated_at=?3 WHERE scope_id=?1 AND id=?2 AND kind='review_job' AND state='leased' AND lease_token=?4")
+                .bind(in_scope).bind(id.to_string()).bind(ts::enc(now)).bind(lease_token.to_string())
+                .execute(&mut *tx).await?.rows_affected();
+            if synced != 1 {
+                return Err(StoreError::Corrupt(
+                    "review job queue row missing during release".into(),
                 ));
             }
         }

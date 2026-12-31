@@ -971,6 +971,14 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<bool>;
+    /// Returns a live lease to the queue without consuming an attempt. `false` when the
+    /// job is no longer leased under `lease_token`.
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool>;
     /// Ends a job leased under `lease_token` as done or failed. `false` when it is not
     /// leased under that token.
     async fn finish_review_job(

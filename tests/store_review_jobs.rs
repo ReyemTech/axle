@@ -119,6 +119,7 @@ async fn worker(store: &dyn Store) -> ReviewClaimer {
     ReviewClaimer {
         token: common::token(store).await,
         agent: None,
+        reviewer: None,
     }
 }
 
@@ -223,6 +224,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let own = ReviewClaimer {
         token: author.session.token_id,
         agent: Some(author.agent.id),
+        reviewer: None,
     };
     assert!(
         store
@@ -235,6 +237,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let own_fresh = ReviewClaimer {
         token: fresh,
         agent: Some(author.agent.id),
+        reviewer: None,
     };
     assert!(
         store
@@ -248,6 +251,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let bare = ReviewClaimer {
         token: author.session.token_id,
         agent: None,
+        reviewer: None,
     };
     assert!(
         store
@@ -262,6 +266,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let shared = ReviewClaimer {
         token: author.session.token_id,
         agent: Some(neighbour.agent.id),
+        reviewer: None,
     };
     assert!(
         store
@@ -280,6 +285,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let other = ReviewClaimer {
         token: reviewer.session.token_id,
         agent: Some(reviewer.agent.id),
+        reviewer: None,
     };
     let got = store
         .claim_review_job(other, T0, LEASE)
@@ -317,6 +323,50 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         .unwrap();
     assert_eq!(got.id, anyone.id);
 });
+
+store_matrix!(
+    claim_filter_limits_reviewer_and_omitted_filter_is_unchanged,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let author = env.session("author", "codex", None).await;
+        let task = env.claimed(&author).await;
+        let codex = env.enqueue(&task, 7, "codex-head", T0).await;
+        let mut claude_job = job(&task, 8, "claude-head", T0);
+        claude_job.reviewer = ReviewerKind::Claude;
+        let claude = store.enqueue_review_job(&claude_job).await.unwrap();
+        let token = common::token(&*store).await;
+
+        let filtered = store
+            .claim_review_job(
+                ReviewClaimer {
+                    token,
+                    agent: None,
+                    reviewer: Some(ReviewerKind::Claude),
+                },
+                T0,
+                LEASE,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(filtered.id, claude.id);
+
+        let omitted = store
+            .claim_review_job(
+                ReviewClaimer {
+                    token,
+                    agent: None,
+                    reviewer: None,
+                },
+                T0,
+                LEASE,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(omitted.id, codex.id);
+    }
+);
 
 store_matrix!(
     lease_renews_finishes_and_lapses_on_its_token,

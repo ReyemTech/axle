@@ -189,7 +189,8 @@ async fn turn(
     env: &ReviewerEnv,
     tried: &mut HashSet<Uuid>,
 ) -> Turn {
-    let job = match api.review_job_claim(token).await {
+    let reviewer = args.reviewer.map(parse_name);
+    let job = match api.review_job_claim(token, reviewer).await {
         Ok(Some(job)) => job,
         Ok(None) => return Turn::NoJob,
         Err(e) => {
@@ -206,6 +207,7 @@ async fn turn(
     // Taken again after its lease lapsed: it failed here once; leave it to another worker.
     if !tried.insert(job.id) {
         eprintln!("axl reviewer: {what}: already tried here; leaving it to another worker");
+        let _ = api.review_job_release(token, job.id, job.lease_token).await;
         return Turn::NotPosted;
     }
     match review(api, token, &job, args, env).await {
@@ -223,9 +225,17 @@ async fn turn(
             Turn::Posted
         }
         Err(why) => {
+            let released = api
+                .review_job_release(token, job.id, job.lease_token)
+                .await
+                .unwrap_or(false);
             eprintln!(
-                "axl reviewer: {what}: no receipt: {why}; the lease lapses and another worker \
-                 can take the job"
+                "axl reviewer: {what}: no receipt: {why}; {}",
+                if released {
+                    "the job was returned to the queue"
+                } else {
+                    "another worker can take it after lease expiry"
+                }
             );
             Turn::NotPosted
         }
@@ -250,8 +260,7 @@ async fn review(
         "claude" => Reviewer::Claude,
         _ => Reviewer::Codex,
     };
-    // The receipt is stored under the job's reviewer, so running another one would be
-    // recorded as the wrong kind. The claim has no reviewer filter: leave the job.
+    // Keep this guard for servers older than the optional claim filter.
     if let Some(only) = args.reviewer
         && only != reviewer
     {

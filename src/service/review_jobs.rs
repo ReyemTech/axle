@@ -216,10 +216,19 @@ impl ReviewJobService {
         &self,
         token: TokenId,
         agent: Option<AgentId>,
+        reviewer: Option<crate::store::ReviewerKind>,
     ) -> Result<Option<ClaimedJob>, ReviewJobError> {
         let job = self
             .store
-            .claim_review_job(ReviewClaimer { token, agent }, self.clock.now(), LEASE)
+            .claim_review_job(
+                ReviewClaimer {
+                    token,
+                    agent,
+                    reviewer,
+                },
+                self.clock.now(),
+                LEASE,
+            )
             .await?;
         Ok(job.and_then(ClaimedJob::of))
     }
@@ -265,6 +274,24 @@ impl ReviewJobService {
             return Err(ReviewJobError::NotHolder);
         }
         Ok(rfc3339(Some(now + LEASE)))
+    }
+
+    /// Releases a live claim immediately so another matching worker can take it.
+    pub async fn release(
+        &self,
+        token: TokenId,
+        id: Uuid,
+        lease_token: Uuid,
+    ) -> Result<(), ReviewJobError> {
+        self.held(token, id, lease_token).await?;
+        if !self
+            .store
+            .release_review_job(id, lease_token, self.clock.now())
+            .await?
+        {
+            return Err(ReviewJobError::NotHolder);
+        }
+        Ok(())
     }
 
     /// Records a receipt (see the module doc).

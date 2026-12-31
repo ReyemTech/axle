@@ -23,10 +23,22 @@ struct Fake {
 
 type Shared = Arc<Mutex<Fake>>;
 
-async fn claim(State(s): State<Shared>) -> Json<Value> {
+async fn claim(State(s): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
     let mut f = s.lock().unwrap();
-    f.calls.push(("claim".into(), Value::Null));
+    f.calls.push(("claim".into(), body));
     Json(json!({ "job": f.job.take() }))
+}
+
+async fn release(
+    State(s): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    s.lock()
+        .unwrap()
+        .calls
+        .push((format!("release {id}"), body));
+    Json(json!({"released": true}))
 }
 
 async fn renew(
@@ -55,6 +67,7 @@ async fn server(job: Option<Value>) -> (String, Shared) {
     let app = Router::new()
         .route("/v1/review-jobs/claim", post(claim))
         .route("/v1/review-jobs/{id}/renew", post(renew))
+        .route("/v1/review-jobs/{id}/release", post(release))
         .route("/v1/review-jobs/{id}/receipt", post(receipt))
         .with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -278,5 +291,44 @@ async fn a_job_for_another_reviewer_is_left_alone() {
         calls.iter().all(|(k, _)| k == "claim"),
         "no receipt: {calls:?}"
     );
+    assert!(
+        calls.iter().any(|(k, _)| k.starts_with("release ")),
+        "claim returned to queue: {calls:?}"
+    );
     assert!(!bin.join("args").exists(), "claude never ran");
+}
+
+#[tokio::test]
+async fn worker_filters_claim_and_releases_when_repository_is_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = "0194d000-0000-7000-8000-000000000004";
+    let lease = "0194d000-0000-7000-8000-0000000000dd";
+    let (url, shared) = server(Some(json!({
+        "id": id, "repo": "acme/not-checked-out", "number": 7,
+        "head_sha": "aaaaaaaa", "base_sha": "bbbbbbbb", "base_ref": "main",
+        "reviewer": "claude", "lease_token": lease
+    })))
+    .await;
+    let args = ReviewerArgs {
+        once: true,
+        repos: vec![],
+        reviewer: Some(axle::shared::review::Reviewer::Claude),
+    };
+    let code = run(
+        &args,
+        &env(&tmp.path().join("home"), &url, tmp.path(), tmp.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    let calls = shared.lock().unwrap().calls.clone();
+    assert!(
+        calls.iter().any(|(k, _)| k.starts_with("release ")),
+        "unavailable job was released: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(k, body)| k == "claim" && body["reviewer"] == "claude"),
+        "reviewer filter sent: {calls:?}"
+    );
 }
