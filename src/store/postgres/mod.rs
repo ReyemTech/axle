@@ -231,8 +231,17 @@ async fn migrate(pool: &PgPool, grant: Option<&str>) -> StoreResult<()> {
     run
 }
 
+/// The runtime pool: JIT off on each connection, since Axle's small-row queries only pay
+/// its compile time (docs/configuration.md, "Threads, pool and replicas").
 fn pg_pool_options(options: &super::DatabasePoolOptions) -> PgPoolOptions {
-    options.apply(PgPoolOptions::new())
+    options
+        .apply(PgPoolOptions::new())
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("SET SESSION jit = off").execute(conn).await?;
+                Ok(())
+            })
+        })
 }
 
 #[async_trait]
@@ -4000,5 +4009,28 @@ mod pool_options_tests {
             tuned.get_idle_timeout(),
             Some(std::time::Duration::from_secs(45))
         );
+    }
+
+    #[cfg(feature = "pg-tests")]
+    #[tokio::test]
+    async fn postgres_runtime_pool_disables_jit() {
+        use sqlx::postgres::PgConnectOptions;
+        let url = std::env::var("AXL_TEST_PG_URL")
+            .expect("AXL_TEST_PG_URL must be set when running with --features pg-tests");
+        let connect: PgConnectOptions = url.parse().expect("parse AXL_TEST_PG_URL");
+        let pool = pg_pool_options(&DatabasePoolOptions::default())
+            .connect_with(connect.options([("jit", "on")]))
+            .await
+            .expect("connect");
+        // Two connections at once, so each is its own physical connection.
+        let mut first = pool.acquire().await.expect("first connection");
+        let mut second = pool.acquire().await.expect("second connection");
+        for conn in [&mut first, &mut second] {
+            let jit: String = sqlx::query_scalar("SHOW jit")
+                .fetch_one(&mut **conn)
+                .await
+                .expect("SHOW jit");
+            assert_eq!(jit, "off");
+        }
     }
 }

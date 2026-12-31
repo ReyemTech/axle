@@ -1254,6 +1254,12 @@ default, min default, idle timeout default`.
   `AXL_DB_MIN_CONNECTIONS` keeps that many open so a quiet server answers its first
   requests without connecting; `AXL_DB_IDLE_TIMEOUT_SECS` closes the rest sooner (or
   later) than SQLx's ten minutes.
+- **JIT is off on runtime connections.** Each connection of the runtime pool runs
+  `SET SESSION jit = off` once when it opens. Axle's queries read and write few, small
+  rows, so Postgres JIT compilation only adds time: a first inbox read at 4× history took
+  464 ms with JIT on (325 ms of it compiling) and 144 ms with it off. Only that pool is
+  affected; the migration pool, the cluster-lock connections and the database's own
+  `jit` setting are left as they are.
 - **Size Postgres per replica.** Each replica (each process, with role `all` supervised)
   opens up to `AXL_DB_POOL_SIZE`, plus one leader connection, one relay listener per scope
   and up to 8 cluster-lock connections. Keep replicas times that sum under the server's

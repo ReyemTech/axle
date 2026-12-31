@@ -635,7 +635,7 @@ has "$out" "extraEnv must not set AXL_ROLE" || fail "extraEnv role message: $out
 # with its own labels, no Axle object selecting it; Axle pods receive endpoint defaults.
 tei() { render -f "$P" "${@:2}" | yq "select(.kind == \"$1\" and .metadata.name == \"t-axle-embeddings\")"; }
 emb() { render -f "$P" "$@" | yq -N 'select((.metadata.labels."app.kubernetes.io/component" // "") == "embeddings") | .kind' | paste -sd, -; }
-notes() { helm install t "$CHART" --dry-run=client -n axle -f "$P" "$@" | sed -n '/^NOTES:/,$p'; }
+notes() { helm template t "$NOTES_CHART" -f "$P" "$@" | yq '.data.notes'; }
 expect "$(emb)" "Service,Deployment" "embeddings render a Deployment and a Service by default"
 d="$(tei Deployment)"; c='.spec.template.spec.containers[0]'
 expect "$(echo "$d" | yq "$c.image")" ghcr.io/huggingface/text-embeddings-inference:cpu-1.10.1 "TEI image is pinned"
