@@ -1314,7 +1314,7 @@ login = "ok""#,
     );
     node.start();
     wait_for("remote recipe offer", || {
-        axle::node::NodeState::load(&node.home.0).is_some_and(|state| {
+        axle::node::config::NodeState::load(&node.home.0).is_some_and(|state| {
             state.heartbeat.harnesses.len() == 1 && state.heartbeat.harnesses[0].name == "codex"
         })
     })
@@ -1336,7 +1336,7 @@ async fn failed_recipe_destroy_retries_after_restart_on_persisted_backoff() {
     node.recipe(600);
     node.recipe_destroy(&format!(
         "n=$(cat '{}/destroy-count' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{}/destroy-count'; if [ $n -eq 1 ]; then echo wrong-target; exit 1; fi; if ! mkdir '{}/destroy-lock' 2>/dev/null; then echo overlap >> '{}/destroy-overlap'; exit 3; fi; sleep 1; rmdir '{}/destroy-lock'; echo \"$AXL_FLEET_RUN $AXL_RECIPE_TARGET\" >> '{}/destroyed'",
-        node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display()
+        node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display()
     ));
     let run = node.queue().await;
     node.start();
