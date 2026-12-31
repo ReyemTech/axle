@@ -130,7 +130,7 @@ fn codex_reauth_stages_then_promotes_only_auth_and_preserves_history() {
         "{log}"
     );
     assert!(
-        log.contains("args=-c cli_auth_credentials_store=\\\"file\\\" login --device-auth"),
+        log.contains("args=-c cli_auth_credentials_store=\"file\" login --device-auth"),
         "{log}"
     );
     assert!(log.lines().any(|line| line == "700"), "{log}");

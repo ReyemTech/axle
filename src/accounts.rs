@@ -164,7 +164,7 @@ pub fn lock_account(home: &Path, h: Harness, name: &str) -> Result<AccountMutati
         ));
     }
     let lock = harness_dir(home, h).join(format!(".{name}.reauth.lock"));
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let lock_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -226,6 +226,11 @@ fn recover_staging(parent: &Path, live: &Path, h: Harness, name: &str) -> Result
             };
             for file in files {
                 let old = backup.join(file);
+                if is_regular_file(&backup.join(format!("{file}.absent"))) {
+                    remove_file_if_present(&live.join(file)).map_err(|e| {
+                        format!("cannot clear interrupted credential promotion: {e}")
+                    })?;
+                }
                 if is_regular_file(&old) {
                     remove_file_if_present(&live.join(file)).map_err(|e| {
                         format!("cannot clear interrupted credential promotion: {e}")
@@ -303,6 +308,14 @@ pub fn promote_staged(h: Harness, stage: &Path, live: &Path) -> Result<(), Strin
             }
             moved.push((*file, true));
         } else {
+            // Recovery removes a half-promoted file that had no predecessor.
+            if let Err(e) = std::fs::write(backup.join(format!("{file}.absent")), b"") {
+                let rollback = rollback_files(live, &backup, &moved);
+                return Err(with_rollback_error(
+                    format!("cannot record absent {file} for rollback: {e}"),
+                    rollback,
+                ));
+            }
             moved.push((*file, false));
         }
         if let Err(e) = std::fs::rename(&source, &destination) {
@@ -457,10 +470,8 @@ fn rollback_files(live: &Path, backup: &Path, moved: &[(&str, bool)]) -> Result<
             errors.push(format!("cannot remove promoted {file}: {e}"));
             continue;
         }
-        if *had_old {
-            if let Err(e) = std::fs::rename(backup.join(file), destination) {
-                errors.push(format!("cannot restore {file}: {e}"));
-            }
+        if *had_old && let Err(e) = std::fs::rename(backup.join(file), destination) {
+            errors.push(format!("cannot restore {file}: {e}"));
         }
     }
     if errors.is_empty() {
@@ -969,6 +980,25 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn interrupted_promotion_removes_files_that_were_absent() {
+        let parent = tempfile::tempdir().unwrap();
+        let live = parent.path().join("work");
+        let backup = parent.path().join(".work.reauth-x/.rollback");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(live.join(".credentials.json"), "new").unwrap();
+        std::fs::write(live.join(".claude.json"), "new").unwrap();
+        std::fs::write(backup.join(".credentials.json.absent"), "").unwrap();
+        std::fs::write(backup.join(".claude.json"), "old").unwrap();
+        recover_staging(parent.path(), &live, Harness::Claude, "work").unwrap();
+        assert!(!live.join(".credentials.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(live.join(".claude.json")).unwrap(),
+            "old"
+        );
     }
 
     #[test]
