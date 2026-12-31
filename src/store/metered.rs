@@ -4745,6 +4745,20 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<EngineMark>> {
+        self.timed(
+            "live_task_marks",
+            self.inner.live_task_marks(rule, forge, host, repo_path),
+        )
+        .await
+    }
+
     async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, PrKey)>> {
         self.timed("ended_followup_prs", self.inner.ended_followup_prs())
             .await

@@ -3418,6 +3418,16 @@ impl Store for SqliteStore {
         SqliteStore::engine_marks_of_rule(self, rule, keys).await
     }
 
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<super::EngineMark>> {
+        SqliteStore::live_task_marks(self, rule, forge, host, repo_path).await
+    }
+
     async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, super::PrKey)>> {
         SqliteStore::ended_followup_prs(self).await
     }

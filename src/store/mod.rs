@@ -3166,6 +3166,16 @@ pub trait Store: Send + Sync {
         rule: &str,
         keys: &[PrKey],
     ) -> StoreResult<Vec<EngineMark>>;
+    /// The marks of rule `rule` on any PR of one repo whose `detail.task` names a task that
+    /// is not `done` or `cancelled`, oldest first: the live tasks those marks track (the
+    /// unlinked-PR triage), wherever the PR is and whatever the task was renamed or moved to.
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<EngineMark>>;
     /// The PRs that still hold an open follow-up round (a `pr_followup:<kind>` mark at head
     /// `round:<n>`, not a `:create` claim, without `closed: true`) although their task's PR
     /// row is merged or closed, with that task: what the leader's follow-up sweep settles

@@ -1457,6 +1457,41 @@ impl PostgresStore {
             .collect()
     }
 
+    pub(super) async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<EngineMark>> {
+        let rows = sqlx::query(
+            "SELECT m.forge, m.host, m.repo_path, m.number, m.head_sha, m.rule, m.detail,
+                    m.created_at
+               FROM engine_marks m
+               JOIN tasks t ON t.id::text = m.detail->>'task'
+              WHERE m.rule = $1 AND m.forge = $2 AND m.host = $3 AND m.repo_path = $4
+                AND t.status NOT IN ('done', 'cancelled')
+              ORDER BY m.created_at, m.id",
+        )
+        .bind(rule)
+        .bind(forge)
+        .bind(host)
+        .bind(repo_path)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(EngineMark {
+                    key: key_from(r)?,
+                    head_sha: r.try_get("head_sha")?,
+                    rule: r.try_get("rule")?,
+                    detail: r.try_get("detail")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect()
+    }
+
     pub(super) async fn ended_followup_prs(
         &self,
     ) -> StoreResult<Vec<(crate::domain::TaskId, PrKey)>> {

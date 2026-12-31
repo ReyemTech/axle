@@ -2816,6 +2816,39 @@ store_matrix!(triage_closes_when_pr_linked, |store| async move {
     p.link_recent(&repo(), &pulls).await.unwrap();
     let all = f.triage_tasks().await;
     assert_eq!(live(&all), ["Triage PR #53: Real work"], "{all:?}");
+    // Renamed and moved under a parent, it is still tracked by its mark.
+    let triage = f
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(f.project.id),
+            title: Some("Triage PR #53".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    // An agent claims it, renames it and moves it under a parent.
+    f.tasks.claim(&f.owner, triage.id).await.unwrap();
+    f.tasks
+        .edit(
+            &f.owner,
+            triage.id,
+            Some("Who owns the real work?".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let parent = f.unlinked_task("parent").await;
+    f.tasks
+        .move_under(Caller::Human, triage.id, parent)
+        .await
+        .unwrap();
+    // Still counted toward the cap: three more PRs open only two tasks.
+    let more: Vec<_> = (60..63)
+        .map(|n| recent(n, &format!("feat/{n}"), "More", true))
+        .collect();
+    p.link_recent(&repo(), &more).await.unwrap();
+    assert_eq!(live(&f.triage_tasks().await).len(), 2);
     // The PR is linked after its triage task opened: the next pass cancels it.
     let t = f.unlinked_task("owner of 53").await;
     f.delivery
@@ -2823,22 +2856,13 @@ store_matrix!(triage_closes_when_pr_linked, |store| async move {
         .await
         .unwrap();
     p.link_recent(&repo(), &pulls).await.unwrap();
-    let all = f.triage_tasks().await;
-    assert_eq!(
-        all,
-        [(
-            "Triage PR #53: Real work".to_string(),
-            TaskStatus::Cancelled
-        )]
-    );
+    let t53 = f.store.get_task(triage.id).await.unwrap().unwrap();
+    assert_eq!(t53.status, TaskStatus::Cancelled);
     // A closed PR's triage task is cancelled too.
-    let open = vec![recent(54, "feat/gone", "Gone", true)];
-    p.link_recent(&repo(), &open).await.unwrap();
-    assert_eq!(live(&f.triage_tasks().await), ["Triage PR #54: Gone"]);
-    p.link_recent(&repo(), &[recent(54, "feat/gone", "Gone", false)])
+    p.link_recent(&repo(), &[recent(60, "feat/60", "More", false)])
         .await
         .unwrap();
-    assert!(live(&f.triage_tasks().await).is_empty());
+    assert_eq!(live(&f.triage_tasks().await), ["Triage PR #61: More"]);
 });
 
 store_matrix!(triage_adopts_an_unrecorded_task, |store| async move {
@@ -2872,10 +2896,14 @@ store_matrix!(triage_adopts_an_unrecorded_task, |store| async move {
     // A fresh claim: nobody retries yet.
     f.triager().link_recent(&repo(), &pulls).await.unwrap();
     assert_eq!(f.triage_tasks().await.len(), 1);
-    // A stale one: the retry adopts the orphan instead of opening a second task.
+    // A stale one: the retry adopts the orphan instead of opening a second task, even
+    // though it was cancelled meanwhile (the cancel stands).
+    f.tasks.cancel(Caller::Human, orphan.id).await.unwrap();
     f.clock.advance(Duration::minutes(6));
     f.triager().link_recent(&repo(), &pulls).await.unwrap();
-    assert_eq!(f.triage_tasks().await.len(), 1);
+    let all = f.triage_tasks().await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].1, TaskStatus::Cancelled);
     let marks = f.store.engine_marks(&key).await.unwrap();
     assert!(
         marks
@@ -2884,3 +2912,27 @@ store_matrix!(triage_adopts_an_unrecorded_task, |store| async move {
         "{marks:?}"
     );
 });
+
+store_matrix!(
+    triage_sees_a_close_outside_the_recent_list,
+    |store| async move {
+        let f = fx(store).await;
+        f.triage_on().await;
+        let forge = Arc::new(ScriptedForge::default());
+        let p = f.triager().with_forge(forge.clone());
+        p.link_recent(&repo(), &[recent(70, "feat/old", "Old", true)])
+            .await
+            .unwrap();
+        assert_eq!(live(&f.triage_tasks().await), ["Triage PR #70: Old"]);
+        // Still open on GitHub, out of the recent list: kept.
+        *forge.ones.lock().unwrap() = vec![snap(70, "aaaa")];
+        p.link_recent(&repo(), &[]).await.unwrap();
+        assert_eq!(live(&f.triage_tasks().await).len(), 1);
+        // Closed while out of the recent list: the read sees it.
+        let mut closed = snap(70, "aaaa");
+        closed.change.state = CrState::Closed;
+        *forge.ones.lock().unwrap() = vec![closed];
+        p.link_recent(&repo(), &[]).await.unwrap();
+        assert!(live(&f.triage_tasks().await).is_empty());
+    }
+);

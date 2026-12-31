@@ -1805,7 +1805,9 @@ task.
 - Drafts, PRs by bot accounts and release branches (`release-plz-*`) get none.
 - Each PR is triaged once, ever (an engine mark, `pr_triage`, decides it).
 - At most 3 triage tasks are open per project; the rest wait for later passes.
-- Axle cancels a triage task once its PR is linked to a task or closes.
+- Axle cancels a triage task once its PR is linked to a task or closes, renamed or moved
+  under a parent or not. A triaged PR no longer among the 50 is read on its own (at most
+  one read per open triage task and pass) to see that it closed.
 
 ### PR stacks
 
