@@ -1,6 +1,6 @@
 # Given the cli_accounts re-auth tests on macOS (BSD stat, Keychain-backed Claude auth)
 # When the re-auth tests run
-# Then the Codex test passes with portable stat, and the Claude test expects the macOS refusal
+# Then the Codex test passes with portable stat, and the Claude test asserts the macOS refusal
 [[spec]]
 name = "cli-accounts-reauth-tests-portable"
 run = "cargo nextest run -E 'test(/^cli_accounts::.*reauth/)'"
