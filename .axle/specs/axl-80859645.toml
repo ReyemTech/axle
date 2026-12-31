@@ -1,0 +1,33 @@
+# .axle/specs/axl-80859645.toml: per-account label in the UI
+
+# given: a session posts limits with account_name "work"
+# when: the store records and reads the session's accounts
+# then: the name round-trips, a newer reading clears it, an older one does not overwrite it
+[[spec]]
+name = "store-keeps-session-account-name"
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/session_account_name/)'"
+expect = "fail"
+
+# given: a /v1/limits body whose account_name is an email or 33 characters
+# when: the server validates it
+# then: it is refused
+[[spec]]
+name = "server-refuses-email-account-name"
+run = "cargo nextest run -E 'test(/limits::.*account_name/)'"
+expect = "fail"
+
+# given: a session running under AXL_ACCOUNT=work
+# when: the bridge posts the statusline limits file
+# then: the /v1/limits body carries account_name "work"
+[[spec]]
+name = "bridge-sends-account-name"
+run = "cargo nextest run -E 'test(/limits_file.*account_name|account_name.*limits_file/)'"
+expect = "fail"
+
+# given: one agent session on account "work" and one on the default login
+# when: the home page renders
+# then: the first agent row shows "· work", the second shows no label, and no address appears
+[[spec]]
+name = "agent-row-shows-account-label"
+run = "cargo nextest run -E 'test(/account_label/)'"
+expect = "fail"
