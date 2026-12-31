@@ -184,7 +184,9 @@ pub fn recipe_offers(
 ) -> Vec<HarnessOffer> {
     declared
         .iter()
-        .filter(|h| h.name != "codex" || cfg.full())
+        .filter(|h| {
+            cfg.harness(&h.name).enabled != Some(false) && (h.name != "codex" || cfg.full())
+        })
         .map(|h| HarnessOffer {
             name: h.name.clone(),
             version: h.version.clone(),

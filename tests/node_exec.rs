@@ -1295,7 +1295,7 @@ async fn a_restarted_daemon_destroys_what_the_last_one_left() {
 async fn recipe_declarations_offer_remote_harness_and_report_capabilities() {
     let mut node = Node::new().await;
     node.configure(
-        "executor = \"vm\"\npermission_profile = \"full\"",
+        "executor = \"vm\"\npermission_profile = \"full\"\n[harness.claude-code]\nenabled = false",
         r#"[recipe.vm]
 start = 'exec "$AXL" node exec-run --run "$AXL_FLEET_RUN"'
 idle_stop = true
@@ -1306,6 +1306,10 @@ resume = "vm resume $AXL_RECIPE_TARGET"
 [[recipe.vm.harnesses]]
 name = "codex"
 version = "codex-cli 0.179.0"
+login = "ok"
+[[recipe.vm.harnesses]]
+name = "claude-code"
+version = "2.1.351"
 login = "ok""#,
     );
     node.start();
