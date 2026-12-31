@@ -61,7 +61,8 @@ fn capitalise(s: &str) -> String {
 }
 
 /// **Merge** on a ready-to-merge card: merges the stack's ready run while it is the one the
-/// card showed (409 otherwise). With htmx the card is answered by the run's progress.
+/// card showed (409 otherwise). An item press (`hx-post`, not boosted) is answered in place
+/// by the run's progress; a boosted or plain form goes back to Needs you.
 pub async fn merge(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
@@ -86,7 +87,8 @@ pub async fn merge(
         .await
         .map_err(refusal)?;
     state.ui.pulse.invalidate();
-    if headers.contains_key("hx-request") {
+    // A boosted confirm-dialog POST must get the page back: the bare card has no `#main`.
+    if super::transport::is_item_request(&headers) {
         return html(&Progress {
             status,
             csrf: session.csrf,

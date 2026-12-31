@@ -4583,6 +4583,18 @@ fn merge_snapshot(
 
 #[tokio::test]
 async fn ready_to_merge_card_merges_the_ready_bottom_of_the_stack() {
+    ready_to_merge(false).await;
+}
+
+/// The high-risk card's confirm dialog is a plain form under `<body hx-boost>`: its POST
+/// carries HX-Boosted, and must answer with the page (never the bare progress card, which
+/// `#main` reselection would swap in as nothing and blank the page).
+#[tokio::test]
+async fn boosted_merge_confirmation_keeps_the_needs_page() {
+    ready_to_merge(true).await;
+}
+
+async fn ready_to_merge(boosted: bool) {
     let app = app_with(|c| {
         *c = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
@@ -4760,21 +4772,74 @@ async fn ready_to_merge_card_merges_the_ready_bottom_of_the_stack() {
         .await;
     assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
 
-    let done = app
-        .send(
+    if boosted {
+        // The dialog's own form, every field as the page renders it.
+        let names = page.attrs("dialog form[action='/ui/needs/merge'] input", "name");
+        let values = page.attrs("dialog form[action='/ui/needs/merge'] input", "value");
+        assert_eq!(names.len(), values.len());
+        for want in ["back", "task", "fingerprint", "approve"] {
+            assert!(names.iter().any(|n| n == want), "{want} not in {names:?}");
+        }
+        let fields: Vec<(String, String)> = names.into_iter().zip(values).collect();
+        let boosted_post = |body: String| {
             Request::post("/ui/needs/merge")
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header(header::COOKIE, &cookie)
                 .header("hx-request", "true")
-                .body(Body::from(form(
-                    &csrf,
-                    &[("task", &task), ("fingerprint", &fp), ("approve", "true")],
-                )))
-                .unwrap(),
-        )
-        .await;
-    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
-    assert!(done.text().contains("Merging 1 of 2"), "{}", done.body);
+                .header("hx-boosted", "true")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // A refusal still answers with a page that has `#main`, not an empty swap.
+        let stale: Vec<(String, String)> = fields
+            .iter()
+            .map(|(k, v)| {
+                let v = if k == "fingerprint" { "nope" } else { v };
+                (k.clone(), v.to_string())
+            })
+            .collect();
+        let refused = app
+            .send(boosted_post(serde_urlencoded::to_string(&stale).unwrap()))
+            .await;
+        assert_eq!(refused.status, StatusCode::OK, "{}", refused.body);
+        assert_eq!(refused.attrs("main#main", "id").len(), 1, "{}", refused.body);
+        assert!(refused.text().contains("changed since"), "{}", refused.body);
+
+        let done = app
+            .send(boosted_post(serde_urlencoded::to_string(&fields).unwrap()))
+            .await;
+        assert_eq!(done.status, StatusCode::SEE_OTHER, "{}", done.body);
+        let to = done.location.clone().unwrap();
+        assert!(to.starts_with("/ui/needs"), "{to}");
+        let back = app
+            .send(
+                Request::get(&to)
+                    .header(header::COOKIE, &cookie)
+                    .header("hx-request", "true")
+                    .header("hx-boosted", "true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(back.status, StatusCode::OK, "{}", back.body);
+        assert_eq!(back.attrs("main#main #needs-you", "id").len(), 1, "{}", back.body);
+    } else {
+        let done = app
+            .send(
+                Request::post("/ui/needs/merge")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, &cookie)
+                    .header("hx-request", "true")
+                    .body(Body::from(form(
+                        &csrf,
+                        &[("task", &task), ("fingerprint", &fp), ("approve", "true")],
+                    )))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+        assert!(done.text().contains("Merging 1 of 2"), "{}", done.body);
+    }
     let mut marked = Vec::new();
     for n in 1..=4 {
         let key = PrKey {
