@@ -4225,10 +4225,10 @@ impl Store for PausingStore {
     async fn replace_pending_change(
         &self,
         x: &PendingChangeWrite,
-        prefix: &str,
-    ) -> StoreResult<PendingChange> {
+        replace: &PendingChangeReplace,
+    ) -> StoreResult<Option<PendingChange>> {
         self.before("replace_pending_change").await;
-        self.inner.replace_pending_change(x, prefix).await
+        self.inner.replace_pending_change(x, replace).await
     }
 
     async fn find_pending_change(

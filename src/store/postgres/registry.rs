@@ -319,33 +319,43 @@ impl PostgresStore {
         &self,
         x: &PendingChangeWrite,
     ) -> StoreResult<PendingChange> {
-        self.replace_pending_change_tx(x, None).await
+        Ok(self
+            .replace_pending_change_tx(x, None)
+            .await?
+            .expect("an unguarded insert"))
     }
     pub(super) async fn replace_pending_change(
         &self,
         x: &PendingChangeWrite,
-        prefix: &str,
-    ) -> StoreResult<PendingChange> {
-        self.replace_pending_change_tx(x, Some(prefix)).await
+        replace: &PendingChangeReplace,
+    ) -> StoreResult<Option<PendingChange>> {
+        self.replace_pending_change_tx(x, Some(replace)).await
     }
     async fn replace_pending_change_tx(
         &self,
         x: &PendingChangeWrite,
-        prefix: Option<&str>,
-    ) -> StoreResult<PendingChange> {
+        replace: Option<&PendingChangeReplace>,
+    ) -> StoreResult<Option<PendingChange>> {
         let mut tx = self.db.write().await?;
-        if let Some(prefix) = prefix {
+        if let Some(r) = replace {
             // Serialized per prefix: a concurrent replacement's new card is committed (and seen
             // by the UPDATE's fresh snapshot) before this one runs, so only one stays open.
             sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/pending/' || $2 || '/' || $3))")
-                .bind(REGISTRY_LOCK_CLASS).bind(&x.kind).bind(prefix).execute(&mut *tx).await?;
+                .bind(REGISTRY_LOCK_CLASS).bind(&x.kind).bind(&r.prefix).execute(&mut *tx).await?;
+            // The guard: a reader that saw an older source must not close the card of the
+            // commit it serves now. The row stays locked until commit.
+            let current = sqlx::query("UPDATE sources SET rev=rev WHERE scope_id=axl_current_scope() AND id=$1 AND rev=$2")
+                .bind(r.source_id).bind(&r.expect_rev).execute(&mut *tx).await?;
+            if current.rows_affected() == 0 {
+                return Ok(None);
+            }
             // starts_with, not LIKE: repository names contain `_`.
             sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=$1 WHERE scope_id=axl_current_scope() AND kind=$2 AND state='open' AND subject<>$3 AND starts_with(subject,$4)")
-                .bind(x.created_at).bind(&x.kind).bind(&x.subject).bind(prefix).execute(&mut *tx).await?;
+                .bind(x.created_at).bind(&x.kind).bind(&x.subject).bind(&r.prefix).execute(&mut *tx).await?;
         }
         sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7)").bind(x.id).bind(&x.kind).bind(&x.subject).bind(&x.from_value).bind(&x.to_value).bind(x.snapshot_id).bind(x.created_at).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(PendingChange {
+        Ok(Some(PendingChange {
             id: x.id,
             kind: x.kind.clone(),
             subject: x.subject.clone(),
@@ -356,7 +366,7 @@ impl PostgresStore {
             decided_by: None,
             decided_at: None,
             created_at: x.created_at,
-        })
+        }))
     }
 
     pub(super) async fn find_pending_change(

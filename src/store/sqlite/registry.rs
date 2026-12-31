@@ -366,30 +366,45 @@ impl SqliteStore {
         &self,
         x: &PendingChangeWrite,
     ) -> StoreResult<PendingChange> {
-        self.replace_pending_change_tx(x, None).await
+        Ok(self
+            .replace_pending_change_tx(x, None)
+            .await?
+            .expect("an unguarded insert"))
     }
     pub(super) async fn replace_pending_change(
         &self,
         x: &PendingChangeWrite,
-        prefix: &str,
-    ) -> StoreResult<PendingChange> {
-        self.replace_pending_change_tx(x, Some(prefix)).await
+        replace: &PendingChangeReplace,
+    ) -> StoreResult<Option<PendingChange>> {
+        self.replace_pending_change_tx(x, Some(replace)).await
     }
     async fn replace_pending_change_tx(
         &self,
         x: &PendingChangeWrite,
-        prefix: Option<&str>,
-    ) -> StoreResult<PendingChange> {
+        replace: Option<&PendingChangeReplace>,
+    ) -> StoreResult<Option<PendingChange>> {
         let mut tx = self.db.write().await?;
-        if let Some(prefix) = prefix {
+        if let Some(r) = replace {
+            // The guard first: a reader that saw an older source must not close the card of
+            // the commit it serves now.
+            let current =
+                sqlx::query("UPDATE sources SET rev=rev WHERE scope_id=?1 AND id=?2 AND rev=?3")
+                    .bind(self.db.scope())
+                    .bind(r.source_id.to_string())
+                    .bind(&r.expect_rev)
+                    .execute(&mut *tx)
+                    .await?;
+            if current.rows_affected() == 0 {
+                return Ok(None);
+            }
             // substr, not LIKE: repository names contain `_`.
             sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=?2 WHERE scope_id=?1 AND kind=?3 AND state='open' AND subject<>?4 AND substr(subject,1,length(?5))=?5")
-                .bind(self.db.scope()).bind(ts::enc(x.created_at)).bind(&x.kind).bind(&x.subject).bind(prefix).execute(&mut *tx).await?;
+                .bind(self.db.scope()).bind(ts::enc(x.created_at)).bind(&x.kind).bind(&x.subject).bind(&r.prefix).execute(&mut *tx).await?;
         }
         sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8)")
             .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.kind).bind(&x.subject).bind(x.from_value.as_ref().map(serde_json::Value::to_string)).bind(x.to_value.as_ref().map(|v|v.to_string())).bind(x.snapshot_id.map(|v| v.to_string())).bind(ts::enc(x.created_at)).execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(PendingChange {
+        Ok(Some(PendingChange {
             id: x.id,
             kind: x.kind.clone(),
             subject: x.subject.clone(),
@@ -400,7 +415,7 @@ impl SqliteStore {
             decided_by: None,
             decided_at: None,
             created_at: x.created_at,
-        })
+        }))
     }
 
     pub(super) async fn find_pending_change(

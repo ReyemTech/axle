@@ -655,6 +655,9 @@ fn in_source_path(path: &str, root: &str) -> bool {
     root.is_empty() || path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
 }
 
+/// `request_install_approval`'s `NotFound`: the official source no longer serves the commit.
+const SOURCE_MOVED: &str = "official source at the card's commit";
+
 /// Add the one-time owner decision to the same pending-change queue used by config approvals.
 pub async fn request_install_approval(
     store: &dyn Store,
@@ -725,10 +728,18 @@ pub async fn request_install_approval(
         created_at: now,
     };
     // The official marketplace has one pinned commit to decide: a card for a commit it moved
-    // away from is closed, not left open beside the new one.
+    // away from is closed, not left open beside the new one. Only while the source still
+    // serves `commit`: a reader that saw an older subscription writes nothing.
     if source.origin.as_deref() == Some(ORIGIN_OFFICIAL) {
-        let prefix = format!("{} @ ", source.repo);
-        store.replace_pending_change(&change, &prefix).await
+        let replace = crate::store::PendingChangeReplace {
+            prefix: format!("{} @ ", source.repo),
+            source_id: source.id,
+            expect_rev: commit.into(),
+        };
+        store
+            .replace_pending_change(&change, &replace)
+            .await?
+            .ok_or(StoreError::NotFound(SOURCE_MOVED))
     } else {
         store.create_pending_change(&change).await
     }
@@ -763,8 +774,11 @@ pub async fn bootstrap_builtin_sources(
     let contents = fetch_source_layout(transport, &source)
         .await
         .map_err(|error| StoreError::Invalid(error.to_string()))?;
-    request_install_approval(store, &source, &source.revision, &contents, now).await?;
-    Ok(())
+    match request_install_approval(store, &source, &source.revision, &contents, now).await {
+        // The source moved while its layout was read: the next reconcile asks for its commit.
+        Err(StoreError::NotFound(SOURCE_MOVED)) => Ok(()),
+        other => other.map(drop),
+    }
 }
 
 /// Decides an open `source_install` card. Approving the official marketplace's card also

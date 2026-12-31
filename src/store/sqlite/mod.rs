@@ -3592,9 +3592,9 @@ impl Store for SqliteStore {
     async fn replace_pending_change(
         &self,
         x: &PendingChangeWrite,
-        prefix: &str,
-    ) -> StoreResult<PendingChange> {
-        SqliteStore::replace_pending_change(self, x, prefix).await
+        replace: &crate::store::PendingChangeReplace,
+    ) -> StoreResult<Option<PendingChange>> {
+        SqliteStore::replace_pending_change(self, x, replace).await
     }
     async fn find_pending_change(
         &self,

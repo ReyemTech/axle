@@ -1126,10 +1126,41 @@ fn install_card(subject: &str, at: time::OffsetDateTime) -> axle::store::Pending
     }
 }
 
+/// `repo` subscribed at `rev`.
+async fn subscribed_at(store: &dyn Store, repo: &str, rev: &str) -> AgentSource {
+    store
+        .put_source(&AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: repo.into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: rev.into(),
+            policy: "review".into(),
+            mode: "serve".into(),
+            applies_to: json!("all"),
+            audience: json!([]),
+            live_commit: None,
+            seen_commit: Some(rev.into()),
+            origin: Some("official".into()),
+            now: now(),
+        })
+        .await
+        .unwrap()
+}
+
+fn replacing(repo: &str, source: &AgentSource, rev: &str) -> axle::store::PendingChangeReplace {
+    axle::store::PendingChangeReplace {
+        prefix: format!("{repo} @ "),
+        source_id: source.id,
+        expect_rev: rev.into(),
+    }
+}
+
 store_matrix!(
     replace_pending_change_closes_only_open_cards_under_the_prefix,
     |store: Arc<dyn Store>| async move {
         let later = now() + time::Duration::minutes(5);
+        let src = subscribed_at(&*store, "acme/a", B).await;
         let old = store
             .create_pending_change(&install_card(&format!("acme/a @ {A}"), now()))
             .await
@@ -1154,9 +1185,13 @@ store_matrix!(
         other_kind.kind = KIND.into();
         let other_kind = store.create_pending_change(&other_kind).await.unwrap();
         let new = store
-            .replace_pending_change(&install_card(&format!("acme/a @ {B}"), later), "acme/a @ ")
+            .replace_pending_change(
+                &install_card(&format!("acme/a @ {B}"), later),
+                &replacing("acme/a", &src, B),
+            )
             .await
-            .unwrap();
+            .unwrap()
+            .expect("the source serves B");
         assert_eq!(new.state, "open");
         let open: std::collections::HashSet<_> = store
             .open_pending_changes()
@@ -1189,6 +1224,50 @@ store_matrix!(
             ("superseded", Some("axle"), Some(later))
         );
         assert_eq!(find(C).await.state, "rejected");
+    }
+);
+
+store_matrix!(
+    replace_pending_change_from_a_stale_read_writes_nothing,
+    |store: Arc<dyn Store>| async move {
+        // The source moved to B (removed and made again) and asked for B.
+        let src = subscribed_at(&*store, "acme/a", B).await;
+        let b = store
+            .replace_pending_change(
+                &install_card(&format!("acme/a @ {B}"), now()),
+                &replacing("acme/a", &src, B),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let later = now() + time::Duration::minutes(5);
+        // A bootstrap that read A before the move, with the same or the old subscription.
+        let gone = AgentSource {
+            id: uuid::Uuid::now_v7(),
+            ..src.clone()
+        };
+        for stale in [replacing("acme/a", &src, A), replacing("acme/a", &gone, B)] {
+            let written = store
+                .replace_pending_change(&install_card(&format!("acme/a @ {A}"), later), &stale)
+                .await
+                .unwrap();
+            assert_eq!(written, None);
+        }
+        let open: Vec<_> = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(open, vec![b.id], "B's card stays open");
+        assert_eq!(
+            store
+                .find_pending_change("source_install", &format!("acme/a @ {A}"))
+                .await
+                .unwrap(),
+            None
+        );
     }
 );
 

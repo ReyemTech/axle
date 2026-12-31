@@ -2117,6 +2117,24 @@ async fn a_superseded_official_install_card_leaves_needs_you() {
         created_at: at,
     };
     let store = &app.state.store;
+    let source = store
+        .put_source(&axle::store::AgentSourceWrite {
+            id: uuid::Uuid::now_v7(),
+            repo: repo.into(),
+            path: String::new(),
+            reference: "main".into(),
+            revision: new.into(),
+            policy: "review".into(),
+            mode: "serve".into(),
+            applies_to: serde_json::json!("all"),
+            audience: serde_json::json!([]),
+            live_commit: None,
+            seen_commit: Some(new.into()),
+            origin: Some("official".into()),
+            now: app.clock.now(),
+        })
+        .await
+        .unwrap();
     store
         .create_pending_change(&card(old, app.clock.now()))
         .await
@@ -2124,10 +2142,15 @@ async fn a_superseded_official_install_card_leaves_needs_you() {
     store
         .replace_pending_change(
             &card(new, app.clock.now() + time::Duration::minutes(1)),
-            &format!("{repo} @ "),
+            &axle::store::PendingChangeReplace {
+                prefix: format!("{repo} @ "),
+                source_id: source.id,
+                expect_rev: new.into(),
+            },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("the source serves the new commit");
     let page = app.get("/ui/needs", Some(&cookie)).await;
     assert_eq!(page.status, StatusCode::OK);
     assert_eq!(

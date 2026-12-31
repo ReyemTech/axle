@@ -5106,11 +5106,11 @@ impl Store for MeteredStore {
     async fn replace_pending_change(
         &self,
         x: &PendingChangeWrite,
-        prefix: &str,
-    ) -> StoreResult<PendingChange> {
+        replace: &PendingChangeReplace,
+    ) -> StoreResult<Option<PendingChange>> {
         self.timed(
             "replace_pending_change",
-            self.inner.replace_pending_change(x, prefix),
+            self.inner.replace_pending_change(x, replace),
         )
         .await
     }
