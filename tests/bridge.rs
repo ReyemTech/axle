@@ -817,6 +817,7 @@ store_matrix!(bridge_end_to_end, |store: Arc<dyn Store>| async move {
     let now = OffsetDateTime::now_utc();
     warning_store
         .record_account_limits(&LimitReport {
+            account_name: None,
             key: AccountKey {
                 host: "bridge-budget-e2e".into(),
                 harness: "codex".into(),
@@ -1455,7 +1456,7 @@ async fn bridge_heartbeat_carries_the_hooks_turn_state() {
 }
 
 #[tokio::test]
-async fn bridge_posts_limits_file_once() {
+async fn bridge_posts_limits_file_once_with_account_name() {
     let seen: Seen = Arc::default();
     let server = fake_v1(seen.clone()).await;
     let home = TempDir::new();
@@ -1466,7 +1467,7 @@ async fn bridge_posts_limits_file_once() {
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
     std::fs::write(
         &file,
-        r#"{"account_ref":"default","source":"claude_statusline","plan":null,"observed_at":"2026-12-01T12:00:00Z","windows":[{"minutes":300,"used_percent":62.5,"resets_at":null}]}"#,
+        r#"{"account_ref":"default","account_name":"work","source":"claude_statusline","plan":null,"observed_at":"2026-12-01T12:00:00Z","windows":[{"minutes":300,"used_percent":62.5,"resets_at":null}]}"#,
     )
     .unwrap();
     let bridge = spawn_bridge(
@@ -1500,6 +1501,7 @@ async fn bridge_posts_limits_file_once() {
     assert_eq!(posted[0]["session_id"], saved["session_id"]);
     assert_eq!(posted[0]["harness"], "test-harness");
     assert_eq!(posted[0]["source"], "claude_statusline");
+    assert_eq!(posted[0]["account_name"], "work");
     assert_eq!(posted[0]["windows"][0]["used_percent"], 62.5);
     // More heartbeats, the file unchanged: not sent again.
     let beats = of("heartbeat").len();

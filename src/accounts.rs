@@ -351,6 +351,12 @@ impl Running {
         }
     }
 
+    /// The name readings carry for the UI: the named account when its name is valid, else
+    /// `None` (the normal login).
+    pub fn shown_name(&self) -> Option<String> {
+        self.name.clone().filter(|n| valid_name(n))
+    }
+
     /// The harness's config dir: the environment's, else the normal one.
     pub fn dir(&self, home: &Path, h: Harness) -> PathBuf {
         self.config_dir

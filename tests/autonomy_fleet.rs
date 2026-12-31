@@ -165,6 +165,7 @@ impl Env {
         let now = self.now();
         self.store
             .record_account_limits(&LimitReport {
+                account_name: None,
                 key: AccountKey {
                     host: s.agent.host.clone(),
                     harness: s.agent.harness.clone(),
@@ -213,6 +214,7 @@ impl Env {
         let now = self.now();
         self.store
             .record_account_limits(&LimitReport {
+                account_name: None,
                 key: AccountKey {
                     host: host.into(),
                     harness: harness.into(),

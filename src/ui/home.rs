@@ -377,6 +377,8 @@ pub struct AgentRow {
     pub id: String,
     pub project: Option<ProjectLabel>,
     pub label: String,
+    /// The latest session's machine account (`AXL_ACCOUNT`); `None` for the normal login.
+    pub account: Option<String>,
     pub current_task: Option<String>,
     pub live: bool,
     pub last_seen: String,
@@ -582,12 +584,16 @@ async fn agents(
     let mut latest: HashMap<AgentId, (&crate::domain::Agent, OffsetDateTime, SessionId)> =
         HashMap::new();
     let mut active_at: HashMap<SessionId, OffsetDateTime> = HashMap::new();
+    let mut account: HashMap<SessionId, &str> = HashMap::new();
     for (agent, session) in sessions {
         if !scope.holds(agent.project_id) {
             continue;
         }
         let seen = session.last_heartbeat_at;
         active_at.insert(session.id, session.last_tool_call_at);
+        if let Some(name) = &session.account_name {
+            account.insert(session.id, name);
+        }
         let entry = latest.entry(agent.id).or_insert((agent, seen, session.id));
         if seen > entry.1 {
             entry.1 = seen;
@@ -697,6 +703,7 @@ async fn agents(
             id: agent.id.to_string(),
             project: agent.project_id.map(|p| labels.project(p)),
             label,
+            account: account.get(&session).map(|n| n.to_string()),
             current_task: held.remove(&agent.id).map(|(_, title)| title),
             live: is_live,
             last_seen: ago(now, seen),

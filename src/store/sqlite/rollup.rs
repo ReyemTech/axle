@@ -300,6 +300,9 @@ fn key_sql(group: UsageGroup, raw: bool) -> String {
         UsageGroup::Task => "u.task_id".into(),
         UsageGroup::Harness => format!("{p}.harness"),
         UsageGroup::Host => "g.host".into(),
+        UsageGroup::Account => format!(
+            "(SELECT s.account_name FROM sessions s WHERE s.scope_id = ?1 AND s.id = {p}.session_id)"
+        ),
         UsageGroup::Model => format!("{p}.model"),
         UsageGroup::Day if raw => "substr(r.occurred_at, 1, 10)".into(),
         UsageGroup::Day => "substr(u.bucket, 1, 10)".into(),

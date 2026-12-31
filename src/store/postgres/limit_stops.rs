@@ -70,7 +70,7 @@ fn wait_from(row: &PgRow) -> StoreResult<LimitWait> {
 impl PostgresStore {
     pub(super) async fn record_limit_stop(&self, r: &LimitStopReport) -> StoreResult<LimitWait> {
         let mut tx = self.db.write().await?;
-        sqlx::query(
+        let fresh = sqlx::query(
             "INSERT INTO limit_stops (id, host, harness, account_ref, session_id,
                  window_kind, model_family, stopped_at, resets_at, cooldown_until)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -91,7 +91,24 @@ impl PostgresStore {
         .bind(r.stop.resets_at)
         .bind(r.cooldown_until)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
+        // A new stop is a reading too: it names the session's account, unless a newer window
+        // reading already bound the session.
+        if fresh {
+            sqlx::query(
+                "UPDATE sessions SET account_name = $2
+                  WHERE id = $1
+                    AND NOT EXISTS (SELECT 1 FROM session_limit_accounts l
+                                     WHERE l.session_id = $1 AND l.observed_at > $3)",
+            )
+            .bind(r.session.as_uuid())
+            .bind(&r.account_name)
+            .bind(r.observed_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(due_at) = r.continue_at {
             sqlx::query(
                 "INSERT INTO limit_continuations (stop_id, session_id, due_at, chain_id, chain_count)

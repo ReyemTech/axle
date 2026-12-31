@@ -23,6 +23,7 @@ fn limit_from(row: &PgRow) -> StoreResult<AccountLimit> {
             used_percent: row.try_get("used_percent")?,
             resets_at: row.try_get("resets_at")?,
         },
+        account_name: row.try_get("account_name")?,
         plan: row.try_get("plan")?,
         source: parse_text(row.try_get("source")?)?,
         session: opt_id(row, "session_id")?,
@@ -44,13 +45,15 @@ impl PostgresStore {
             // The guard is the rule: a reading no newer than the stored one changes nothing.
             written += sqlx::query(
                 "INSERT INTO account_limits (host, harness, account_ref, window_minutes,
-                     used_percent, resets_at, plan, source, session_id, observed_at, received_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                     used_percent, resets_at, plan, source, session_id, observed_at, received_at,
+                     account_name)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                  ON CONFLICT (scope_id, host, harness, account_ref, window_minutes) DO UPDATE SET
                      used_percent = excluded.used_percent, resets_at = excluded.resets_at,
                      plan = excluded.plan, source = excluded.source,
                      session_id = excluded.session_id, observed_at = excluded.observed_at,
-                     received_at = excluded.received_at
+                     received_at = excluded.received_at,
+                     account_name = excluded.account_name
                  WHERE excluded.observed_at > account_limits.observed_at",
             )
             .bind(&r.key.host)
@@ -64,27 +67,38 @@ impl PostgresStore {
             .bind(r.session.as_uuid())
             .bind(r.observed_at)
             .bind(r.received_at)
+            .bind(&r.account_name)
             .execute(&mut *tx)
             .await?
             .rows_affected();
         }
         // The session's own binding, whether or not a window moved.
-        sqlx::query(
+        let bound = sqlx::query(
             "INSERT INTO session_limit_accounts (session_id, host, harness, account_ref,
                  observed_at)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (session_id) DO UPDATE SET
                  host = excluded.host, harness = excluded.harness,
                  account_ref = excluded.account_ref, observed_at = excluded.observed_at
-             WHERE excluded.observed_at >= session_limit_accounts.observed_at",
+             WHERE excluded.observed_at >= session_limit_accounts.observed_at
+             RETURNING session_id",
         )
         .bind(r.session.as_uuid())
         .bind(&r.key.host)
         .bind(&r.key.harness)
         .bind(&account)
         .bind(r.observed_at)
-        .execute(&mut *tx)
-        .await?;
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+        // The session's account name follows its binding: only a reading the binding took.
+        if bound {
+            sqlx::query("UPDATE sessions SET account_name = $2 WHERE id = $1")
+                .bind(r.session.as_uuid())
+                .bind(&r.account_name)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(u32::try_from(written).unwrap_or(u32::MAX))
     }
@@ -95,7 +109,7 @@ impl PostgresStore {
     ) -> StoreResult<Vec<AccountLimit>> {
         sqlx::query(
             "SELECT host, harness, account_ref, window_minutes, used_percent, resets_at, plan,
-                    source, session_id, observed_at, received_at
+                    source, session_id, observed_at, received_at, account_name
                FROM account_limits
               WHERE $1::text IS NULL OR host = $1
               ORDER BY host, harness, account_ref, window_minutes",
@@ -186,9 +200,9 @@ async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> Stor
     let windows: Vec<i64> = r.windows.iter().map(|w| w.minutes).collect();
     sqlx::query(
         "INSERT INTO account_limits (host, harness, account_ref, window_minutes, used_percent,
-             resets_at, plan, source, session_id, observed_at, received_at)
+             resets_at, plan, source, session_id, observed_at, received_at, account_name)
          SELECT host, harness, $3, window_minutes, used_percent, resets_at, plan, source,
-                session_id, observed_at, received_at
+                session_id, observed_at, received_at, account_name
            FROM account_limits
           WHERE host = $1 AND harness = $2 AND account_ref = 'default'
             AND NOT (window_minutes = ANY($4) AND observed_at <= $5)
@@ -196,7 +210,7 @@ async fn reconcile_account(tx: &mut sqlx::PgConnection, r: &LimitReport) -> Stor
              used_percent = excluded.used_percent, resets_at = excluded.resets_at,
              plan = excluded.plan, source = excluded.source,
              session_id = excluded.session_id, observed_at = excluded.observed_at,
-             received_at = excluded.received_at
+             received_at = excluded.received_at, account_name = excluded.account_name
          WHERE excluded.observed_at > account_limits.observed_at",
     )
     .bind(&r.key.host)

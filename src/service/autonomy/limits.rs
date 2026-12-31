@@ -175,18 +175,20 @@ pub fn harness_name(harness: &str) -> String {
     }
 }
 
-/// "Claude (mbp)" or "Codex (mbp, prolite)" for one account's rows (all of one account).
+/// "Claude (mbp)", "Claude (mbp, work)" or "Codex (mbp, work, prolite)" for one account's
+/// rows (all of one account): host, machine account name, plan.
 pub fn account_label(limits: &[AccountLimit]) -> Option<String> {
     let first = limits.first()?;
-    let plan = newest(limits).iter().find_map(|l| l.plan.clone());
-    Some(match plan {
-        Some(plan) => format!(
-            "{} ({}, {plan})",
-            harness_name(&first.key.harness),
-            first.key.host
-        ),
-        None => format!("{} ({})", harness_name(&first.key.harness), first.key.host),
-    })
+    let newest = newest(limits);
+    let parts: Vec<&str> = std::iter::once(first.key.host.as_str())
+        .chain(newest.iter().find_map(|l| l.account_name.as_deref()))
+        .chain(newest.iter().find_map(|l| l.plan.as_deref()))
+        .collect();
+    Some(format!(
+        "{} ({})",
+        harness_name(&first.key.harness),
+        parts.join(", ")
+    ))
 }
 
 /// The rows of the account's newest snapshot: windows a later snapshot no longer names
@@ -302,11 +304,11 @@ pub fn short_line(limits: &[AccountLimit], at_least: Option<u32>) -> Option<Stri
             )
         })
         .collect();
-    Some(format!(
-        "{} {}",
-        harness_name(&first.key.harness),
-        windows.join(" · ")
-    ))
+    let name = match snapshot.iter().find_map(|l| l.account_name.as_deref()) {
+        Some(account) => format!("{} ({account})", harness_name(&first.key.harness)),
+        None => harness_name(&first.key.harness),
+    };
+    Some(format!("{name} {}", windows.join(" · ")))
 }
 
 /// "Tue 09:00" in `offset`.
@@ -380,6 +382,7 @@ mod tests {
 
     fn row(minutes: i64, used: f64, age_min: i64, resets_in_h: Option<i64>) -> AccountLimit {
         AccountLimit {
+            account_name: None,
             key: AccountKey {
                 host: "mbp".into(),
                 harness: "claude-code".into(),
@@ -442,18 +445,21 @@ mod tests {
     fn usable_boundaries() {
         assert!(usable(&row(300, 1.0, 0, Some(1)), NOW));
         let fresh = AccountLimit {
+            account_name: None,
             observed_at: NOW - Duration::minutes(14) - Duration::seconds(59),
             ..row(300, 1.0, 0, Some(1))
         };
         assert!(usable(&fresh, NOW));
         assert!(usable(&row(300, 1.0, 15, Some(1)), NOW));
         let stale = AccountLimit {
+            account_name: None,
             observed_at: NOW - Duration::minutes(15) - Duration::seconds(1),
             ..row(300, 1.0, 0, Some(1))
         };
         assert!(!usable(&stale, NOW));
         // At the reset it is not usable any more.
         let at_reset = AccountLimit {
+            account_name: None,
             window: LimitWindow {
                 resets_at: Some(NOW),
                 ..row(300, 1.0, 0, None).window
@@ -532,6 +538,30 @@ mod tests {
                 UtcOffset::UTC
             })
             .is_none()
+        );
+    }
+
+    #[test]
+    fn chips_and_holds_name_the_machine_account() {
+        let named = |minutes, used| AccountLimit {
+            account_name: Some("work".into()),
+            ..row(minutes, used, 1, Some(2))
+        };
+        let rows = [named(300, 62.0), named(10080, 81.0)];
+        assert_eq!(account_label(&rows).as_deref(), Some("Claude (mbp, work)"));
+        assert_eq!(
+            short_line(&rows, None).as_deref(),
+            Some("Claude (work) 5h 62% · week 81%")
+        );
+        let GateVerdict::Hold(Hold::Limit { label, line, .. }) = gate(&rows) else {
+            panic!("holds at 81%");
+        };
+        assert_eq!(label, "Claude (mbp, work)");
+        assert!(line.starts_with("Claude (mbp, work) "), "{line}");
+        // The normal login stays as it was.
+        assert_eq!(
+            short_line(&[row(300, 62.0, 1, Some(2))], None).as_deref(),
+            Some("Claude 5h 62%")
         );
     }
 

@@ -1130,6 +1130,7 @@ async fn codex_rollout_rate_limits_are_reported() {
             "session_id": sid,
             "harness": "codex",
             "account_ref": "default",
+            "account_name": null,
             "source": "codex_rollout",
             "plan": "prolite",
             "observed_at": "2026-12-01T09:05:00Z",

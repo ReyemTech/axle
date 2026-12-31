@@ -30,6 +30,10 @@ pub struct WireLimits {
     pub harness: String,
     /// SHA-256 prefix (16 lowercase hex) of the harness's account id, or `default`.
     pub account_ref: String,
+    /// The machine account's name (`AXL_ACCOUNT`), `None` for the normal login. Shown in
+    /// the UI; validated like `accounts::valid_name`.
+    #[serde(default)]
+    pub account_name: Option<String>,
     /// `codex_app_server`, `codex_rollout`, `claude_statusline` or `claude_sdk`.
     pub source: String,
     #[serde(default)]
@@ -66,6 +70,7 @@ pub struct WireWindow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidLimits {
     pub account_ref: String,
+    pub account_name: Option<String>,
     pub source: LimitSource,
     pub plan: Option<String>,
     /// Clamped to the time the server received it.
@@ -117,6 +122,11 @@ pub fn validate(w: &WireLimits, harness: &str, now: OffsetDateTime) -> Result<Va
     if !valid_account_ref(&w.account_ref) {
         return Err("account_ref must be 16 lowercase hex characters or \"default\"".into());
     }
+    if let Some(name) = &w.account_name
+        && !crate::accounts::valid_name(name)
+    {
+        return Err("account_name must be 1 to 32 of a-z, 0-9, - and _".into());
+    }
     if let Some(plan) = &w.plan
         && (plan.chars().count() > MAX_PLAN_CHARS || plan.chars().any(char::is_control))
     {
@@ -164,6 +174,7 @@ pub fn validate(w: &WireLimits, harness: &str, now: OffsetDateTime) -> Result<Va
     }
     Ok(ValidLimits {
         account_ref: w.account_ref.clone(),
+        account_name: w.account_name.clone(),
         source,
         plan: w.plan.clone(),
         // A harness clock ahead of the server's cannot keep a reading fresh longer.
@@ -288,6 +299,45 @@ pub fn merge_snapshot(base: &mut serde_json::Value, update: &serde_json::Value) 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn validate_refuses_bad_account_name() {
+        let now = time::macros::datetime!(2026-12-01 12:00 UTC);
+        let wire = |name: Option<&str>| WireLimits {
+            session_id: SessionId::new(),
+            harness: "codex".into(),
+            account_ref: "default".into(),
+            account_name: name.map(str::to_string),
+            source: "codex_app_server".into(),
+            plan: None,
+            stop: None,
+            observed_at: "2026-12-01T12:00:00Z".into(),
+            windows: vec![WireWindow {
+                minutes: 300,
+                used_percent: 10.0,
+                resets_at: None,
+            }],
+        };
+        let ok = validate(&wire(Some("work")), "codex", now).unwrap();
+        assert_eq!(ok.account_name.as_deref(), Some("work"));
+        assert_eq!(
+            validate(&wire(None), "codex", now).unwrap().account_name,
+            None
+        );
+        // An address, too long, or the reserved `default`: refused, so none is ever stored.
+        for bad in ["me@example.com", &"a".repeat(33), "default", "Work", ""] {
+            let err = validate(&wire(Some(bad)), "codex", now).unwrap_err();
+            assert!(err.contains("account_name"), "{bad:?}: {err}");
+        }
+        // A body of an older bridge, without the field, still reads.
+        let old: WireLimits = serde_json::from_value(json!({
+            "session_id": SessionId::new(), "harness": "codex", "account_ref": "default",
+            "source": "codex_app_server", "observed_at": "2026-12-01T12:00:00Z",
+            "windows": [{"minutes": 300, "used_percent": 1.0}]
+        }))
+        .unwrap();
+        assert_eq!(old.account_name, None);
+    }
 
     #[test]
     fn account_ref_hashes_on_the_machine() {

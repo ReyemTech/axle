@@ -792,7 +792,7 @@ body.bare { display: grid; min-height: 100vh; align-content: center; }
 .agent.is-live .agent-presence { color: var(--ok); font-weight: 600; }
 .agent:not(.is-live) .agent-presence { color: var(--warn); }
 .agent-id { font: 13px var(--mono); overflow-wrap: anywhere; }
-.agent-id .at, .agent:not(.is-live) .agent-id { color: var(--muted); }
+.agent-id .at, .agent:not(.is-live) .agent-id, .agent-account { color: var(--muted); }
 .agent-project, .agent-task { overflow-wrap: anywhere; min-width: 0; }
 .agent-project .project { white-space: normal; }
 .agent-seen { font-size: 12px; color: var(--muted); text-align: right; white-space: nowrap; }

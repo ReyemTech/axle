@@ -518,6 +518,7 @@ store_matrix!(
         let now = OffsetDateTime::now_utc();
         store
             .record_account_limits(&LimitReport {
+                account_name: None,
                 key: AccountKey {
                     host: "mac".into(),
                     harness: "claude-code".into(),
@@ -562,6 +563,7 @@ store_matrix!(
         );
 
         let report = |observed_at, used_percent| LimitReport {
+            account_name: None,
             key: AccountKey {
                 host: "mac".into(),
                 harness: "claude-code".into(),

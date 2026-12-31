@@ -942,6 +942,7 @@ impl WakeAdapter for CodexAdapter {
                 .account_ref
                 .clone()
                 .unwrap_or_else(|| self.account_ref(None)),
+            account_name: name.filter(|n| crate::accounts::valid_name(n)),
             source: crate::shared::account_limits::LimitSource::CodexAppServer
                 .as_str()
                 .into(),

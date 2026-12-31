@@ -285,6 +285,7 @@ mod tests {
 
     fn reading(harness: &str, minutes: i64, used: f64) -> AccountLimit {
         AccountLimit {
+            account_name: None,
             key: AccountKey {
                 host: "mbp".into(),
                 harness: harness.into(),

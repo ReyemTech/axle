@@ -11,6 +11,7 @@ pg_scope_matrix!(
             account_ref: "acct".into(),
         };
         let report = LimitReport {
+            account_name: None,
             key: key.clone(),
             source: LimitSource::CodexAppServer,
             plan: None,

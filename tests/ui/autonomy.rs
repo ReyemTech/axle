@@ -41,6 +41,7 @@ async fn reading(app: &App, a: &Resolved, windows: &[(i64, f64)]) {
     app.state
         .store
         .record_account_limits(&LimitReport {
+            account_name: None,
             key: AccountKey {
                 host: a.agent.host.clone(),
                 harness: a.agent.harness.clone(),
@@ -367,6 +368,7 @@ async fn task_page_shows_and_cancels_its_limit_continuation() {
     app.state
         .store
         .record_limit_stop(&LimitStopReport {
+            account_name: None,
             id: "ui-stop".into(),
             chain_id: "ui-chain".into(),
             key: AccountKey {

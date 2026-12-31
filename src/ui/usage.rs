@@ -296,7 +296,7 @@ fn span(range: Range, q: &UsageQuery, now: OffsetDateTime) -> UiResult<Span> {
 
 // ---------------------------------------------------------------- filters
 
-const GROUPS: [(UsageGroup, &str, &str); 8] = [
+const GROUPS: [(UsageGroup, &str, &str); 9] = [
     (UsageGroup::Project, "project", "Project"),
     (UsageGroup::Task, "task", "Task"),
     // Task rows folded into their root parent ([`fold_features`]).
@@ -304,6 +304,7 @@ const GROUPS: [(UsageGroup, &str, &str); 8] = [
     (UsageGroup::Agent, "agent", "Agent"),
     (UsageGroup::Harness, "harness", "Harness"),
     (UsageGroup::Host, "host", "Host"),
+    (UsageGroup::Account, "account", "Account"),
     (UsageGroup::Model, "model", "Model"),
     (UsageGroup::Day, "day", "Day"),
 ];
@@ -614,6 +615,7 @@ async fn name(
         return Ok(match group {
             UsageGroup::Task => plain("no task", true),
             UsageGroup::Project => plain("no project", true),
+            UsageGroup::Account => plain("default login", true),
             _ => plain("none", true),
         });
     };

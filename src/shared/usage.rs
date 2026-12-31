@@ -118,6 +118,8 @@ pub enum UsageGroup {
     Agent,
     Harness,
     Host,
+    /// The session's machine account (`sessions.account_name`); `None` is the normal login.
+    Account,
     Model,
     Day,
     Hour,
@@ -125,7 +127,7 @@ pub enum UsageGroup {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageRow {
-    /// Project/agent/task id text, harness, host, model, `YYYY-MM-DD` (Day) or
+    /// Project/agent/task id text, harness, host, account name, model, `YYYY-MM-DD` (Day) or
     /// `YYYY-MM-DDTHH` (Hour), all UTC; `None`: no project / no task; always `None` for Total.
     pub key: Option<String>,
     /// Distinct records touching the group (not split by parts).

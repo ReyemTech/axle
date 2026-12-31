@@ -287,6 +287,9 @@ fn key_sql(group: UsageGroup, raw: bool) -> String {
         UsageGroup::Task => "u.task_id::text".into(),
         UsageGroup::Harness => format!("{p}.harness"),
         UsageGroup::Host => "g.host".into(),
+        UsageGroup::Account => {
+            format!("(SELECT s.account_name FROM sessions s WHERE s.id = {p}.session_id)")
+        }
         UsageGroup::Model => format!("{p}.model"),
         UsageGroup::Day if raw => "to_char(r.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')".into(),
         UsageGroup::Day => "substr(u.bucket, 1, 10)".into(),
