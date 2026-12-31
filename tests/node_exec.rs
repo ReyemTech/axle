@@ -1295,7 +1295,7 @@ async fn a_restarted_daemon_destroys_what_the_last_one_left() {
 async fn recipe_declarations_offer_remote_harness_and_report_capabilities() {
     let mut node = Node::new().await;
     node.configure(
-        "executor = \"vm\"\npermission_profile = \"full\"",
+        "executor = \"vm\"",
         r#"[harness.claude-code]
 enabled = false
 [recipe.vm]
@@ -1314,6 +1314,9 @@ name = "claude-code"
 version = "2.1.351"
 login = "ok""#,
     );
+    let mut config = axle::node::config::NodeConfig::load(&node.home.0).unwrap();
+    config.permission_profile = "full".into();
+    config.save(&node.home.0).unwrap();
     node.start();
     wait_for("remote recipe offer", || {
         axle::node::config::NodeState::load(&node.home.0).is_some_and(|state| {

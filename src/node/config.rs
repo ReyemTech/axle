@@ -715,6 +715,7 @@ mod tests {
     #[test]
     fn recipe_harness_declarations_and_capabilities_validate_and_round_trip() {
         let home = tempfile_home();
+        std::fs::create_dir_all(NodeConfig::path(&home).parent().unwrap()).unwrap();
         let base = |recipe: &str| {
             format!(
                 "server_url = \"x\"\nname = \"n\"\nexecutor = \"vm\"\n[recipe.vm]\nstart = \"x\"\n{recipe}"
