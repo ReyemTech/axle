@@ -97,8 +97,9 @@ pub use process_metrics::QUERIES as PROCESS_METRICS_QUERIES;
 #[doc(hidden)]
 pub mod metrics_sql {
     pub use super::delivery_merges::FOLLOWUP_DAYS;
+    pub use super::delivery_merges::FOLLOWUP_DAYS_FOR_PROJECT;
     pub use super::process_metrics::GUARDRAIL_RULES;
-    pub use super::velocity::{FEATURES, SPANS, WIP_SPANS};
+    pub use super::velocity::{FEATURES, SPANS, VELOCITY_MERGES_FOR_PROJECT, WIP_SPANS};
 }
 mod ci_episodes;
 mod plan_auto;
