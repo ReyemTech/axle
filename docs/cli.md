@@ -298,6 +298,13 @@ takes the block out again, and deletes the hook if the guard created it.
 The hooks run `axl guard pre-commit` and `axl guard pre-push`, which you can also run by
 hand. They always exit 0.
 
+During a real push to a known GitHub remote, the pre-push guard also sends a short-lived,
+authenticated intent for each non-deletion branch update with a full local SHA. Axle accepts
+it only when the session currently holds a task (or active follow-up) linked to that exact
+PR repository and branch. The intent helps attribute a matching webhook that arrives before
+the post-push report; it expires after 30 seconds. If Axle is unavailable or the remote cannot be
+identified, the guard stays fail-open and an ambiguous webhook keeps the normal human pause.
+
 ### Claude Code statusline reader
 
 ```sh

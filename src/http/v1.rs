@@ -77,6 +77,7 @@ pub fn routes() -> Router<AppState> {
         .route("/autonomy", get(autonomy_get))
         .route("/token/revoke", post(revoke_self))
         .route("/reservations/check", post(reservations_check))
+        .route("/push-intent", post(push_intent))
         .route("/worktree/evidence", get(worktree_evidence))
         .route("/delivery/report", post(super::delivery::report))
         .route("/pr/thread/reply", post(pr_thread_reply))
@@ -779,6 +780,161 @@ async fn reservations_check(
         held,
         fixing,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushIntentRequest {
+    pub session_id: SessionId,
+    /// The GitHub host of the remote (`github.com` or a configured Enterprise host).
+    pub host: String,
+    /// The linked PR repository (`owner/name`) targeted by Git.
+    pub repo: String,
+    pub intents: Vec<PushIntent>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushIntent {
+    pub branch: String,
+    pub head: String,
+}
+
+/// Records a short-lived intent from the installed pre-push guard. It is accepted only for a
+/// task currently held by this authenticated session and an exact linked PR repo/branch.
+async fn push_intent(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Json(req): Json<PushIntentRequest>,
+) -> Result<StatusCode, ApiError> {
+    let caller = session_for(&state, token, req.session_id).await?;
+    if req.intents.is_empty()
+        || req.intents.len() > 16
+        || req.intents.iter().any(|intent| {
+            intent.branch.is_empty()
+                || intent.branch.len() > 200
+                || intent.head.len() != 40
+                || !intent.head.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid push intent",
+        ));
+    }
+    let repo = crate::delivery::links::RepoRef::parse(&req.repo)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid push intent repository"))?
+        .to_string();
+    let Some(project) = caller.project else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session has no project for this push intent",
+        ));
+    };
+    let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+    if !req.host.eq_ignore_ascii_case(&host) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "push intent host does not match this server's GitHub host",
+        ));
+    }
+    let now = state.clock.now();
+    // A fleet run's session may hold a delivering task as well as claimed work.
+    let mut tasks = Vec::new();
+    for status in [
+        TaskStatus::Planning,
+        TaskStatus::Claimed,
+        TaskStatus::Delivering,
+    ] {
+        let listed = state
+            .store
+            .list_tasks(&crate::store::TaskFilter {
+                project: Some(project.id),
+                status: Some(status),
+                ..Default::default()
+            })
+            .await
+            .map_err(ApiError::internal)?;
+        tasks.extend(listed.into_iter().filter(|t| {
+            t.owner_session_id == Some(caller.session.id)
+                && t.lease_expires_at.is_some_and(|e| e > now)
+        }));
+    }
+    let mut recorded = false;
+    for task in tasks {
+        let pr = if let Some(pr) = state
+            .store
+            .task_pr(task.id)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            Some(pr)
+        } else {
+            crate::service::delivery::followup::pr_task(&*state.store, &task)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|(_, pr)| pr)
+        };
+        let Some(pr) = pr.filter(|pr| pr.number.is_some() && pr.repo.eq_ignore_ascii_case(&repo))
+        else {
+            continue;
+        };
+        let Some(intent) = req
+            .intents
+            .iter()
+            .find(|intent| pr.head_ref.as_deref() == Some(intent.branch.as_str()))
+        else {
+            continue;
+        };
+        let key = crate::store::PrKey {
+            forge: "github".into(),
+            host: host.clone(),
+            repo_path: pr.repo.to_ascii_lowercase(),
+            number: pr.number.expect("filtered above"),
+        };
+        let expires_at = now + crate::service::delivery::followup::PUSH_INTENT_TTL;
+        let detail = serde_json::json!({
+            "task_id": task.id,
+            "session_id": caller.session.id,
+            "lease_epoch": task.lease_epoch,
+            "branch": intent.branch,
+            "head": intent.head,
+            "at": now.unix_timestamp(),
+            "expires_at": expires_at.unix_timestamp(),
+        });
+        // One mark per (task, session, lease, head): a retried push refreshes its window
+        // instead of adding a row.
+        let intent_head = format!(
+            "intent:{}:{}:{}:{}",
+            task.id, caller.session.id, task.lease_epoch, intent.head
+        );
+        let mark = crate::store::EngineMarkWrite {
+            key: &key,
+            head_sha: &intent_head,
+            rule: crate::service::delivery::followup::PUSH_INTENT_RULE,
+            detail: &detail,
+            now,
+        };
+        if !state
+            .store
+            .put_engine_mark(&mark)
+            .await
+            .map_err(ApiError::internal)?
+        {
+            state
+                .store
+                .update_engine_mark(&mark)
+                .await
+                .map_err(ApiError::internal)?;
+        }
+        recorded = true;
+    }
+    if recorded {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no held task matches the linked PR branch",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------- worktree evidence

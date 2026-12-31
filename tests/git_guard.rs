@@ -928,6 +928,113 @@ fn a_chained_pre_push_hook_still_reads_the_refs() {
 }
 
 #[test]
+fn pre_push_branch_parser_keeps_full_heads_and_skips_deletions() {
+    let refs = format!(
+        "refs/heads/feat/x {} refs/heads/feat/x {}\nrefs/heads/gone {} refs/heads/gone {}\n",
+        "a".repeat(40),
+        "0".repeat(40),
+        "0".repeat(40),
+        "b".repeat(40),
+    );
+    assert_eq!(
+        axle::hook::guard::pushed_branches(&refs),
+        vec!["feat/x".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn pre_push_guard_without_session_credentials_is_warn_only() {
+    let refs = format!(
+        "refs/heads/feat/x {} refs/heads/feat/x {}\n",
+        "a".repeat(40),
+        "0".repeat(40),
+    );
+    let lines = axle::hook::guard::pre_push(
+        Path::new("."),
+        None,
+        &axle::bridge::project::Env::default(),
+        &refs,
+        None,
+    )
+    .await;
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains(axle::hook::guard::PUSH_TAIL), "{lines:?}");
+}
+
+/// The pre-push guard's intent, sent as the follow-up's holder to a GitHub remote, is recorded
+/// for that follow-up's session and lease; a non-GitHub remote sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_push_guard_records_a_push_intent_for_the_followup_holder() {
+    let (state, token, server, mine, other, _db) = live().await;
+    let t = Temp::new();
+    let sub = followup_held(&state, mine, other).await;
+    // `pre_push` runs in this process here, so its harness is this process's parent.
+    // SAFETY: getppid has no preconditions and cannot fail.
+    let parent = unsafe { libc::getppid() } as u32;
+    let session_file = axle::bridge::session_file::path(&t.home(), parent);
+    std::fs::create_dir_all(session_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &session_file,
+        json!({
+            "session_id": other,
+            "project_key": PROJECT,
+            "server_url": server,
+            "harness": "claude-code",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    common::bridge_config(&t.home(), &server);
+    let env = axle::bridge::project::Env::from_pairs([
+        ("AXL_TOKEN", token.as_str()),
+        ("AXL_HOST", "mac"),
+    ]);
+    let head = "d".repeat(40);
+    let refs = format!(
+        "refs/heads/fix-me {head} refs/heads/fix-me {}\n\
+         refs/heads/gone {} refs/heads/gone {}\n",
+        "0".repeat(40),
+        "0".repeat(40),
+        "e".repeat(40),
+    );
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/platform-infra".into(),
+        number: 7,
+    };
+    let intents = || async {
+        state
+            .store
+            .engine_marks(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.rule == axle::service::delivery::followup::PUSH_INTENT_RULE)
+            .collect::<Vec<_>>()
+    };
+
+    axle::hook::guard::pre_push(&t.0, Some(&t.home()), &env, &refs, Some("/tmp/remote.git")).await;
+    assert!(intents().await.is_empty(), "no GitHub remote, no intent");
+
+    axle::hook::guard::pre_push(
+        &t.0,
+        Some(&t.home()),
+        &env,
+        &refs,
+        Some("git@github.com:acme/platform-infra.git"),
+    )
+    .await;
+    let marks = intents().await;
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    let d = &marks[0].detail;
+    assert_eq!(d["task_id"], json!(sub));
+    assert_eq!(d["session_id"], json!(other));
+    assert_eq!(d["branch"], json!("fix-me"));
+    assert_eq!(d["head"], json!(head));
+}
+
+#[test]
 fn push_guard_fails_open_when_axle_is_down() {
     let t = Temp::new();
     let repo = repo(&t);

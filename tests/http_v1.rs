@@ -3165,6 +3165,146 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// `body` for `POST /v1/push-intent`: one update of `branch` to `head`.
+fn intent_body(session: SessionId, branch: &str, head: &str) -> Value {
+    json!({
+        "session_id": session,
+        "host": "github.com",
+        "repo": "acme/platform-infra",
+        "intents": [{"branch": branch, "head": head}]
+    })
+}
+
+#[tokio::test]
+async fn push_intent_is_recorded_only_for_the_holder_of_the_linked_pr_branch() {
+    let app = app().await;
+    let owner_token = app.token().await;
+    let stranger_token = app.token().await;
+    let (session, _) = app
+        .register(&owner_token, "github.com/acme/platform-infra")
+        .await;
+    let task = hold_with_paths(&app, session, "held task", &["src/lib.rs"]).await;
+    let head = "a".repeat(40);
+    // Held but no linked PR yet: nothing to attribute.
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Human,
+            task,
+            "https://github.com/acme/platform-infra/pull/7",
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/platform-infra".into(),
+                number: 7,
+                state: axle::domain::PrState::Open,
+                title: "Change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "b".repeat(40),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+
+    // Another token cannot speak for the session.
+    let (status, _) = app
+        .post(
+            &stranger_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Another branch, a short SHA, another host: refused.
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/y", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", "abc123"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut other_host = intent_body(session, "feat/x", &head);
+    other_host["host"] = json!("ghe.example.com");
+    let (status, _) = app.post(&owner_token, "/v1/push-intent", other_host).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/platform-infra".into(),
+        number: 7,
+    };
+    let intents = |marks: Vec<axle::store::EngineMark>| {
+        marks
+            .into_iter()
+            .filter(|m| m.rule == axle::service::delivery::followup::PUSH_INTENT_RULE)
+            .collect::<Vec<_>>()
+    };
+    assert!(intents(app.state.store.engine_marks(&key).await.unwrap()).is_empty());
+
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A retried push refreshes the same mark rather than adding one.
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let marks = intents(app.state.store.engine_marks(&key).await.unwrap());
+    assert_eq!(marks.len(), 1);
+    let held = app.state.store.get_task(task).await.unwrap().unwrap();
+    let d = &marks[0].detail;
+    assert_eq!(d["task_id"], json!(task));
+    assert_eq!(d["session_id"], json!(session));
+    assert_eq!(d["lease_epoch"], json!(held.lease_epoch));
+    assert_eq!(d["branch"], json!("feat/x"));
+    assert_eq!(d["head"], json!(head));
+    assert_eq!(
+        d["expires_at"].as_i64().unwrap() - d["at"].as_i64().unwrap(),
+        30
+    );
+    // An intent is not a push: the task's pushed head is unchanged.
+    assert!(app.state.store.task_push(task).await.unwrap().is_none());
+}
+
 // ---------------------------------------------------------------- session handoff
 
 /// Requests a handoff of `session` (the owner's button) and returns its id.

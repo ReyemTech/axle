@@ -489,7 +489,11 @@ async fn work(
                     }
                     if let Fact::Push(push) = fact {
                         crate::service::delivery::followup::pause_after_external_user_push(
-                            &*t.store, repo, push, now,
+                            &*t.store,
+                            repo,
+                            push,
+                            received_at,
+                            now,
                         )
                         .await?;
                     }
