@@ -281,7 +281,13 @@ pub async fn subscribe(
         Some(s) => {
             let same = s.revision == revision && s.path == path && s.reference == reference;
             let seen = same.then_some(s.seen_commit).flatten();
-            (s.id, widen(s.applies_to, applies_to), seen)
+            // A guarded put widens against the live row in SQL; widening with the snapshot
+            // here would restore what a `--replace` meanwhile narrowed.
+            let applies_to = match guard {
+                Some(_) => applies_to,
+                None => widen(s.applies_to, applies_to),
+            };
+            (s.id, applies_to, seen)
         }
         None => (Uuid::now_v7(), applies_to, None),
     };
@@ -1079,7 +1085,8 @@ pub async fn refresh(
     let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
     let (reference, path) = (s.reference.clone(), s.path.clone());
     let mode = parse_word(&s.mode).unwrap_or(Mode::Auto);
-    let (applies_to, poll) = (s.applies_to.clone(), s.policy == "auto");
+    // Adds no project: the save keeps where the live row applies.
+    let (applies_to, poll) = (serde_json::json!([]), s.policy == "auto");
     resave(
         store, transport, s, &reference, &path, mode, applies_to, poll, now,
     )
