@@ -1,0 +1,9 @@
+[[spec]]
+name = "codex-bridge-uses-account-marker"
+run = "cargo nextest run -E 'test(/^adapter_codex::.*account_marker/)'"
+expect = "fail"
+
+[[spec]]
+name = "codex-launch-sets-account-env"
+run = "cargo nextest run -E 'test(/^cli_accounts::codex_launch_sets/)'"
+expect = "fail"
