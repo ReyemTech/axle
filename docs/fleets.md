@@ -95,13 +95,13 @@ fails the run. The node's sign-in check, and so `needs_login`, is the one of the
 next run uses. A run on a vault API key keeps the key and uses no account. Docker and
 Kubernetes runs have no accounts.
 
-With named accounts, the node's heartbeat and claims name the account the next run would
-start on, as an opaque reference (a hash, never the account's name or login). The
+With named accounts, a `local` node's heartbeat and claims name the account the next run
+would start on, as an opaque reference (a hash, never the account's name or login). The
 subscription gate (below) then judges that account's own readings: a newer reading of
 another account on the node neither holds nor releases it, and no fresh reading of it does
 not hold. When the selection changes (a pin, a new default, auto-switch moving off a spent
 account) the next heartbeat carries it. A node without named accounts, or one running an
-older `axl`, names no account: its harness readings gate it while only one account has a
+older `axl`, or any recipe, Docker or Kubernetes node, names no account: its harness readings gate it while only one account has a
 fresh reading, and with several it is not held. A run on a vault API key is never held by
 subscription readings, and **Run on fleet** runs are never held.
 
@@ -109,7 +109,8 @@ A recipe whose target is another machine runs the harness there, so that machine
 own sign-in for the harness, or a vault API key bound for the run. Accounts and their
 sign-ins live on the node's own machine and do not travel with the run: an `account` pin
 names an account the target does not have, and the run fails. Leave the harness unpinned on
-such a node.
+such a node. Its offer names no account, since the target picks one: the target's readings
+gate the node while they come from one account.
 
 ## What a run does on the node
 

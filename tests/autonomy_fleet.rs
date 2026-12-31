@@ -669,6 +669,17 @@ store_matrix!(
 );
 
 store_matrix!(
+    a_recipe_targets_default_reading_holds_its_account_less_offer,
+    |store: Arc<dyn Store>| async move {
+        // A recipe node names no account (its target picks one); the target, without
+        // named accounts, reports under `default`, and that reading gates the node.
+        let readings = [("macmini.f1", "default", 100.0, 0)];
+        let got = account_gate(store, None, false, &readings).await;
+        assert_eq!(got, (false, false));
+    }
+);
+
+store_matrix!(
     a_legacy_offer_with_several_accounts_fails_open,
     |store: Arc<dyn Store>| async move {
         let readings = [("macmini", "one", 100.0, 1), ("macmini.f1", "two", 10.0, 0)];

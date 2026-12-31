@@ -110,8 +110,13 @@ pub fn run_account(
 /// The limits reference (`accounts::Running::account_ref`) of the account a local run of
 /// `harness` would launch on now, as [`run_account`] picks it. Opaque: a hash, never the
 /// account's name or identity. `None` without named accounts, where readings keep their
-/// legacy refs, for a harness without accounts, or when the pin is unknown.
+/// legacy refs, for a harness without accounts, or when the pin is unknown. Only a `local`
+/// executor runs on this machine's accounts: a recipe's `exec-run` picks its account on the
+/// target, and Docker and Kubernetes runs have none, so their offers name no account.
 pub fn selected_account_ref(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<String> {
+    if cfg.executor() != super::config::LOCAL {
+        return None;
+    }
     let h = match harness {
         "claude-code" => accounts::Harness::Claude,
         "codex" => accounts::Harness::Codex,
@@ -533,6 +538,18 @@ mod tests {
         // A pin is never switched.
         cfg.harness.get_mut("claude-code").unwrap().account = Some("work".into());
         check(&cfg, "work");
+        // A recipe runs on the target's accounts, not this machine's: no account, even
+        // with a local default.
+        cfg.harness.get_mut("claude-code").unwrap().account = None;
+        cfg.recipe.insert(
+            "ssh".into(),
+            super::super::config::RecipeConfig {
+                start: "x".into(),
+                ..Default::default()
+            },
+        );
+        cfg.executor = Some("ssh".into());
+        assert_eq!(selected_account_ref(h, &cfg, "claude-code"), None);
     }
 
     fn claim(harness: &str) -> wire::ClaimedRun {

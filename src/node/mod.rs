@@ -139,11 +139,8 @@ impl Daemon {
                     o.login = "needs_login".into();
                 }
                 // The account a local run picks can change between probes (settings,
-                // auto-switch), so every heartbeat and claim reads it again. Docker and
-                // Kubernetes runs have no accounts.
-                if !matches!(self.cfg.executor(), config::DOCKER | config::K8S) {
-                    o.account_ref = harness::selected_account_ref(&self.home, &self.cfg, &o.name);
-                }
+                // auto-switch), so every heartbeat and claim reads it again.
+                o.account_ref = harness::selected_account_ref(&self.home, &self.cfg, &o.name);
                 o
             })
             .collect()
