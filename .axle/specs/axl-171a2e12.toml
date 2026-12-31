@@ -4,7 +4,6 @@ name = "dir-not-high-by-basename-glob"
 # when: plan auto-approve evaluates the plan
 # then: the plan is eligible; a basename-only glob does not count against a directory
 run = "cargo nextest run -E 'test(/directories_meet_high_globs_by_prefix_or_segment/)'"
-expect = "fail"
 
 [[spec]]
 name = "dir-high-by-prefix-or-segment"
@@ -12,7 +11,6 @@ name = "dir-high-by-prefix-or-segment"
 # when: src/**, src/auth/**, config/.env.d/** or src/secret_store.rs is declared
 # then: each fails path_high (anchored prefix overlap, or a segment matches the glob's name)
 run = "cargo nextest run -E 'test(/directories_meet_high_globs_by_prefix_or_segment/)'"
-expect = "fail"
 
 [[spec]]
 name = "forbidden-and-store-gates-hold"
@@ -20,4 +18,3 @@ name = "forbidden-and-store-gates-hold"
 # when: plan auto-approve evaluates or the plan is submitted
 # then: setting/migration and path_high still keep the plan manual
 run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/broad_declarations_never_reach|plan_auto_gates_dotted_directories|literal_files_match_high_globs_exactly/)'"
-expect = "fail"

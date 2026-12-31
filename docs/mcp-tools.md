@@ -1452,7 +1452,7 @@ against every gate itself, never the planner's word:
 | Size | XS or S. |
 | No decision | No explicit or inferred `options`. |
 | No open question | No open mail to the owner on the task that asks something (quick replies, a `?` or decision wording), read or not. |
-| Declared scope | At least one declared path, each covered by an explicit `low` glob of `delivery.auto_merge_tiers` or by `work.plan_low`. An unmatched path counts when the tiers' default is `low`, a `high` match always wins (a literal file name must match the glob; a directory or wildcard path loses if it may overlap it), and a glob Axle cannot prove contained stays manual. |
+| Declared scope | At least one declared path, each covered by an explicit `low` glob of `delivery.auto_merge_tiers` or by `work.plan_low`. An unmatched path counts when the tiers' default is `low`, a `high` match always wins (a literal file name must match the glob; a directory or wildcard path loses to a glob with a fixed prefix it may overlap, such as `src/http/**` against `src/**`, or whose name one of its own segments matches, such as `**/auth*/**` against `src/auth/**`; a name-only glob like `**/*secret*` alone does not refuse a directory, since auto-merge checks each changed file), and a glob Axle cannot prove contained stays manual. |
 | No schema or settings step | No declared path that can touch `migrations/**` or `src/settings.rs`. Only declared paths decide; plan wording does not. |
 
 `auto` reports the outcome: `off` (the setting is off), `manual` (with

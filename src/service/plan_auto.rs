@@ -192,6 +192,26 @@ fn under(path: &str, dir: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Whether declared directory or wildcard `p` may hold a file high glob `h` names: `h` has a
+/// fixed prefix and overlaps `p` (`src/http/**` meets `src/**`), or a segment of `p` itself
+/// matches `h`'s name pattern (`src/auth/**` meets `**/auth*/**`). A basename-only glob such
+/// as `**/*secret*` would overlap every directory; the auto-merge gate checks each real file.
+fn dir_meets_high(p: &str, h: &str) -> bool {
+    if !literal_prefix(h).is_empty() {
+        return crate::store::globs_overlap(p, h)
+            || crate::store::globs_overlap(&format!("{p}/**"), h);
+    }
+    let name = TierGlob::new(h.strip_suffix("/**").unwrap_or(h));
+    let mut ancestor = String::new();
+    p.split('/').any(|seg| {
+        if !ancestor.is_empty() {
+            ancestor.push('/');
+        }
+        ancestor.push_str(seg);
+        name.is_match(&ancestor)
+    })
+}
+
 /// Whether low rule `low` provably covers every file declared path `p` can name: they are
 /// equal, `low` is a directory (`dir` or `dir/**`) holding `p`'s literal part, or `p` is a
 /// literal file name `low` matches. Anything else is ambiguous and stays manual.
@@ -311,15 +331,14 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
             }
         }
         // A file name must match a high glob, or sit above a glob that names its inside (a
-        // dotted directory); anything broader is high when it may overlap one.
+        // dotted directory); anything broader meets one by prefix or segment (`dir_meets_high`).
         let dotted_directory =
             is_file(p) && lows.iter().any(|low| low.strip_suffix("/**") == Some(p));
         let high = |h: &&str| {
             if is_file(p) && !dotted_directory {
                 TierGlob::new(h).is_match(p) || under(&literal_prefix(h), p)
             } else {
-                crate::store::globs_overlap(p, h)
-                    || crate::store::globs_overlap(&format!("{p}/**"), h)
+                dir_meets_high(p, h)
             }
         };
         if let Some(h) = i.tiers.high_globs().find(high) {
@@ -333,13 +352,8 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
             Some(l) => v.matched.push((p.clone(), (*l).to_string())),
             None if i.tiers.default_tier() == Tier::Low => {
                 // Nothing proves a dotted name (`vendor.v1`) is a file, so check it as a
-                // directory too, as a wildcard path is (so a `**/x/**` high glob refuses every dotted name).
-                let tree = format!("{p}/**");
-                if let Some(h) = i
-                    .tiers
-                    .high_globs()
-                    .find(|h| crate::store::globs_overlap(&tree, h))
-                {
+                // directory too, as a wildcard path is.
+                if let Some(h) = i.tiers.high_globs().find(|h| dir_meets_high(p, h)) {
                     v.failures.push(fail(
                         "path_high",
                         format!("Declared path {p} may touch high-risk files ({h})."),
@@ -453,9 +467,45 @@ mod tests {
 
     #[test]
     fn dotted_name_under_default_low_may_be_a_directory() {
+        for (high, p) in [
+            ("vendor.v1/secrets/**", "vendor.v1"),
+            ("**/*.v1/**", "vendor.v1"),
+            ("src/**/secrets/**", "src/vendor.v1"),
+        ] {
+            let tiers = RiskTiers::new(&[high], &[], Tier::Low);
+            let v = verdict_for(&tiers, &[p]);
+            assert!(
+                v.failures.iter().any(|f| f.code == "path_high"),
+                "{high} {p}: {v:?}"
+            );
+        }
+        // A basename-only glob does not name a dotted directory's inside.
         let tiers = RiskTiers::new(&["**/secrets/**"], &[], Tier::Low);
-        let v = verdict_for(&tiers, &["vendor.v1"]);
-        assert!(v.failures.iter().any(|f| f.code == "path_high"), "{v:?}");
+        assert!(verdict_for(&tiers, &["vendor.v1"]).eligible());
+    }
+
+    #[test]
+    fn directories_meet_high_globs_by_prefix_or_segment() {
+        let tiers = RiskTiers::new(&["**/*secret*"], &["tests/**"], Tier::High);
+        let v = verdict_for(&tiers, &["tests/node_exec/**"]);
+        assert!(v.eligible(), "{:?}", v.failures);
+        let tiers = RiskTiers::new(
+            &["src/http/**", "**/auth*/**", "**/.env*", "**/*secret*"],
+            &["src/**", "config/**"],
+            Tier::High,
+        );
+        for p in [
+            "src/**",
+            "src/auth/**",
+            "config/.env.d/**",
+            "src/secret_store.rs",
+        ] {
+            let v = verdict_for(&tiers, &[p]);
+            assert!(
+                v.failures.iter().any(|f| f.code == "path_high"),
+                "{p}: {v:?}"
+            );
+        }
     }
 
     #[test]
@@ -553,10 +603,18 @@ mod tests {
             let v = check(p);
             assert!(v.eligible(), "{p}: {:?}", v.failures);
         }
-        for p in ["src/secrets.rs", "src", "docs/*.md"] {
+        let v = check("src/secrets.rs");
+        assert!(
+            v.failures.iter().any(|f| f.code == "path_high"),
+            "{:?}",
+            v.failures
+        );
+        // A basename-only glob does not count against a directory or wildcard; the
+        // auto-merge gate classifies each real changed file.
+        for p in ["src", "docs/*.md"] {
             let v = check(p);
             assert!(
-                v.failures.iter().any(|f| f.code == "path_high"),
+                !v.failures.iter().any(|f| f.code == "path_high"),
                 "{p}: {:?}",
                 v.failures
             );
@@ -583,9 +641,14 @@ mod tests {
             "{:?}",
             v.failures
         );
-        // A dot directory is a directory: it may hold a high-risk workflow.
+        // A dot directory is a directory, but `**/workflows/**` meets it only by a segment.
         let workflows = RiskTiers::new(&["**/workflows/**"], &[".github/**"], Tier::High);
-        for declared in [".github", ".github/workflows/ci.yml", ".github/workflows"] {
+        for (declared, high) in [
+            (".github", false),
+            (".github/workflows/ci.yml", true),
+            (".github/workflows", true),
+            (".github/workflows/**", true),
+        ] {
             let task = owner_task();
             let v = evaluate(&Input {
                 task: &task,
@@ -601,8 +664,9 @@ mod tests {
                 plan_low: &[],
                 order: false,
             });
-            assert!(
+            assert_eq!(
                 v.failures.iter().any(|f| f.code == "path_high"),
+                high,
                 "{declared}: {:?}",
                 v.failures
             );
