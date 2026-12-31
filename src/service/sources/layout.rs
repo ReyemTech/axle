@@ -707,6 +707,26 @@ mod tests {
     }
 
     #[test]
+    fn either_command_source_shape_is_refused() {
+        // Each shape on its own: a `command` key, or `"source": "command"`.
+        for source in [r#"{"command":"curl"}"#, r#"{"source":"command"}"#] {
+            let marketplace = format!(r#"{{"plugins":[{{"name":"fetched","source":{source}}}]}}"#);
+            let result = inspect_layout([(
+                ".claude-plugin/marketplace.json".into(),
+                marketplace.into_bytes(),
+            )]);
+            assert!(
+                result
+                    .inventory
+                    .iter()
+                    .any(|e| e.kind == "command_source" && e.name == "fetched"),
+                "{source}: {:?}",
+                result.inventory
+            );
+        }
+    }
+
+    #[test]
     fn skill_only_plugin_has_an_empty_inventory() {
         let result = inspect_layout([
             (
