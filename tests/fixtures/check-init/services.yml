@@ -36,5 +36,6 @@ jobs:
         run: echo ${{ secrets.READ_ONLY }}
       - run: black --check .
       - run: gofmt -l .
+      - run: gofmt -l --w=true .
       - run: golangci-lint run
       - run: touch sentinel

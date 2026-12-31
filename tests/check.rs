@@ -1292,3 +1292,64 @@ fn init_from_ci_escapes_source_labels_in_comments() {
         "{draft}"
     );
 }
+
+#[test]
+fn init_from_ci_gofmt_rules_block_formatting_differences() {
+    let repo = repo();
+    let dir = &repo.0;
+    workflow(
+        dir,
+        "go.yml",
+        r#"on: push
+jobs:
+  format:
+    steps:
+      - run: gofmt -l 'to format.go'
+      - run: gofmt -d 'to format.go'
+"#,
+    );
+    let out = import_ci(dir, &["--write"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    fake_bin(
+        &dir.join("bin"),
+        "gofmt",
+        r#"#!/bin/sh
+case "$1" in -l|-d) ;; *) exit 2 ;; esac
+[ "$#" = 2 ] && [ "$2" = "to format.go" ] || exit 2
+case "$(cat "$2")" in
+    unformatted) printf 'needs formatting: %s\n' "$2" ;;
+    diff_error) printf 'needs formatting: %s\n' "$2"; exit 1 ;;
+    formatted) exit 0 ;;
+    *) exit 2 ;;
+esac
+"#,
+    );
+    let source = dir.join("to format.go");
+
+    // Older gofmt exits successfully while printing differences. Newer -d may fail.
+    for contents in ["unformatted", "diff_error"] {
+        std::fs::write(&source, contents).unwrap();
+        let out = axl_with_path(dir, &["--no-report", "--json"], &dir.join("bin"));
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let rules = json["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 2, "{json}");
+        for rule in rules {
+            assert_eq!(rule["status"], "block");
+            assert_eq!(rule["output"], "needs formatting: to format.go");
+        }
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), contents);
+    }
+
+    std::fs::write(&source, "formatted").unwrap();
+    let out = axl_with_path(dir, &["--no-report"], &dir.join("bin"));
+    assert!(out.status.success(), "{out:?}");
+
+    std::fs::write(&source, "invalid").unwrap();
+    let out = axl_with_path(dir, &["--no-report", "--json"], &dir.join("bin"));
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for rule in json["rules"].as_array().unwrap() {
+        assert_eq!(rule["exit_code"], 2, "{rule}");
+    }
+}

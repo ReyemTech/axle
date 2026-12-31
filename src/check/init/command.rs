@@ -22,14 +22,13 @@ pub(super) fn classify(
     let mut words = words(text).ok_or("unsupported shell syntax")?;
     let args: Vec<_> = words.iter().map(|word| word.value.as_str()).collect();
     let tool = local_tool(&args);
+    let is_gofmt = args.starts_with(&["gofmt"]);
     if is_test(&args) || is_test(tool) {
         return Err("test suite");
     }
     if args.iter().any(|arg| {
-        matches!(
-            arg.split('=').next().unwrap_or(arg),
-            "--fix" | "--write" | "--in-place" | "-w"
-        )
+        let flag = arg.split('=').next().unwrap_or(arg);
+        matches!(flag, "--fix" | "--write" | "--in-place" | "-w") || (is_gofmt && flag == "--w")
     }) {
         return Err("formatter or linter writes files");
     }
@@ -42,7 +41,11 @@ pub(super) fn classify(
         {
             60
         }
-        ["gofmt", rest @ ..] if rest.iter().any(|flag| matches!(*flag, "-l" | "-d")) => 60,
+        ["gofmt", rest @ ..]
+            if is_gofmt && rest.iter().any(|flag| matches!(*flag, "-l" | "-d")) =>
+        {
+            60
+        }
         ["golangci-lint", "run", ..] | ["mypy" | "eslint", ..] => 180,
         ["helm", "lint", ..]
         | [
@@ -103,6 +106,18 @@ pub(super) fn classify(
         .map(|word| word.raw)
         .collect::<Vec<_>>()
         .join(" ");
+    let command = if is_gofmt {
+        // Listing and older diff modes succeed even when files need formatting.
+        // Keep their output and propagate errors, including newer diff exit codes.
+        format!(
+            "{{ output=$({command}); status=$?; \
+             [ -z \"$output\" ] || printf '%s\\n' \"$output\"; \
+             [ \"$status\" -eq 0 ] || exit \"$status\"; \
+             [ -z \"$output\" ]; }}"
+        )
+    } else {
+        command
+    };
     Ok(Candidate { command, timeout })
 }
 

@@ -33,7 +33,8 @@ their destination. A later `axl check` runs the live rules with your local permi
 
 The importer recognizes single-command formatting checks, linters, static analyzers and
 direct repository scripts. It assigns local timeouts and drops Cargo's `--locked` flag
-when the same command does not already appear in the live local rules. It takes positive
+when the same command does not already appear in the live local rules. Imported `gofmt -l`
+and `gofmt -d` rules block when the formatter lists files or prints a diff. Axle takes positive
 `push` and `pull_request` path filters together. If either event has no path filter, the
 rule applies to every change. Check wildcard behavior when reviewing the draft because
 Axle evaluates the copied filters with globset syntax.
