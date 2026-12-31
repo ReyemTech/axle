@@ -78,6 +78,7 @@ fn run_refresh(home: &TempHome, exe: PathBuf, dry_run: bool) -> (RefreshReport, 
             prompt: &NoPrompt,
             out: &mut out,
             service: &no_service,
+            reviewer_service: None,
             login_hooks: hooks(),
             now: datetime!(2026-12-05 10:00:00 UTC),
         };
@@ -133,6 +134,7 @@ async fn install_codex(home: &TempHome, exe: PathBuf) {
         prompt: &NoPrompt,
         out: &mut out,
         service: &no_service,
+        reviewer_service: None,
         login_hooks: hooks(),
         now: datetime!(2026-12-05 09:00:00 UTC),
     };

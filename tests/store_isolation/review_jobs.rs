@@ -34,6 +34,8 @@ pg_scope_matrix!(
         let worker = ReviewClaimer {
             token: TokenId::new(),
             agent: None,
+            reviewer: None,
+            skip: &[],
         };
         assert!(
             w.b.claim_review_job(worker, T0, Duration::minutes(10))

@@ -3207,7 +3207,7 @@ impl Store for PausingStore {
 
     async fn claim_review_job(
         &self,
-        claimer: ReviewClaimer,
+        claimer: ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>> {
@@ -3226,6 +3226,16 @@ impl Store for PausingStore {
         self.inner
             .renew_review_job(id, lease_token, now, lease_for)
             .await
+    }
+
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.before("release_review_job").await;
+        self.inner.release_review_job(id, lease_token, now).await
     }
 
     async fn finish_review_job(

@@ -115,10 +115,12 @@ fn job<'a>(task: &Task, number: i64, head: &'a str, at: OffsetDateTime) -> NewRe
 }
 
 /// A reviewer worker over `/v1`: a token of its own and no agent.
-async fn worker(store: &dyn Store) -> ReviewClaimer {
+async fn worker(store: &dyn Store) -> ReviewClaimer<'static> {
     ReviewClaimer {
         token: common::token(store).await,
         agent: None,
+        reviewer: None,
+        skip: &[],
     }
 }
 
@@ -223,6 +225,8 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let own = ReviewClaimer {
         token: author.session.token_id,
         agent: Some(author.agent.id),
+        reviewer: None,
+        skip: &[],
     };
     assert!(
         store
@@ -235,6 +239,8 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let own_fresh = ReviewClaimer {
         token: fresh,
         agent: Some(author.agent.id),
+        reviewer: None,
+        skip: &[],
     };
     assert!(
         store
@@ -248,6 +254,8 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let bare = ReviewClaimer {
         token: author.session.token_id,
         agent: None,
+        reviewer: None,
+        skip: &[],
     };
     assert!(
         store
@@ -262,6 +270,8 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let shared = ReviewClaimer {
         token: author.session.token_id,
         agent: Some(neighbour.agent.id),
+        reviewer: None,
+        skip: &[],
     };
     assert!(
         store
@@ -280,6 +290,8 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
     let other = ReviewClaimer {
         token: reviewer.session.token_id,
         agent: Some(reviewer.agent.id),
+        reviewer: None,
+        skip: &[],
     };
     let got = store
         .claim_review_job(other, T0, LEASE)
@@ -316,6 +328,152 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         .unwrap()
         .unwrap();
     assert_eq!(got.id, anyone.id);
+});
+
+store_matrix!(
+    claim_filters_by_reviewer_and_skips_tried_jobs,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store.clone());
+        let author = env.session("author", "codex", None).await;
+        let task = env.claimed(&author).await;
+        let codex = env.enqueue(&task, 7, "codex-head", T0).await;
+        let mut claude_job = job(&task, 8, "claude-head", T0);
+        claude_job.reviewer = ReviewerKind::Claude;
+        let claude = store.enqueue_review_job(&claude_job).await.unwrap();
+        let token = common::token(&*store).await;
+
+        let filtered = store
+            .claim_review_job(
+                ReviewClaimer {
+                    token,
+                    agent: None,
+                    reviewer: Some(ReviewerKind::Claude),
+                    skip: &[],
+                },
+                T0,
+                LEASE,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(filtered.id, claude.id);
+
+        // A skipped job is not handed out, even when it is the oldest left.
+        let skipping = ReviewClaimer {
+            token,
+            agent: None,
+            reviewer: None,
+            skip: &[codex.id],
+        };
+        assert!(
+            store
+                .claim_review_job(skipping, T0, LEASE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let omitted = store
+            .claim_review_job(
+                ReviewClaimer {
+                    token,
+                    agent: None,
+                    reviewer: None,
+                    skip: &[],
+                },
+                T0,
+                LEASE,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(omitted.id, codex.id);
+    }
+);
+
+store_matrix!(release_returns_a_live_lease_to_the_queue, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store.clone());
+    let author = env.session("laptop", "claude-code", None).await;
+    let task = env.claimed(&author).await;
+    let queued = env.enqueue(&task, 7, "head1", T0).await;
+    let a = worker(&*store).await;
+    let b = worker(&*store).await;
+    let held = store.claim_review_job(a, T0, LEASE).await.unwrap().unwrap();
+    let lease = held.lease_token.unwrap();
+    let t1 = T0 + Duration::minutes(1);
+
+    // Only under its lease token.
+    assert!(
+        !store
+            .release_review_job(queued.id, Uuid::now_v7(), t1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .release_review_job(queued.id, lease, t1)
+            .await
+            .unwrap()
+    );
+    let released = store.review_job(queued.id).await.unwrap().unwrap();
+    assert_eq!(released.state, ReviewJobState::Queued);
+    assert_eq!(released.lease_token, None);
+    assert_eq!(released.lease_until, None);
+    assert_eq!(released.attempts, 0, "a release gives the attempt back");
+    assert_eq!(released.updated_at, t1);
+    // Once: the lease is gone, so a renewal or second release fails.
+    assert!(
+        !store
+            .release_review_job(queued.id, lease, t1)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .renew_review_job(queued.id, lease, t1, LEASE)
+            .await
+            .unwrap()
+    );
+
+    // Claimable again at once, by another worker.
+    let again = store.claim_review_job(b, t1, LEASE).await.unwrap().unwrap();
+    assert_eq!(again.id, queued.id);
+    assert_eq!(again.attempts, 1);
+    assert_eq!(again.lease_holder, Some(b.token));
+
+    // A lapsed lease cannot be released.
+    let lapsed = t1 + LEASE + Duration::seconds(1);
+    assert!(
+        !store
+            .release_review_job(queued.id, again.lease_token.unwrap(), lapsed)
+            .await
+            .unwrap()
+    );
+    // A finished job neither.
+    let mine = store
+        .claim_review_job(a, lapsed, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    let mine_lease = mine.lease_token.unwrap();
+    assert!(
+        store
+            .finish_review_job(mine.id, mine_lease, ReviewJobEnd::Done, lapsed)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .release_review_job(mine.id, mine_lease, lapsed)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.review_job(mine.id).await.unwrap().unwrap().state,
+        ReviewJobState::Done
+    );
 });
 
 store_matrix!(

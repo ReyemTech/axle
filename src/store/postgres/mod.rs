@@ -1005,7 +1005,7 @@ impl Store for PostgresStore {
 
     async fn claim_review_job(
         &self,
-        claimer: super::ReviewClaimer,
+        claimer: super::ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<super::ReviewJob>> {
@@ -1020,6 +1020,15 @@ impl Store for PostgresStore {
         lease_for: Duration,
     ) -> StoreResult<bool> {
         PostgresStore::renew_review_job(self, id, lease_token, now, lease_for).await
+    }
+
+    async fn release_review_job(
+        &self,
+        id: Uuid,
+        lease_token: Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        PostgresStore::release_review_job(self, id, lease_token, now).await
     }
 
     async fn finish_review_job(

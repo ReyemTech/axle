@@ -135,6 +135,8 @@ impl Prompt for Answers {
 #[derive(Clone, Default)]
 struct FakeService {
     calls: Arc<Mutex<Vec<String>>>,
+    /// What `axl uninstall` did to the reviewer worker's unit (installed, stopped).
+    reviewer_calls: Arc<Mutex<Vec<String>>>,
     running: Arc<Mutex<bool>>,
     /// Serve a stand-in whose `/readyz` works and `/v1/whoami` answers 500.
     whoami_fails: bool,
@@ -306,6 +308,7 @@ async fn run_exe_with_path(
             prompt,
             out: &mut out,
             service: &factory,
+            reviewer_service: None,
             login_hooks,
             now,
         };
@@ -1696,6 +1699,14 @@ async fn run_uninstall(
     let svc = service.clone();
     let factory =
         move || -> Result<Box<dyn ServiceControl>, NoServiceManager> { Ok(Box::new(svc.clone())) };
+    let reviewer = FakeService {
+        calls: service.reviewer_calls.clone(),
+        stopped: true,
+        ..FakeService::default()
+    };
+    let reviewer_factory = move || -> Result<Box<dyn ServiceControl>, NoServiceManager> {
+        Ok(Box::new(reviewer.clone()))
+    };
     let result = {
         let mut env = InstallEnv {
             home: home.path().to_path_buf(),
@@ -1705,6 +1716,7 @@ async fn run_uninstall(
             prompt: &NoPrompt,
             out: &mut out,
             service: &factory,
+            reviewer_service: Some(&reviewer_factory),
             login_hooks: hooks(),
             now,
         };
@@ -1868,6 +1880,34 @@ async fn uninstall_ignores_unrecorded_user_edits() {
 }
 
 #[tokio::test]
+async fn uninstall_removes_the_reviewer_worker() {
+    let srv = server().await;
+    let home = full_home(&srv).await;
+    let service = FakeService::default();
+
+    // Only some harnesses: the reviewer worker stays.
+    let (result, _) = run_uninstall(
+        &home,
+        UninstallArgs {
+            harness: vec![Harness::Codex],
+            ..uninstall_args()
+        },
+        &service,
+        T2,
+    )
+    .await;
+    result.unwrap();
+    assert!(service.reviewer_calls.lock().unwrap().is_empty());
+
+    // A full uninstall removes it, without touching the server's unit.
+    let (result, out) = run_uninstall(&home, uninstall_args(), &service, T2).await;
+    result.unwrap();
+    assert_eq!(*service.reviewer_calls.lock().unwrap(), ["uninstall"]);
+    assert!(service.calls.lock().unwrap().is_empty(), "{out}");
+    assert!(out.contains("Reviewer worker: removed"), "{out}");
+}
+
+#[tokio::test]
 async fn uninstall_service_keeps_db_without_purge() {
     let srv = server().await;
     let home = full_home(&srv).await;
@@ -1895,6 +1935,8 @@ async fn uninstall_service_keeps_db_without_purge() {
             .unwrap()
             .contains(&"uninstall".to_string())
     );
+    assert_eq!(*service.calls.lock().unwrap(), ["uninstall"]);
+    assert_eq!(*service.reviewer_calls.lock().unwrap(), ["uninstall"]);
     assert!(dir.db_path().exists(), "{out}");
     assert!(out.contains("--purge"), "{out}");
 
@@ -2021,6 +2063,7 @@ async fn run_status(
         prompt: &NoPrompt,
         out: &mut out,
         service: &factory,
+        reviewer_service: None,
         login_hooks: hooks(),
         now: T2,
     };

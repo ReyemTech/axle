@@ -205,6 +205,8 @@ store_matrix!(receipts_come_back_as_marks, |store| async move {
             ReviewClaimer {
                 token: worker,
                 agent: None,
+                reviewer: None,
+                skip: &[],
             },
             T0,
             Duration::minutes(10),
@@ -262,6 +264,8 @@ async fn clean_receipt(store: &Arc<dyn Store>, task: TaskId, number: i64, head: 
             ReviewClaimer {
                 token: worker,
                 agent: None,
+                reviewer: None,
+                skip: &[],
             },
             T0,
             Duration::minutes(10),

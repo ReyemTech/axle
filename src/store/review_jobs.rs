@@ -162,9 +162,14 @@ pub struct ReviewJob {
 /// Who asks for a review job (`Store::claim_review_job`): the bearer token, and the agent of
 /// the calling session when there is one (a reviewer worker over `/v1` has none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReviewClaimer {
+pub struct ReviewClaimer<'a> {
     pub token: TokenId,
     pub agent: Option<AgentId>,
+    /// Only jobs that ask for this reviewer; `None` takes any.
+    pub reviewer: Option<ReviewerKind>,
+    /// Jobs never to hand out (ones this worker already tried), so a job it cannot run
+    /// does not come back to it ahead of the rest of the queue.
+    pub skip: &'a [Uuid],
 }
 
 /// A receipt to record (`Store::insert_review_receipt`). Head, base, task, reviewer and

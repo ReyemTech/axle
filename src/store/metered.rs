@@ -3937,7 +3937,7 @@ impl Store for MeteredStore {
 
     async fn claim_review_job(
         &self,
-        claimer: ReviewClaimer,
+        claimer: ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>> {
@@ -3958,6 +3958,19 @@ impl Store for MeteredStore {
         self.timed(
             "renew_review_job",
             self.inner.renew_review_job(id, lease_token, now, lease_for),
+        )
+        .await
+    }
+
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "release_review_job",
+            self.inner.release_review_job(id, lease_token, now),
         )
         .await
     }

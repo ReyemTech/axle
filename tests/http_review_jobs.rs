@@ -1,5 +1,5 @@
-//! `/v1/review-jobs`: a worker claims a queued job, renews it, and posts a receipt only
-//! while it holds the lease and the PR's head is still the job's.
+//! `/v1/review-jobs`: a worker claims a queued job, renews or releases it, and posts a
+//! receipt only while it holds the lease and the PR's head is still the job's.
 
 use crate::common;
 
@@ -239,6 +239,89 @@ async fn a_worker_claims_renews_and_posts_a_receipt() {
     // The lease ended with the receipt: a second one is refused.
     let (status, _) = app.post(&worker, &path, receipt(&lease, json!([]))).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn claim_filters_by_reviewer_and_skip_and_takes_no_body() {
+    let app = app().await;
+    let (task, codex_id) = app.queued().await;
+    let claude_id = app
+        .store
+        .enqueue_review_job(&NewReviewJob {
+            id: Uuid::now_v7(),
+            task_id: task.id,
+            repo: REPO,
+            number: 8,
+            head_sha: HEAD,
+            base_sha: "base",
+            base_ref: "main",
+            reviewer: ReviewerKind::Claude,
+            exclude_agent: None,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let (_, worker) = app.state.auth.create("reviewer").await.unwrap();
+    let claim = "/v1/review-jobs/claim";
+
+    let (status, body) = app.post(&worker, claim, json!({"reviewer":"bard"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = app.post(&worker, claim, json!({"reviewer":"claude"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job"]["id"], json!(claude_id.id));
+    // A skipped job is not handed out.
+    let (status, body) = app
+        .post(&worker, claim, json!({"reviewer":null,"skip":[codex_id]}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job"], Value::Null);
+    // No body at all, as an older worker sends: any job.
+    let res = router(app.state.clone())
+        .oneshot(
+            Request::post(claim)
+                .header(header::AUTHORIZATION, format!("Bearer {worker}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let omitted: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(omitted["job"]["id"], json!(codex_id));
+}
+
+#[tokio::test]
+async fn release_requires_live_holder_and_returns_job_to_queue() {
+    let app = app().await;
+    let (_, id) = app.queued().await;
+    let (_, worker) = app.state.auth.create("reviewer").await.unwrap();
+    let (_, other) = app.state.auth.create("other").await.unwrap();
+    let (_, claim) = app.post(&worker, "/v1/review-jobs/claim", json!({})).await;
+    let lease = claim["job"]["lease_token"].clone();
+    let path = format!("/v1/review-jobs/{id}/release");
+
+    let (status, _) = app.post(&other, &path, json!({"lease_token":lease})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app
+        .post(&worker, &path, json!({"lease_token":Uuid::nil()}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app.post(&worker, &path, json!({"lease_token":lease})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, reclaimed) = app.post(&other, "/v1/review-jobs/claim", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{reclaimed}");
+    assert_eq!(reclaimed["job"]["id"], json!(id));
+
+    app.clock.advance(time::Duration::minutes(11));
+    let (status, _) = app
+        .post(
+            &other,
+            &path,
+            json!({"lease_token": reclaimed["job"]["lease_token"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "expired lease is stale");
 }
 
 #[tokio::test]

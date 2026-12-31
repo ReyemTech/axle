@@ -23,10 +23,22 @@ struct Fake {
 
 type Shared = Arc<Mutex<Fake>>;
 
-async fn claim(State(s): State<Shared>) -> Json<Value> {
+async fn claim(State(s): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
     let mut f = s.lock().unwrap();
-    f.calls.push(("claim".into(), Value::Null));
+    f.calls.push(("claim".into(), body));
     Json(json!({ "job": f.job.take() }))
+}
+
+async fn release(
+    State(s): State<Shared>,
+    UrlPath(id): UrlPath<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    s.lock()
+        .unwrap()
+        .calls
+        .push((format!("release {id}"), body));
+    Json(json!({"released": true}))
 }
 
 async fn renew(
@@ -55,6 +67,7 @@ async fn server(job: Option<Value>) -> (String, Shared) {
     let app = Router::new()
         .route("/v1/review-jobs/claim", post(claim))
         .route("/v1/review-jobs/{id}/renew", post(renew))
+        .route("/v1/review-jobs/{id}/release", post(release))
         .route("/v1/review-jobs/{id}/receipt", post(receipt))
         .with_state(shared.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -226,7 +239,7 @@ async fn once_without_a_job_exits_zero() {
 }
 
 #[tokio::test]
-async fn a_job_without_a_local_checkout_gets_no_receipt() {
+async fn a_job_without_a_local_checkout_is_released() {
     let tmp = tempfile::tempdir().unwrap();
     let (url, shared) = server(Some(json!({
         "id": "0194d000-0000-7000-8000-000000000002", "repo": "acme/elsewhere", "number": 1,
@@ -244,9 +257,16 @@ async fn a_job_without_a_local_checkout_gets_no_receipt() {
     .await;
     assert_eq!(code, 1);
     let calls = shared.lock().unwrap().calls.clone();
-    assert!(
-        calls.iter().all(|(k, _)| k == "claim"),
-        "no receipt: {calls:?}"
+    // Not runnable here: straight back to the queue under its lease, no receipt.
+    assert_eq!(
+        calls,
+        vec![
+            ("claim".to_string(), json!({"reviewer": null, "skip": []})),
+            (
+                "release 0194d000-0000-7000-8000-000000000002".to_string(),
+                json!({"lease_token": "0194d000-0000-7000-8000-0000000000bb"})
+            ),
+        ]
     );
 }
 
@@ -274,9 +294,50 @@ async fn a_job_for_another_reviewer_is_left_alone() {
     .await;
     assert_eq!(code, 1);
     let calls = shared.lock().unwrap().calls.clone();
+    // The claim asks for Claude jobs; a server older than that filter hands this one over
+    // anyway, and it goes back to the queue unreviewed.
+    let kinds: Vec<&str> = calls.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["claim", "release 0194d000-0000-7000-8000-000000000003"],
+        "{calls:?}"
+    );
+    assert_eq!(calls[0].1["reviewer"], "claude");
+    assert!(!bin.join("args").exists(), "claude never ran");
+}
+
+#[tokio::test]
+async fn a_failed_review_is_not_released() {
+    let tmp = tempfile::tempdir().unwrap();
+    let checkout = tmp.path().join("web");
+    let (base_sha, head_sha) = repo(&checkout);
+    let bin = tmp.path().join("bin");
+    common::fake_bin::fake_bin(
+        &bin,
+        "codex",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 9.9.9\"; exit 0; fi\n\
+         echo boom >&2\nexit 1\n",
+    );
+    let (url, shared) = server(Some(json!({
+        "id": "0194d000-0000-7000-8000-000000000005", "repo": "acme/web", "number": 7,
+        "head_sha": head_sha, "base_sha": base_sha, "base_ref": "main",
+        "reviewer": "codex", "lease_token": "0194d000-0000-7000-8000-0000000000ee"
+    })))
+    .await;
+    let code = run(
+        &ReviewerArgs {
+            once: true,
+            repos: vec![checkout.clone()],
+            reviewer: None,
+        },
+        &env(&tmp.path().join("home"), &url, &bin, tmp.path()),
+    )
+    .await;
+    assert_eq!(code, 1);
+    let calls = shared.lock().unwrap().calls.clone();
+    // The attempt counts: the lease lapses instead of the job going straight back.
     assert!(
         calls.iter().all(|(k, _)| k == "claim"),
-        "no receipt: {calls:?}"
+        "no receipt, no release: {calls:?}"
     );
-    assert!(!bin.join("args").exists(), "claude never ran");
 }

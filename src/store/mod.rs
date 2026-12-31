@@ -952,13 +952,14 @@ pub trait Store: Send + Sync {
     async fn review_job(&self, id: uuid::Uuid) -> StoreResult<Option<ReviewJob>>;
     /// Leases the oldest job that is queued, or leased with `lease_until < now`, and that
     /// `claimer` may review: not when its agent is the job's `exclude_agent` (or the agent
-    /// that one was merged into), nor when its token is used by a session of either. One
+    /// that one was merged into), nor when its token is used by a session of either; only
+    /// one asking for `claimer.reviewer` when set, and none in `claimer.skip`. One
     /// guarded statement: of two racing claimers, one gets each job. Sets a new lease token,
     /// `lease_holder` = the claimer's token, `lease_until` = `now + lease_for`, and counts
     /// the attempt. `None` when nothing is claimable.
     async fn claim_review_job(
         &self,
-        claimer: ReviewClaimer,
+        claimer: ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>>;
@@ -970,6 +971,14 @@ pub trait Store: Send + Sync {
         lease_token: uuid::Uuid,
         now: OffsetDateTime,
         lease_for: Duration,
+    ) -> StoreResult<bool>;
+    /// Returns a live lease to the queue without consuming an attempt. `false` when the
+    /// job is no longer leased under `lease_token`.
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
     ) -> StoreResult<bool>;
     /// Ends a job leased under `lease_token` as done or failed. `false` when it is not
     /// leased under that token.

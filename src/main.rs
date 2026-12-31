@@ -2141,6 +2141,7 @@ async fn install_with_flow(
             prompt: axle::cli::prompt::interactive_prompt(),
             out: &mut stdout,
             service: &service,
+            reviewer_service: None,
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };
@@ -2172,6 +2173,7 @@ fn install_refresh(dry_run: bool) -> ExitCode {
             prompt: &axle::cli::TerminalPrompt,
             out: &mut stdout,
             service: &service,
+            reviewer_service: None,
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };
@@ -2272,6 +2274,7 @@ async fn doctor(print_only: bool) -> ExitCode {
             prompt: &axle::cli::TerminalPrompt,
             out: &mut stdout,
             service: &service,
+            reviewer_service: None,
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };
@@ -2308,6 +2311,7 @@ async fn status() -> ExitCode {
             prompt: &axle::cli::TerminalPrompt,
             out: &mut stdout,
             service: &service,
+            reviewer_service: None,
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };
@@ -2385,6 +2389,15 @@ async fn uninstall(args: axle::cli::UninstallArgs) -> ExitCode {
         let service_home = home.clone();
         let service =
             move || axle::daemon::platform(&service_home, Box::new(axle::daemon::SystemRunner));
+        let reviewer_home = home.clone();
+        let reviewer_service = move || {
+            axle::daemon::platform_unit(
+                std::env::consts::OS,
+                &reviewer_home,
+                Box::new(axle::daemon::SystemRunner),
+                axle::daemon::UnitKind::Reviewer,
+            )
+        };
         let mut stdout = std::io::stdout();
         let mut env = axle::cli::InstallEnv {
             home,
@@ -2394,6 +2407,7 @@ async fn uninstall(args: axle::cli::UninstallArgs) -> ExitCode {
             prompt: &axle::cli::TerminalPrompt,
             out: &mut stdout,
             service: &service,
+            reviewer_service: Some(&reviewer_service),
             login_hooks: axle::cli::LoginHooks::default(),
             now: time::OffsetDateTime::now_utc(),
         };

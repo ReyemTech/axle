@@ -379,19 +379,47 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed scopes reply".into()))
     }
 
-    /// `POST /v1/review-jobs/claim`: the oldest review job this token may run, leased to it,
-    /// or `None` when there is none.
-    pub async fn review_job_claim(&self, token: &str) -> Result<Option<ReviewJob>, ClientError> {
+    /// `POST /v1/review-jobs/claim`: the oldest review job this token may run (asking for
+    /// `reviewer` when given, none of `skip`), leased to it, or `None` when there is none.
+    pub async fn review_job_claim(
+        &self,
+        token: &str,
+        reviewer: Option<&str>,
+        skip: &[uuid::Uuid],
+    ) -> Result<Option<ReviewJob>, ClientError> {
         let res = self
             .send(
                 self.client
                     .post(self.url("/v1/review-jobs/claim"))
-                    .bearer_auth(token),
+                    .bearer_auth(token)
+                    .json(&json!({"reviewer": reviewer, "skip": skip})),
             )
             .await?;
         let body = ok_body(res).await?;
         serde_json::from_value(body.get("job").cloned().unwrap_or(Value::Null))
             .map_err(|_| ClientError::Server("malformed review job reply".into()))
+    }
+
+    /// `POST /v1/review-jobs/{id}/release`: returns a held job to the queue at once; `false`
+    /// when the lease is already lost (409).
+    pub async fn review_job_release(
+        &self,
+        token: &str,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+    ) -> Result<bool, ClientError> {
+        let res = self
+            .send(
+                self.client
+                    .post(self.url(&format!("/v1/review-jobs/{id}/release")))
+                    .bearer_auth(token)
+                    .json(&json!({"lease_token": lease_token})),
+            )
+            .await?;
+        if res.status() == StatusCode::CONFLICT {
+            return Ok(false);
+        }
+        ok_body(res).await.map(|_| true)
     }
 
     /// `POST /v1/review-jobs/{id}/renew`: `false` when the lease is lost (409).

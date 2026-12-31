@@ -177,6 +177,7 @@ pub fn refresh_after_upgrade(home: &Path, env: &dyn Fn(&str) -> Option<String>) 
         prompt: &NoPrompt,
         out: &mut out,
         service: &service,
+        reviewer_service: None,
         login_hooks: crate::cli::LoginHooks::default(),
         now: time::OffsetDateTime::now_utc(),
     };

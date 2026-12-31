@@ -981,7 +981,7 @@ impl Store for SqliteStore {
 
     async fn claim_review_job(
         &self,
-        claimer: super::ReviewClaimer,
+        claimer: super::ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: TimeDuration,
     ) -> StoreResult<Option<super::ReviewJob>> {
@@ -996,6 +996,15 @@ impl Store for SqliteStore {
         lease_for: TimeDuration,
     ) -> StoreResult<bool> {
         SqliteStore::renew_review_job(self, id, lease_token, now, lease_for).await
+    }
+
+    async fn release_review_job(
+        &self,
+        id: uuid::Uuid,
+        lease_token: uuid::Uuid,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        SqliteStore::release_review_job(self, id, lease_token, now).await
     }
 
     async fn finish_review_job(

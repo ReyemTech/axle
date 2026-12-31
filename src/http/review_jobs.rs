@@ -1,4 +1,4 @@
-//! `/v1/review-jobs`: the local reviewer worker's claim, renew and receipt
+//! `/v1/review-jobs`: the local reviewer worker's claim, release, renew and receipt
 //! (`service::review_jobs`). Agent tokens only; a worker calls without a session, so the
 //! claim excludes jobs by its token (every session of the author's agent uses it).
 
@@ -17,6 +17,7 @@ use crate::service::review_jobs::{ReceiptRequest, ReviewJobError, ReviewJobServi
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/review-jobs/claim", post(claim))
+        .route("/review-jobs/{id}/release", post(release))
         .route("/review-jobs/{id}/renew", post(renew))
         .route("/review-jobs/{id}/receipt", post(receipt))
 }
@@ -55,13 +56,52 @@ async fn claim(
     State(state): State<AppState>,
     Extension(AuthToken(token)): Extension<AuthToken>,
     Extension(AuthKind(kind)): Extension<AuthKind>,
+    body: Option<Json<ClaimRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     agent_only(kind)?;
+    // No body (an older worker) claims any job.
+    let ClaimRequest { reviewer, skip } = body.map(|Json(b)| b).unwrap_or_default();
+    let reviewer = reviewer
+        .map(|r| {
+            r.parse().map_err(|_| {
+                ApiError::new(StatusCode::BAD_REQUEST, "reviewer must be codex or claude")
+            })
+        })
+        .transpose()?;
     let job = service(&state)
-        .claim(token, None)
+        .claim(token, None, reviewer, &skip)
         .await
         .map_err(api_error)?;
     Ok(Json(json!({ "job": job })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ClaimRequest {
+    reviewer: Option<String>,
+    /// Jobs not to hand out: the ones this worker already tried.
+    #[serde(default)]
+    skip: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseRequest {
+    lease_token: Uuid,
+}
+
+/// `POST /v1/review-jobs/{id}/release`: requeues the job immediately; 409 when the lease is lost.
+async fn release(
+    State(state): State<AppState>,
+    Extension(AuthToken(token)): Extension<AuthToken>,
+    Extension(AuthKind(kind)): Extension<AuthKind>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<ReleaseRequest>,
+) -> Result<Json<Value>, ApiError> {
+    agent_only(kind)?;
+    service(&state)
+        .release(token, id, req.lease_token)
+        .await
+        .map_err(api_error)?;
+    Ok(Json(json!({"released": true})))
 }
 
 #[derive(Debug, Deserialize)]

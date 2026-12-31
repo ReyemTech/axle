@@ -7,9 +7,10 @@
 //! checkout's working tree and branches alone: the worktree is detached, runs no hooks, and is
 //! removed after each job, also when the worker is stopped mid-review.
 //!
-//! A job it cannot run (no checkout of its repository here, a failed or timed-out review)
-//! gets no receipt: its lease lapses and another worker can take it. This worker does not
-//! try the same job again.
+//! The claim asks only for jobs of its `--reviewer` and none it already tried. A job it will
+//! not run (no checkout of its repository here) goes straight back to the queue; one whose
+//! review failed or timed out gets no receipt, and its lease lapses. Either way another
+//! worker can take it, and this worker does not try the same job again.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -189,7 +190,13 @@ async fn turn(
     env: &ReviewerEnv,
     tried: &mut HashSet<Uuid>,
 ) -> Turn {
-    let job = match api.review_job_claim(token).await {
+    // The jobs tried here stay out of the claim, so one this worker cannot run does not
+    // come back to it ahead of the rest of the queue.
+    let skip: Vec<Uuid> = tried.iter().copied().collect();
+    let job = match api
+        .review_job_claim(token, args.reviewer.map(parse_name), &skip)
+        .await
+    {
         Ok(Some(job)) => job,
         Ok(None) => return Turn::NoJob,
         Err(e) => {
@@ -203,12 +210,25 @@ async fn turn(
         job.number,
         &job.head_sha[..job.head_sha.len().min(12)]
     );
-    // Taken again after its lease lapsed: it failed here once; leave it to another worker.
+    // Only from a server older than `skip`: it failed here once; leave it to another worker.
     if !tried.insert(job.id) {
-        eprintln!("axl reviewer: {what}: already tried here; leaving it to another worker");
+        eprintln!(
+            "axl reviewer: {what}: already tried here; {}",
+            release(api, token, &job).await
+        );
         return Turn::NotPosted;
     }
-    match review(api, token, &job, args, env).await {
+    let (reviewer, checkout) = match runnable(&job, args, env) {
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!(
+                "axl reviewer: {what}: not reviewed here: {why}; {}",
+                release(api, token, &job).await
+            );
+            return Turn::NotPosted;
+        }
+    };
+    match review(api, token, &job, reviewer, &checkout, env).await {
         Ok(outcome) => {
             let clean = outcome.get("clean").and_then(Value::as_bool) == Some(true);
             let blocking = outcome.get("blocking").and_then(Value::as_u64).unwrap_or(0);
@@ -222,6 +242,7 @@ async fn turn(
             );
             Turn::Posted
         }
+        // Not released: the attempt counts, so a job that fails every reviewer runs out.
         Err(why) => {
             eprintln!(
                 "axl reviewer: {what}: no receipt: {why}; the lease lapses and another worker \
@@ -232,14 +253,25 @@ async fn turn(
     }
 }
 
-/// Reviews `job` and posts its receipt; the server's outcome, or why not.
-async fn review(
-    api: &Api,
-    token: &str,
+/// Hands a job this worker will not run back to the queue; the log line's end.
+async fn release(api: &Api, token: &str, job: &ReviewJob) -> &'static str {
+    match api.review_job_release(token, job.id, job.lease_token).await {
+        Ok(true) => "returned it to the queue",
+        Ok(false) => "its lease was already lost",
+        Err(e) => {
+            eprintln!("axl reviewer: releasing the job failed: {e}");
+            "the lease lapses and another worker can take the job"
+        }
+    }
+}
+
+/// Whether this worker can review `job`: its reviewer and the local checkout of its
+/// repository, or why not.
+fn runnable(
     job: &ReviewJob,
     args: &ReviewerArgs,
     env: &ReviewerEnv,
-) -> Result<Value, String> {
+) -> Result<(Reviewer, PathBuf), String> {
     let want = RepoRef::parse(&job.repo).ok_or("the job names no owner/name repository")?;
     for sha in [&job.head_sha, &job.base_sha] {
         if !is_sha(sha) {
@@ -251,7 +283,8 @@ async fn review(
         _ => Reviewer::Codex,
     };
     // The receipt is stored under the job's reviewer, so running another one would be
-    // recorded as the wrong kind. The claim has no reviewer filter: leave the job.
+    // recorded as the wrong kind. The claim filters by reviewer; a server older than that
+    // filter can still hand one over.
     if let Some(only) = args.reviewer
         && only != reviewer
     {
@@ -275,8 +308,21 @@ async fn review(
                  `axl scope bind`)"
             )
         })?;
+    Ok((reviewer, checkout))
+}
+
+/// Reviews `job` in a worktree of `checkout` and posts its receipt; the server's outcome,
+/// or why not.
+async fn review(
+    api: &Api,
+    token: &str,
+    job: &ReviewJob,
+    reviewer: Reviewer,
+    checkout: &Path,
+    env: &ReviewerEnv,
+) -> Result<Value, String> {
     let tree = Worktree::add(
-        &checkout,
+        checkout,
         // Per process too: another worker that took this job over after a lapsed lease must
         // never remove this one's worktree.
         &env.scratch
