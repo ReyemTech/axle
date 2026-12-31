@@ -574,8 +574,11 @@ recovery and current stalled work. Review rounds and failing checks show the 10
 with the most rounds or failures; **Show all N** (`?rounds=all`, `?checks=all`)
 lists every one, and **Show top 10** goes back, both keeping the project and
 period. Select a project or all projects and a 7-, 30- or
-90-day period. The stall snapshot uses the current settings, and the refused
-wake count covers the selected period. [Metric definitions](process-metrics.md)
+90-day period. Project-scoped merge metrics attribute a merge to its linked task's
+project when available, and otherwise to its stored project; a project merged into
+the selected project is included under that scope. All-project views keep unassigned
+merges. The stall snapshot uses the current settings, and the refused wake count
+covers the selected period. [Metric definitions](process-metrics.md)
 
 **Guardrail rules** lists each [`axl check`](guardrails.md) rule that blocked or was
 overridden in the period: how many runs it **Blocked** (failed with no reason) and how many
