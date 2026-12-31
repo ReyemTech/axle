@@ -195,6 +195,8 @@ fn job_skip(job: &Value, inherited_credentials: bool) -> Option<&'static str> {
         Some("deployment environment")
     } else if !job["uses"].is_null() {
         Some("reusable workflow action")
+    } else if permits_failure(job) {
+        Some("job uses continue-on-error")
     } else if inherited_credentials
         || ["env", "if", "permissions"]
             .iter()
@@ -204,6 +206,15 @@ fn job_skip(job: &Value, inherited_credentials: bool) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+// A dynamic value might allow failures. Import only the default or an explicit false.
+fn permits_failure(scope: &Value) -> bool {
+    let setting = &scope["continue-on-error"];
+    !setting.is_null()
+        && !setting
+            .as_str()
+            .is_some_and(|literal| literal.eq_ignore_ascii_case("false"))
 }
 
 fn credential_text(s: &str) -> bool {
@@ -271,6 +282,9 @@ fn step_rule(
         } else {
             "setup action or other uses step"
         });
+    }
+    if permits_failure(step) {
+        return Err("step uses continue-on-error");
     }
     if credentials(step) {
         return Err("step needs credentials");

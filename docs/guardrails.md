@@ -41,9 +41,10 @@ Axle evaluates the copied filters with globset syntax.
 
 Comments identify skipped workflow steps and give the reason. They cover test suites,
 service containers, credentials, deployments, matrix jobs, actions (including setup and
-cache), complex shell commands, and unsupported path filters such as `paths-ignore` or
-negation. Importing only reads workflow data and validates the draft with Axle's rules
-parser. It runs no workflow steps and posts no check result.
+cache), jobs and steps that may continue after errors, complex shell commands, and
+unsupported path filters such as `paths-ignore` or negation. Importing only reads workflow
+data and validates the draft with Axle's rules parser. It runs no workflow steps and posts
+no check result.
 
 ## The rules file
 

@@ -1353,3 +1353,40 @@ esac
         assert_eq!(rule["exit_code"], 2, "{rule}");
     }
 }
+
+#[test]
+fn init_from_ci_skips_checks_that_can_continue_on_error() {
+    let repo = repo();
+    workflow(
+        &repo.0,
+        "ci.yml",
+        r#"on: push
+jobs:
+  experimental:
+    continue-on-error: ${{ inputs.experimental }}
+    steps:
+      - run: cargo clippy
+  optional:
+    continue-on-error: true
+    steps:
+      - run: cargo fmt --check
+  required:
+    continue-on-error: false
+    steps:
+      - run: eslint .
+        continue-on-error: true
+      - run: cargo fmt --check
+        continue-on-error: false
+"#,
+    );
+    let out = import_ci(&repo.0, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read_to_string(repo.0.join(DRAFT_RULES)).unwrap();
+    let rules = axle::check::parse(&draft).unwrap();
+    assert_eq!(rules.len(), 1, "{draft}");
+    assert_eq!(
+        rules[0].action,
+        axle::check::Action::Run("cargo fmt --check".into())
+    );
+    assert_eq!(draft.matches("continue-on-error").count(), 3, "{draft}");
+}
