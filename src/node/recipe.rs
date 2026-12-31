@@ -83,70 +83,6 @@ impl Journal {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn older_journals_start_with_no_retry_delay() {
-        let run = Uuid::now_v7();
-        let old = serde_json::json!({
-            "run": run,
-            "executor": "vm",
-            "target": "target-1",
-            "pgid": 123,
-            "script_pgid": null,
-            "script_started": null
-        });
-        let entry: Journal = serde_json::from_value(old).unwrap();
-        assert_eq!(entry.destroy_attempts, 0);
-        assert_eq!(entry.destroy_next_retry_at, None);
-        assert!(entry.destroy_due());
-    }
-
-    #[test]
-    fn journal_scan_only_reads_canonical_matching_run_files() {
-        let root = std::env::temp_dir().join(format!("axl-journal-scan-{}", Uuid::now_v7()));
-        let dir = Journal::dir(&root);
-        std::fs::create_dir_all(&dir).unwrap();
-        let valid = Journal {
-            run: Uuid::now_v7(),
-            executor: "vm".into(),
-            target: Some("target-1".into()),
-            pgid: 1,
-            script_pgid: None,
-            script_started: None,
-            destroy_attempts: 0,
-            destroy_next_retry_at: None,
-        };
-        std::fs::write(
-            Journal::path(&root, valid.run),
-            serde_json::to_vec(&valid).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(dir.join(format!("{}.json.tmp", Uuid::now_v7())), b"{}").unwrap();
-        let other = Uuid::now_v7();
-        let upper = Uuid::now_v7();
-        std::fs::write(
-            dir.join(format!("{}.json", upper.to_string().to_uppercase())),
-            serde_json::to_vec(&Journal {
-                run: upper,
-                ..valid.clone()
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            Journal::path(&root, other),
-            serde_json::to_vec(&valid).unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(journals(&root), vec![valid]);
-        let _ = std::fs::remove_dir_all(root);
-    }
-}
-
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -528,5 +464,69 @@ async fn start(
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_journals_start_with_no_retry_delay() {
+        let run = Uuid::now_v7();
+        let old = serde_json::json!({
+            "run": run,
+            "executor": "vm",
+            "target": "target-1",
+            "pgid": 123,
+            "script_pgid": null,
+            "script_started": null
+        });
+        let entry: Journal = serde_json::from_value(old).unwrap();
+        assert_eq!(entry.destroy_attempts, 0);
+        assert_eq!(entry.destroy_next_retry_at, None);
+        assert!(entry.destroy_due());
+    }
+
+    #[test]
+    fn journal_scan_only_reads_canonical_matching_run_files() {
+        let root = std::env::temp_dir().join(format!("axl-journal-scan-{}", Uuid::now_v7()));
+        let dir = Journal::dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = Journal {
+            run: Uuid::now_v7(),
+            executor: "vm".into(),
+            target: Some("target-1".into()),
+            pgid: 1,
+            script_pgid: None,
+            script_started: None,
+            destroy_attempts: 0,
+            destroy_next_retry_at: None,
+        };
+        std::fs::write(
+            Journal::path(&root, valid.run),
+            serde_json::to_vec(&valid).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(format!("{}.json.tmp", Uuid::now_v7())), b"{}").unwrap();
+        let other = Uuid::now_v7();
+        let upper = Uuid::now_v7();
+        std::fs::write(
+            dir.join(format!("{}.json", upper.to_string().to_uppercase())),
+            serde_json::to_vec(&Journal {
+                run: upper,
+                ..valid.clone()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            Journal::path(&root, other),
+            serde_json::to_vec(&valid).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(journals(&root), vec![valid]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
