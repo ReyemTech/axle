@@ -1915,3 +1915,86 @@ store_matrix!(
         );
     }
 );
+
+/// The round-cap lock is per PR: a writer on another PR does not wait for it, two rules on
+/// the same PR still share one cap.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn round_cap_lock_is_per_pr() {
+    let (store, schema) = common::pg_store().await;
+    let raw = schema.pool().await;
+    let outcome = common::catch_body(round_cap_lock_body(store, raw)).await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+#[cfg(feature = "pg-tests")]
+async fn round_cap_lock_body(store: Arc<dyn Store>, raw: sqlx::PgPool) {
+    use std::time::Duration as Wait;
+    let key = |number| axle::store::PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/web".into(),
+        number,
+    };
+    let (k1, k2) = (key(1), key(2));
+    let detail = serde_json::json!({});
+    let mark = |k: &'static axle::store::PrKey, head: &'static str, rule: &'static str| {
+        let store = store.clone();
+        let detail = detail.clone();
+        async move {
+            let w = axle::store::EngineMarkWrite {
+                key: k,
+                head_sha: head,
+                rule,
+                detail: &detail,
+                now: T0,
+            };
+            store
+                .put_engine_mark_capped(&w, &["a", "b"], 1)
+                .await
+                .unwrap()
+        }
+    };
+    let (k1, k2): (&'static _, &'static _) = (Box::leak(Box::new(k1)), Box::leak(Box::new(k2)));
+
+    // A raw transaction holds PR 1's lock, as put_engine_mark_capped takes it.
+    let mut tx = raw.begin().await.unwrap();
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id')
+             || '/' || $2 || '/' || $3 || '/' || $4 || '/' || $5::text))",
+    )
+    .bind(0x6178_6c62_i32)
+    .bind(&k1.forge)
+    .bind(&k1.host)
+    .bind(&k1.repo_path)
+    .bind(k1.number)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+
+    let other = tokio::time::timeout(Wait::from_secs(2), mark(k2, "round:1", "a"))
+        .await
+        .expect("another PR does not wait");
+    assert!(other);
+    let mut same = tokio::spawn(mark(k1, "round:1", "a"));
+    assert!(
+        tokio::time::timeout(Wait::from_millis(500), &mut same)
+            .await
+            .is_err(),
+        "the same PR waits for the lock"
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        tokio::time::timeout(Wait::from_secs(30), same)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    // Two rules racing for the one round of a fresh PR.
+    let k3: &'static _ = Box::leak(Box::new(key(3)));
+    let (x, y) = tokio::join!(mark(k3, "round:1", "a"), mark(k3, "round:1", "b"));
+    assert_eq!(u8::from(x) + u8::from(y), 1, "exactly one round opens");
+    raw.close().await;
+}

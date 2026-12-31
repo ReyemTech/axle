@@ -1,0 +1,20 @@
+# given two PRs in one scope, a transaction holding PR 1's round-cap lock
+# when a capped round mark is written for PR 2
+# then it returns without waiting (the lock is per PR, not per scope)
+[[spec]]
+name = "different-prs-do-not-serialize"
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/round_cap_lock_is_per_pr/)'"
+
+# given one PR with a round cap of 1 and two rules racing for the last round
+# when both write a capped round mark
+# then exactly one succeeds
+[[spec]]
+name = "same-pr-still-caps"
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/round_cap_lock_is_per_pr/)'"
+
+# given a stalled reservation holder whose slot was reclaimed
+# when it resumes and tries to open a round
+# then it cannot exceed the cap (regression guard, passes on main)
+[[spec]]
+name = "851-fencing-unchanged"
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/stalled_reservation_holder_cannot_open_a_round/)'"
