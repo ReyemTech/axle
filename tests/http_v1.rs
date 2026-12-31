@@ -3165,6 +3165,285 @@ async fn reservations_check_reports_other_sessions_overlaps_and_writes_nothing()
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// `body` for `POST /v1/push-intent`: one update of `branch` to `head`.
+fn intent_body(session: SessionId, branch: &str, head: &str) -> Value {
+    json!({
+        "session_id": session,
+        "host": "github.com",
+        "repo": "acme/platform-infra",
+        "intents": [{"branch": branch, "head": head}]
+    })
+}
+
+#[tokio::test]
+async fn push_intent_is_recorded_only_for_the_holder_of_the_linked_pr_branch() {
+    let app = app().await;
+    let owner_token = app.token().await;
+    let stranger_token = app.token().await;
+    let (session, _) = app
+        .register(&owner_token, "github.com/acme/platform-infra")
+        .await;
+    let task = hold_with_paths(&app, session, "held task", &["src/lib.rs"]).await;
+    let head = "a".repeat(40);
+    // Held but no linked PR yet: nothing to attribute.
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Human,
+            task,
+            "https://github.com/acme/platform-infra/pull/7",
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/platform-infra".into(),
+                number: 7,
+                state: axle::domain::PrState::Open,
+                title: "Change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "b".repeat(40),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+
+    // Another token cannot speak for the session.
+    let (status, _) = app
+        .post(
+            &stranger_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Another branch, a short SHA, another host: refused.
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/y", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", "abc123"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut other_host = intent_body(session, "feat/x", &head);
+    other_host["host"] = json!("ghe.example.com");
+    let (status, _) = app.post(&owner_token, "/v1/push-intent", other_host).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let key = axle::store::PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: "acme/platform-infra".into(),
+        number: 7,
+    };
+    let intents = |marks: Vec<axle::store::EngineMark>| {
+        marks
+            .into_iter()
+            .filter(|m| m.rule == axle::service::delivery::followup::PUSH_INTENT_RULE)
+            .collect::<Vec<_>>()
+    };
+    assert!(intents(app.state.store.engine_marks(&key).await.unwrap()).is_empty());
+
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // A retried push refreshes the same mark rather than adding one.
+    let (status, _) = app
+        .post(
+            &owner_token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let marks = intents(app.state.store.engine_marks(&key).await.unwrap());
+    assert_eq!(marks.len(), 1);
+    let held = app.state.store.get_task(task).await.unwrap().unwrap();
+    let d = &marks[0].detail;
+    assert_eq!(d["task_id"], json!(task));
+    assert_eq!(d["session_id"], json!(session));
+    assert_eq!(d["lease_epoch"], json!(held.lease_epoch));
+    assert_eq!(d["branch"], json!("feat/x"));
+    assert_eq!(d["head"], json!(head));
+    assert_eq!(
+        d["expires_at"].as_i64().unwrap() - d["at"].as_i64().unwrap(),
+        30
+    );
+    // An intent is not a push: the task's pushed head is unchanged.
+    assert!(app.state.store.task_push(task).await.unwrap().is_none());
+}
+
+/// A same-head retry inside the intent's window keeps its start, so a webhook received in
+/// the first window and worked after the retry is still the holder's push; a retry after
+/// the window expired starts a new one.
+#[tokio::test]
+async fn a_retried_push_intent_keeps_its_first_window() {
+    let app = app().await;
+    let token = app.token().await;
+    let (session, _) = app.register(&token, "github.com/acme/platform-infra").await;
+    let task = hold_with_paths(&app, session, "held task", &["src/lib.rs"]).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Human,
+            task,
+            "https://github.com/acme/platform-infra/pull/7",
+        )
+        .await
+        .unwrap();
+    app.state
+        .store
+        .update_pr_snapshot(
+            &axle::store::PrSnapshot {
+                repo: "acme/platform-infra".into(),
+                number: 7,
+                state: axle::domain::PrState::Open,
+                title: "Change".into(),
+                head_ref: "feat/x".into(),
+                head_sha: "b".repeat(40),
+                base_ref: "main".into(),
+                default_branch: Some("main".into()),
+                merged_at: None,
+                merge_commit_sha: None,
+                mergeable: None,
+                opened_at: None,
+            },
+            app.state.clock.now(),
+        )
+        .await
+        .unwrap();
+    let snap: axle::delivery::engine::model::PrSnapshot = serde_json::from_value(json!({
+        "repo": {"forge": "github", "host": "github.com", "path": "acme/platform-infra"},
+        "change": {
+            "number": 7, "state": "open", "draft": false, "title": "Change",
+            "author": {"login": "octo", "bot": false},
+            "source_branch": "feat/x", "target_branch": "main", "default_branch": "main",
+            "head_sha": "b".repeat(40), "base_sha": "base", "mergeable": true,
+            "merge_state": "clean", "commits": [], "commits_complete": true, "files": [],
+            "files_complete": true, "patch_hash": null, "merge_commit_sha": null,
+            "merged_at": null, "merge_method": null
+        },
+        "checks": {"rollup": "none", "items": [], "complete": true},
+        "reviews": {"items": []},
+        "threads": {"items": [], "complete": true},
+        "conversation": {"comments": [], "complete": true},
+        "taken_at": "2026-11-27T09:00:00Z",
+        "observed_with": "env:AXL_GITHUB_TOKEN"
+    }))
+    .unwrap();
+    let json = snap.to_json();
+    app.state
+        .store
+        .upsert_pr_snapshot(&axle::store::SnapshotWrite {
+            key: &snap.key(),
+            head_sha: &snap.change.head_sha,
+            base_sha: &snap.change.base_sha,
+            state: snap.change.state.as_str(),
+            draft: snap.change.draft,
+            ci: snap.checks.rollup.as_str(),
+            merge_state: snap.change.merge_state.as_str(),
+            patch_hash: snap.change.patch_hash.as_deref(),
+            snapshot: &json,
+            credential: &snap.observed_with,
+            taken_at: snap.taken_at,
+        })
+        .await
+        .unwrap();
+    let head = "a".repeat(40);
+    let post = || {
+        app.post(
+            &token,
+            "/v1/push-intent",
+            intent_body(session, "feat/x", &head),
+        )
+    };
+    let t0 = app.state.clock.now();
+    assert_eq!(post().await.0, StatusCode::NO_CONTENT);
+    // The webhook arrives in the first window; the push is retried before it is worked.
+    let received = t0 + time::Duration::seconds(5);
+    app.clock.advance(time::Duration::seconds(20));
+    assert_eq!(post().await.0, StatusCode::NO_CONTENT);
+    let key = snap.key();
+    let window = || async {
+        let marks = app.state.store.engine_marks(&key).await.unwrap();
+        let m = marks
+            .iter()
+            .find(|m| m.rule == axle::service::delivery::followup::PUSH_INTENT_RULE)
+            .unwrap();
+        (
+            m.detail["at"].as_i64().unwrap(),
+            m.detail["expires_at"].as_i64().unwrap(),
+        )
+    };
+    assert_eq!(
+        window().await,
+        (t0.unix_timestamp(), t0.unix_timestamp() + 50)
+    );
+    app.clock.advance(time::Duration::seconds(25));
+    let repo = axle::delivery::engine::model::ForgeRepo {
+        forge: axle::delivery::engine::model::ForgeKind::Github,
+        host: "github.com".into(),
+        path: "acme/platform-infra".into(),
+    };
+    let fact = axle::delivery::engine::webhook::PushFact {
+        branch: "feat/x".into(),
+        after: head.clone(),
+        sender_login: Some("mariomeyer".into()),
+        sender_kind: Some("User".into()),
+    };
+    let paused = axle::service::delivery::followup::pause_after_external_user_push(
+        &*app.state.store,
+        &repo,
+        &fact,
+        received,
+        app.state.clock.now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        paused, 0,
+        "received in the first window, worked after the retry"
+    );
+
+    // A retry after the window expired starts a new one.
+    app.clock.advance(time::Duration::minutes(2));
+    assert_eq!(post().await.0, StatusCode::NO_CONTENT);
+    let now = app.state.clock.now().unix_timestamp();
+    assert_eq!(window().await, (now, now + 30));
+}
+
 // ---------------------------------------------------------------- session handoff
 
 /// Requests a handoff of `session` (the owner's button) and returns its id.

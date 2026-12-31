@@ -130,7 +130,8 @@ pub async fn pre_push(
     refs: &str,
     remote_url: Option<&str>,
 ) -> Vec<String> {
-    let mut branches = pushed_branches(refs);
+    let pushed = pushed_refs(refs);
+    let mut branches: Vec<String> = pushed.iter().map(|(branch, _)| branch.clone()).collect();
     if refs.trim().is_empty() {
         branches.extend(current_branch(cwd));
     }
@@ -142,9 +143,67 @@ pub async fn pre_push(
     {
         crate::cli::git_guard::auto_check_after_push(home, cwd, &axl, refs);
     }
+    // Fail-open: any error is ignored, and an unattributed push keeps the human pause.
+    if let (Some(home), Some(remote_url), false) = (home, remote_url, pushed.is_empty()) {
+        let target = crate::bridge::project::normalize_origin(remote_url).and_then(|origin| {
+            origin
+                .split_once('/')
+                .map(|(host, repo)| (host.to_string(), repo.to_string()))
+        });
+        if let Some((host, repo)) = target {
+            let _ = send_push_intents(home, env, &host, &repo, &pushed).await;
+        }
+    }
     match check(cwd, home, env, true, Vec::new(), branches, remote_url).await {
         Ok(lines) => lines,
         Err(why) => vec![format!("axl guard: {why}; skipped ({PUSH_TAIL})")],
+    }
+}
+
+async fn send_push_intents(
+    home: &Path,
+    env: &Env,
+    host: &str,
+    repo: &str,
+    intents: &[(String, String)],
+) -> Result<(), String> {
+    let Some(session) = find_any_session(home, &|k| env.get(k).map(str::to_string)) else {
+        return Ok(());
+    };
+    let dir = AxlDir::new(home);
+    let token = read_token_for(env.get("AXL_TOKEN"), &dir, session.server_name())?;
+    let client = reqwest::Client::builder()
+        .default_headers(crate::version::scoped_client_headers(
+            session.scope.as_deref(),
+        ))
+        .timeout(GUARD_TIMEOUT)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let url = format!(
+        "{}/v1/push-intent",
+        session.server_url.trim_end_matches('/')
+    );
+    let intents = intents
+        .iter()
+        .take(16)
+        .map(|(branch, head)| json!({"branch": branch, "head": head}))
+        .collect::<Vec<_>>();
+    let result = client
+        .post(url)
+        .bearer_auth(token)
+        .json(&json!({
+            "session_id": session.session_id,
+            "host": host,
+            "repo": repo,
+            "intents": intents,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("axle server unreachable: {}", e.without_url()))?;
+    if result.status().is_success() {
+        Ok(())
+    } else {
+        Err(refused(result.status()))
     }
 }
 
@@ -265,16 +324,29 @@ fn same_repo(url: &str, repo: &str) -> bool {
 /// <remote ref> <remote sha>` per line): each remote ref under `refs/heads/`, deletions left
 /// out.
 pub fn pushed_branches(refs: &str) -> Vec<String> {
+    pushed_refs(refs)
+        .into_iter()
+        .map(|(branch, _)| branch)
+        .collect()
+}
+
+/// The branches and local full heads a pre-push hook reports, ignoring deletions.
+fn pushed_refs(refs: &str) -> Vec<(String, String)> {
     refs.lines()
         .filter_map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             let [_, local_sha, remote, _] = w.as_slice() else {
                 return None;
             };
-            if local_sha.bytes().all(|b| b == b'0') {
+            if local_sha.len() != 40
+                || !local_sha.bytes().all(|b| b.is_ascii_hexdigit())
+                || local_sha.bytes().all(|b| b == b'0')
+            {
                 return None;
             }
-            remote.strip_prefix("refs/heads/").map(str::to_string)
+            remote
+                .strip_prefix("refs/heads/")
+                .map(|branch| (branch.to_string(), local_sha.to_string()))
         })
         .collect()
 }

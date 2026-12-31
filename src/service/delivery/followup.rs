@@ -77,6 +77,10 @@ pub const HELD_SUBJECT: &str = "PR branch held by a follow-up";
 pub const FREE_SUBJECT: &str = "PR branch free again";
 /// A human-authenticated push pauses follow-up creation until the owner unblocks its task.
 const TAKEOVER_RULE: &str = "pr_followup:external_user_push";
+/// A pre-push guard's short-lived, session-bound proof for the webhook race.
+pub const PUSH_INTENT_RULE: &str = "pr_followup:push_intent";
+/// The guard may run just before Git sends the push; keep its proof short-lived.
+pub const PUSH_INTENT_TTL: time::Duration = time::Duration::seconds(30);
 
 /// What a follow-up fixes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +204,7 @@ pub async fn pause_after_external_user_push(
     store: &dyn Store,
     repo: &crate::delivery::engine::model::ForgeRepo,
     push: &crate::delivery::engine::webhook::PushFact,
+    received_at: OffsetDateTime,
     now: OffsetDateTime,
 ) -> StoreResult<usize> {
     if push.sender_kind.as_deref() != Some("User") {
@@ -221,6 +226,19 @@ pub async fn pause_after_external_user_push(
     }) {
         let key = repo.key(snapshot.key.number);
         let marks = store.engine_marks(&key).await?;
+        if push_matches_current_holder(
+            store,
+            &repo.path,
+            snapshot.key.number,
+            &marks,
+            push,
+            received_at,
+            now,
+        )
+        .await?
+        {
+            continue;
+        }
         let head = format!("takeover:{}", push.after);
         let detail = json!({
             "active": true,
@@ -255,6 +273,84 @@ pub async fn pause_after_external_user_push(
         }
     }
     Ok(paused)
+}
+
+/// A push is attributed to the current task holder only with matching task, session, branch
+/// and full head evidence. A recorded push receipt covers the post-push report; the guard's
+/// intent covers the interval before that report arrives. Intents are matched against the
+/// webhook's receipt time (`received_at`), lease liveness against `now`.
+async fn push_matches_current_holder(
+    store: &dyn Store,
+    repo: &str,
+    number: i64,
+    marks: &[EngineMark],
+    push: &crate::delivery::engine::webhook::PushFact,
+    received_at: OffsetDateTime,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
+    let held_live = |task: &Task, session: crate::domain::SessionId| {
+        task.owner_session_id == Some(session)
+            && task.lease_expires_at.is_some_and(|expiry| expiry > now)
+    };
+    let received = received_at.unix_timestamp();
+    for mark in marks.iter().filter(|m| m.rule == PUSH_INTENT_RULE) {
+        let d = &mark.detail;
+        let str_of = |k: &str| d.get(k).and_then(serde_json::Value::as_str);
+        let int_of = |k: &str| d.get(k).and_then(serde_json::Value::as_i64);
+        let uuid_of = |k: &str| str_of(k).and_then(|v| v.parse::<uuid::Uuid>().ok());
+        if str_of("branch") != Some(push.branch.as_str())
+            || str_of("head") != Some(push.after.as_str())
+            || int_of("at").is_none_or(|at| at > received)
+            || int_of("expires_at").is_none_or(|expiry| expiry <= received)
+        {
+            continue;
+        }
+        let (Some(task_id), Some(session), Some(epoch)) = (
+            uuid_of("task_id"),
+            uuid_of("session_id"),
+            int_of("lease_epoch"),
+        ) else {
+            continue;
+        };
+        let Some(task) = store.get_task(task_id.into()).await? else {
+            continue;
+        };
+        if held_live(&task, session.into()) && task.lease_epoch == epoch {
+            return Ok(true);
+        }
+    }
+    // The regular push report can land before the webhook is worked: the receipt counts for
+    // the PR's linked task and its open follow-ups, while the pushing session holds the lease.
+    // `unpushed` (a dirty worktree) says nothing about who pushed, so it is not checked.
+    let mut task_ids: Vec<TaskId> = open_rounds(marks)
+        .into_iter()
+        .filter_map(|round| round.task)
+        .collect();
+    task_ids.extend(
+        store
+            .prs_by_branch(repo, &push.branch, crate::store::BranchSide::Head)
+            .await?
+            .into_iter()
+            .filter(|pr| pr.number == Some(number))
+            .map(|pr| pr.task_id),
+    );
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    for task_id in task_ids {
+        let (Some(task), Some(receipt)) = (
+            store.get_task(task_id).await?,
+            store.task_push(task_id).await?,
+        ) else {
+            continue;
+        };
+        if held_live(&task, receipt.session)
+            && receipt.branch == push.branch
+            && receipt.head == push.after
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Blocks current work at its next task API boundary and leaves its workspace untouched.

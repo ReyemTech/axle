@@ -1633,6 +1633,7 @@ store_matrix!(
                 &repo,
                 &fact,
                 f.clock.now(),
+                f.clock.now(),
             )
             .await
             .unwrap(),
@@ -1668,6 +1669,246 @@ store_matrix!(
             f.followups().await.len(),
             1,
             "owner resume clears the pause"
+        );
+    }
+);
+
+impl Fx {
+    /// A verified GitHub user push of `head` on `feat/x`, received at `received_at` and worked
+    /// now: how many PRs it paused.
+    async fn user_push(&self, head: &str, received_at: OffsetDateTime) -> usize {
+        let repo = ForgeRepo {
+            forge: ForgeKind::Github,
+            host: "github.com".into(),
+            path: "acme/web".into(),
+        };
+        let fact = axle::delivery::engine::webhook::PushFact {
+            branch: "feat/x".into(),
+            after: head.into(),
+            sender_login: Some("mariomeyer".into()),
+            sender_kind: Some("User".into()),
+        };
+        axle::service::delivery::followup::pause_after_external_user_push(
+            &*self.store,
+            &repo,
+            &fact,
+            received_at,
+            self.clock.now(),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Stores a pre-push intent mark as `POST /v1/push-intent` writes it.
+    async fn intent(&self, task: TaskId, session: SessionId, epoch: i64, head: &str, at: i64) {
+        let detail = serde_json::json!({
+            "task_id": task, "session_id": session, "lease_epoch": epoch,
+            "branch": "feat/x", "head": head, "at": at,
+            "expires_at": at + axle::service::delivery::followup::PUSH_INTENT_TTL.whole_seconds(),
+        });
+        let mark_head = format!("intent:{task}:{session}:{epoch}:{head}");
+        assert!(
+            self.store
+                .put_engine_mark(&axle::store::EngineMarkWrite {
+                    key: &snap(HEAD).key(),
+                    head_sha: &mark_head,
+                    rule: axle::service::delivery::followup::PUSH_INTENT_RULE,
+                    detail: &detail,
+                    now: self.clock.now(),
+                })
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn taken_over(&self) -> bool {
+        self.store
+            .engine_marks(&snap(HEAD).key())
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.rule == "pr_followup:external_user_push")
+    }
+
+    async fn epoch(&self) -> i64 {
+        self.store
+            .get_task(self.task)
+            .await
+            .unwrap()
+            .unwrap()
+            .lease_epoch
+    }
+}
+
+store_matrix!(
+    holders_recorded_push_is_not_an_external_push,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        let before = f.store.get_task(f.task).await.unwrap().unwrap();
+        // The post-push report lands before the webhook is worked.
+        f.push(HEAD2, false).await;
+        assert_eq!(f.user_push(HEAD2, f.clock.now()).await, 0);
+        assert!(!f.taken_over().await);
+        let after = f.store.get_task(f.task).await.unwrap().unwrap();
+        assert_eq!(after.status, TaskStatus::Claimed);
+        assert_eq!(after.owner_session_id, Some(f.owner.session.id));
+        assert_eq!(after.lease_epoch, before.lease_epoch);
+        assert!(
+            !f.store
+                .task_thread(f.task)
+                .await
+                .unwrap()
+                .iter()
+                .any(|m| m.body.contains("external user push"))
+        );
+    }
+);
+
+store_matrix!(
+    holders_push_from_a_dirty_worktree_is_not_an_external_push,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        // The push went through; uncommitted files only mark the receipt `unpushed`.
+        f.push(HEAD2, true).await;
+        assert_eq!(f.user_push(HEAD2, f.clock.now()).await, 0);
+        assert!(!f.taken_over().await);
+    }
+);
+
+store_matrix!(
+    a_receipt_for_another_head_or_without_a_live_lease_still_pauses,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        // Same login, same branch, but the holder pushed a different head.
+        f.push(HEAD, false).await;
+        assert_eq!(f.user_push(HEAD2, f.clock.now()).await, 1);
+    }
+);
+
+store_matrix!(
+    a_receipt_after_the_lease_ran_out_still_pauses,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        f.push(HEAD2, false).await;
+        f.advance(Duration::hours(3)).await;
+        assert_eq!(f.user_push(HEAD2, f.clock.now()).await, 1);
+    }
+);
+
+store_matrix!(
+    holders_push_intent_covers_a_webhook_before_the_push_report,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        let at = f.clock.now().unix_timestamp();
+        f.intent(f.task, f.owner.session.id, f.epoch().await, HEAD2, at)
+            .await;
+        // Received 5 s after the intent, worked a minute later from the delivery queue.
+        let received = f.clock.now() + Duration::seconds(5);
+        f.clock.advance(Duration::minutes(1));
+        assert_eq!(f.user_push(HEAD2, received).await, 0);
+        assert!(!f.taken_over().await);
+        let task = f.store.get_task(f.task).await.unwrap().unwrap();
+        assert_eq!(task.status, TaskStatus::Claimed);
+        assert_eq!(task.owner_session_id, Some(f.owner.session.id));
+    }
+);
+
+store_matrix!(
+    stale_or_mismatched_push_intents_do_not_prevent_the_pause,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        let now = f.clock.now();
+        let at = now.unix_timestamp();
+        let epoch = f.epoch().await;
+        // A previous lease, another session, another head, an intent written after the
+        // webhook arrived, and one that expired before it did.
+        f.intent(f.task, f.owner.session.id, epoch - 1, HEAD2, at)
+            .await;
+        f.intent(f.task, SessionId::new(), epoch, HEAD2, at).await;
+        f.intent(f.task, f.owner.session.id, epoch, HEAD, at).await;
+        assert_eq!(f.user_push(HEAD2, now - Duration::seconds(1)).await, 1);
+        assert!(f.taken_over().await);
+    }
+);
+
+store_matrix!(
+    an_expired_push_intent_does_not_prevent_the_pause,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        let now = f.clock.now();
+        f.intent(
+            f.task,
+            f.owner.session.id,
+            f.epoch().await,
+            HEAD2,
+            now.unix_timestamp(),
+        )
+        .await;
+        let late = now + axle::service::delivery::followup::PUSH_INTENT_TTL;
+        assert_eq!(f.user_push(HEAD2, late).await, 1);
+    }
+);
+
+store_matrix!(
+    a_followup_holders_push_is_not_an_external_push,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.push(HEAD, false).await;
+        f.turn(TurnState::Busy).await;
+        f.advance(Duration::minutes(10)).await;
+        f.project(&failing(HEAD)).await;
+        let followup = f.followups().await.remove(0);
+        let fixer = IdentityService::resolve(
+            &*f.store,
+            &*f.clock,
+            IdentityInput {
+                project_key: Some("github.com/acme/web".into()),
+                host: "box".into(),
+                harness: "codex".into(),
+                session: SessionId::new(),
+                token: common::token(&*f.store).await,
+                folder: None,
+            },
+        )
+        .await
+        .unwrap();
+        let claimed = f.tasks.claim(&fixer, followup.id).await.unwrap();
+        assert!(
+            matches!(claimed, axle::service::tasks::ClaimOutcome::Claimed(_)),
+            "{claimed:?}"
+        );
+        let ws = axle::service::tasks::WorkspaceInput::new("/w/y", Some("feat/x")).unwrap();
+        f.tasks
+            .set_workspace(&fixer, followup.id, &ws)
+            .await
+            .unwrap();
+        let pushed = f
+            .tasks
+            .record_push(&fixer, "/w/y", "feat/x", HEAD2, false, false, None, None)
+            .await
+            .unwrap();
+        assert_eq!(pushed, vec![followup.id]);
+        f.stored(&snap(HEAD)).await;
+        assert_eq!(f.user_push(HEAD2, f.clock.now()).await, 0);
+        assert!(!f.taken_over().await);
+        assert_eq!(
+            f.store.get_task(followup.id).await.unwrap().unwrap().status,
+            TaskStatus::Claimed
         );
     }
 );
@@ -1866,6 +2107,7 @@ store_matrix!(
             &repo,
             &push,
             f.clock.now(),
+            f.clock.now(),
         )
         .await
         .unwrap();
@@ -1903,6 +2145,7 @@ store_matrix!(
                 &*f.store,
                 &repo,
                 &bot,
+                f.clock.now(),
                 f.clock.now(),
             )
             .await

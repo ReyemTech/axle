@@ -34,6 +34,7 @@ internal, it may change between releases.
 | `GET /v1/project` | bearer token | The session's project and any git remote waiting, for hooks |
 | `GET /v1/context` | bearer token | The session's [agent instructions](concepts.md#agent-context) with an ETag, for hooks |
 | `POST /v1/reservations/check` | bearer token | Which other live tasks reserve the staged files, for the git guard (read-only) |
+| `POST /v1/push-intent` | bearer token | A short-lived, session-bound intent from the installed git pre-push guard |
 | `GET /v1/worktree/evidence` | bearer token | The named tasks' status, lease, workspace and PRs, for `axl worktree cleanup` (read-only) |
 | `POST /v1/usage` | bearer token | Report token usage for a session the token owns |
 | `POST /v1/limits` | bearer token | Report a harness's rate-limit windows for a session the token owns |
@@ -1184,6 +1185,32 @@ it commits or pushes on one of them (the pre-push guard sends no `paths`).
 `title` and `paths` are peer-written and not framed; clients frame the title with
 `created_by`, `edited_by` and `project`, as for [`/v1/leases`](#get-v1leases). A project key or
 host outside the identity charset is 400.
+
+## `POST /v1/push-intent`
+
+The installed Git pre-push guard records a brief intent before Git sends a push. The token
+must own `session_id`; the server records an intent only when that session currently holds,
+under a live lease, a task (or an active follow-up of a task) linked to a PR of that exact
+GitHub repository and head branch. It binds the full head SHA and
+current lease epoch, and expires after 30 seconds. A matching intent can cover webhook
+delivery before the regular [`/v1/push`](#post-v1push) report. The endpoint does not record a
+completed push or update the task's pushed head.
+
+| Field | Notes |
+|---|---|
+| `session_id` | Required. The live session identified by the bearer token. |
+| `host` | Required. The GitHub host of the remote. |
+| `repo` | Required. The GitHub PR repository as `owner/name`. |
+| `intents` | Required, 1–16 updates. Each item has the pushed PR head `branch` and full 40-character local commit `head` SHA. |
+
+`204` when at least one intent was recorded. `400` for a malformed body (an empty or
+oversized list, a branch over 200 bytes, a head that is not 40 hex digits, a bad repository),
+`403` when the token does not own the session, `409` when the host is not this server's
+GitHub host or no held task matches. A retried push of the same head within the 30-second window extends it by 30 seconds from the
+retry and keeps its start; a retry after it expired starts a new window.
+
+The pre-push guard is fail-open and ignores every answer. A missing or expired intent does
+not suppress the human pause for an otherwise unexplained user push.
 
 ## `GET /v1/worktree/evidence`
 

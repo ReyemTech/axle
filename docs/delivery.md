@@ -255,6 +255,20 @@ available. A verified GitHub user push to an open PR's exact head branch pauses 
 automation, records the external pusher and commit, and blocks active follow-up work at its
 next task boundary. The workspace is left intact; the owner can resume the blocked task.
 
+Before pausing, Axle looks for evidence that the push came from the session that holds the
+PR's linked task or its active follow-up, under a live lease:
+
+- that task's recorded push (the regular post-push report) at the pushed branch and full head
+  SHA, from the session that still holds it; or
+- a pre-push intent from the installed git guard (see [`axl guard`](cli.md)), bound to the
+  task, the session, its lease epoch, the branch and the full head SHA. It is valid for 30
+  seconds and is matched against the time Axle received the webhook, so it covers a webhook
+  that arrives before the post-push report. An intent is never counted as a push.
+
+The same GitHub login or the same branch alone is never evidence. When the head, branch,
+session or lease does not match, or the intent expired or came from an earlier lease, the
+human pause stays in effect.
+
 #### Follow-ups on a fleet run's task
 
 When the task is held by the session of a [fleet run](configuration.md#fleets) and an active
