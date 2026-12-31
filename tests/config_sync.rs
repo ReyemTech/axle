@@ -1457,3 +1457,110 @@ store_matrix!(
         );
     }
 );
+
+// The legacy `config_bindings` lease columns are a mirror older pods write: a claim, a fenced
+// write and a finish follow the effects queue whatever they hold.
+store_matrix_raw!(
+    config_sync_legacy_columns_are_not_fences,
+    |store: Arc<dyn Store>, raw: crate::common::RawDb| async move {
+        let s = store.as_ref();
+        s.put_config_binding(&ConfigBindingWrite {
+            repo_id: 7,
+            repo: "acme/ws".into(),
+            branch: "main".into(),
+            trust_merges: false,
+            now: NOW,
+        })
+        .await
+        .unwrap();
+        assert!(
+            s.queue_config_sync("acme/ws", "main", &sha('a'), NOW)
+                .await
+                .unwrap()
+        );
+        let later = NOW + Duration::minutes(2);
+        let claimed = s
+            .claim_config_sync("t1", later, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.sync_lease.as_deref(), Some("t1"));
+        // The mirror names another sync and a lapsed lease.
+        raw.execute(
+            "UPDATE config_bindings SET sync_lease = 't2', sync_lease_until = '2000-01-01T00:00:00Z'",
+        )
+        .await;
+        let mid = NOW + Duration::minutes(1);
+        assert_eq!(s.claim_config_sync("t2", later, mid).await.unwrap(), None);
+        assert!(
+            !s.finish_config_sync("t2", Some(&sha('a')), Some(&sha('a')), None, mid)
+                .await
+                .unwrap()
+        );
+        assert!(
+            s.finish_config_sync("t1", Some(&sha('a')), Some(&sha('a')), None, mid)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !s.finish_config_sync("t1", Some(&sha('a')), Some(&sha('a')), None, mid)
+                .await
+                .unwrap(),
+            "it settles once"
+        );
+        assert_eq!(
+            s.get_config_binding().await.unwrap().unwrap().synced_commit,
+            Some(sha('a'))
+        );
+    }
+);
+
+// A sync whose lease lapsed and was taken by another cannot write the workspace file, and a
+// re-bind revokes the new holder's token as well.
+store_matrix!(
+    a_retaken_or_rebound_lease_fences_the_snapshot_write,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{ConfigSnapshotWrite, LEASE_LOST, StoreError};
+        let s = store.as_ref();
+        let bind = |repo_id| ConfigBindingWrite {
+            repo_id,
+            repo: "acme/ws".into(),
+            branch: "main".into(),
+            trust_merges: false,
+            now: NOW,
+        };
+        let snapshot = || ConfigSnapshotWrite {
+            id: uuid::Uuid::now_v7(),
+            project_id: None,
+            source_id: None,
+            commit_sha: sha('a'),
+            path: "axle.toml".into(),
+            blob_sha: None,
+            parsed_json: Some(json!({ "settings": {}, "lock": [] })),
+            errors: json!([]),
+            state: "applied".into(),
+            created_at: NOW,
+        };
+        let lost = |r: Result<_, StoreError>| matches!(r, Err(StoreError::NotFound(LEASE_LOST)));
+        s.put_config_binding(&bind(7)).await.unwrap();
+        let lapse = NOW + Duration::minutes(2);
+        s.claim_config_sync("old", lapse, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        s.claim_config_sync("new", lapse + Duration::minutes(2), lapse)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lost(
+            s.apply_config_snapshot(&snapshot(), None, None, &[], Some("old"))
+                .await
+        ));
+        s.put_config_binding(&bind(8)).await.unwrap();
+        assert!(lost(
+            s.apply_config_snapshot(&snapshot(), None, None, &[], Some("new"))
+                .await
+        ));
+        assert!(s.live_config_snapshots().await.unwrap().is_empty());
+    }
+);

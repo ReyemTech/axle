@@ -194,9 +194,16 @@ pub struct ConfigBinding {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
-    /// The token of the sync holding the binding (`Store::claim_config_sync`).
+    /// The token of the sync holding the binding: set on `Store::claim_config_sync`'s result
+    /// only (the effects queue holds the lease); other reads leave it `None`.
     #[serde(skip)]
     pub sync_lease: Option<String>,
+}
+
+/// The effects-queue lease token of a workspace config sync: the queue's token is a UUID, a
+/// caller's sync token (`Store::claim_config_sync`) any string.
+pub fn config_sync_lease_token(token: &str) -> Uuid {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, token.as_bytes())
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +435,8 @@ pub struct EventSink {
     pub last_error: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_delivered_at: Option<OffsetDateTime>,
+    /// The claimer's holder name: set on `Store::claim_event_sink`'s result only (the
+    /// effects queue holds the lease); other reads leave it `None`.
     #[serde(skip)]
     pub lease_holder: Option<String>,
     /// Shared effects-queue token; never sent to clients.

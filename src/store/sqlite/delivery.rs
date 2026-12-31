@@ -662,10 +662,30 @@ impl SqliteStore {
                 continue;
             }
             let payload = serde_json::json!({"repository":repo,"issue_number":issue,"issue_url":url,"pr_repository":req.pr.repo,"pr_number":number}).to_string();
-            sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,'update_pr_related',?6,0,?7,?7)")
-                .bind(self.db.scope()).bind(uuid::Uuid::new_v4().to_string()).bind(host).bind(external_id)
-                .bind(format!("task:{}:pr:{}:{}:related:{}",req.task,req.pr.repo,number,issue)).bind(payload).bind(ts::enc(req.now))
-                .execute(&mut **tx).await?;
+            let (id, effect_key, at) = (
+                uuid::Uuid::new_v4().to_string(),
+                format!(
+                    "task:{}:pr:{}:{}:related:{}",
+                    req.task, req.pr.repo, number, issue
+                ),
+                ts::enc(req.now),
+            );
+            let n = sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,'update_pr_related',?6,?7,?7)")
+                .bind(self.db.scope()).bind(&id).bind(host).bind(external_id)
+                .bind(&effect_key).bind(payload).bind(&at)
+                .execute(&mut **tx).await?.rows_affected();
+            if n == 1 {
+                super::task_sources::enqueue_task_source_queue(
+                    tx,
+                    self.db.scope(),
+                    &id,
+                    "update_pr_related",
+                    &effect_key,
+                    &at,
+                    &at,
+                )
+                .await?;
+            }
         }
         Ok(())
     }

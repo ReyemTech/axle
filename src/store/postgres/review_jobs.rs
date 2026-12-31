@@ -13,10 +13,15 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, parse_text};
 
-macro_rules! job_cols {
+// The lease token, deadline and attempt count are the effects queue's: `review_jobs` keeps
+// only the domain state and the holder a receipt names.
+macro_rules! job_select {
     () => {
-        "id, task_id, repo, number, head_sha, base_sha, base_ref, reviewer, exclude_agent, \
-         state, lease_token, lease_holder, lease_until, attempts, created_at, updated_at"
+        "SELECT j.id, j.task_id, j.repo, j.number, j.head_sha, j.base_sha, j.base_ref, \
+         j.reviewer, j.exclude_agent, j.state, q.lease_token, j.lease_holder, q.lease_until, \
+         COALESCE(q.attempts, 0)::int4 AS attempts, j.created_at, j.updated_at \
+         FROM review_jobs j LEFT JOIN effects_queue q \
+         ON q.scope_id = j.scope_id AND q.kind = 'review_job' AND q.id = j.id"
     };
 }
 
@@ -79,12 +84,12 @@ impl PostgresStore {
         // statements, the next round inserts a fresh one.
         for _ in 0..3 {
             let mut tx = begin(&self.db).await?;
-            sqlx::query(
+            let inserted = sqlx::query(
                 "INSERT INTO review_jobs
                      (id, task_id, repo, number, head_sha, base_sha, base_ref, reviewer,
-                      exclude_agent, state, attempts, created_at, updated_at)
+                      exclude_agent, state, created_at, updated_at)
                  SELECT $1, t.id, $3, $4, $5, $6, $7, $8, COALESCE($9::uuid, t.owner_agent_id),
-                        'queued', 0, $10, $10
+                        'queued', $10, $10
                    FROM tasks t WHERE t.id = $2
                  ON CONFLICT DO NOTHING",
             )
@@ -99,13 +104,18 @@ impl PostgresStore {
             .bind(j.exclude_agent.map(|a| a.as_uuid()))
             .bind(j.now)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+            if inserted == 1 {
+                // Explicit, so scheduling never depends on the legacy mirror trigger (still
+                // there during the rollout; `ON CONFLICT` makes one of the two a no-op).
+                sqlx::query("INSERT INTO effects_queue (scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES (axl_current_scope(),$1,'review_job',$1::text,'review_job:' || $1::text,8,$2,$2,$2) ON CONFLICT DO NOTHING")
+                    .bind(j.id).bind(j.now).execute(&mut *tx).await?;
+            }
             let row = sqlx::query(concat!(
-                "SELECT ",
-                job_cols!(),
-                " FROM review_jobs
-                  WHERE repo = $1 AND number = $2 AND head_sha = $3
-                    AND state IN ('queued', 'leased')"
+                job_select!(),
+                " WHERE j.scope_id = axl_current_scope() AND j.repo = $1 AND j.number = $2
+                    AND j.head_sha = $3 AND j.state IN ('queued', 'leased')"
             ))
             .bind(j.repo)
             .bind(j.number)
@@ -132,9 +142,8 @@ impl PostgresStore {
 
     pub(super) async fn review_job(&self, id: Uuid) -> StoreResult<Option<ReviewJob>> {
         sqlx::query(concat!(
-            "SELECT ",
-            job_cols!(),
-            " FROM review_jobs WHERE id = $1"
+            job_select!(),
+            " WHERE j.scope_id = axl_current_scope() AND j.id = $1"
         ))
         .bind(id)
         .fetch_optional(&mut *self.db.read().await?)
@@ -151,29 +160,27 @@ impl PostgresStore {
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>> {
         let mut tx = begin(&self.db).await?;
-        sqlx::query("UPDATE review_jobs j SET state='failed',lease_until=NULL,updated_at=$1 FROM effects_queue q WHERE q.id=j.id AND q.kind='review_job' AND q.state='leased' AND q.lease_until<=$1 AND q.attempts>=q.max_attempts AND j.state='leased'").bind(now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$1 WHERE kind='review_job' AND state='leased' AND lease_until<=$1 AND attempts>=max_attempts").bind(now).execute(&mut *tx).await?;
-        // One guarded statement: the subquery locks the oldest claimable job this claimer
-        // may review, skipping rows another claimer holds, and the outer `WHERE` re-checks
-        // claimability on the row it updates.
-        let row = sqlx::query(concat!(
+        sqlx::query("UPDATE review_jobs j SET state='failed',updated_at=$1 FROM effects_queue q WHERE j.scope_id=axl_current_scope() AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='leased' AND q.lease_until<=$1 AND q.attempts>=q.max_attempts AND j.state='leased'").bind(now).execute(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$1 WHERE scope_id=axl_current_scope() AND kind='review_job' AND state='leased' AND lease_until<=$1 AND attempts>=max_attempts").bind(now).execute(&mut *tx).await?;
+        // The subquery locks the oldest job this claimer may review whose queue row is due
+        // and unleased (or its lease lapsed), skipping rows another claimer holds.
+        let id: Option<Uuid> = sqlx::query_scalar(
             "UPDATE review_jobs
-                SET state = 'leased', lease_token = $1, lease_holder = $2, lease_until = $3,
-                    attempts = CASE WHEN state = 'failed' THEN 1 ELSE attempts + 1 END, updated_at = $4
-              WHERE (state = 'queued' OR (state = 'leased' AND lease_until < $4) OR (state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.id=review_jobs.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
-                AND id = (
+                SET state = 'leased', lease_holder = $1, updated_at = $2
+              WHERE scope_id = axl_current_scope() AND id = (
                     SELECT j.id FROM review_jobs j
-                     WHERE (j.state = 'queued' OR (j.state = 'leased' AND j.lease_until < $4) OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
-                       AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=$4 AND (q.lease_until IS NULL OR q.lease_until<=$4) AND q.attempts<q.max_attempts)
-                       AND ($6::text IS NULL OR j.reviewer = $6)
-                       AND NOT (j.id = ANY($7::uuid[]))
+                     WHERE j.scope_id = axl_current_scope()
+                       AND (j.state IN ('queued', 'leased') OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
+                       AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=$2 AND (q.lease_until IS NULL OR q.lease_until<=$2) AND q.attempts<q.max_attempts)
+                       AND ($4::text IS NULL OR j.reviewer = $4)
+                       AND NOT (j.id = ANY($5::uuid[]))
                        AND (j.exclude_agent IS NULL OR (
-                            ($5::uuid IS NULL OR ($5 <> j.exclude_agent AND $5 <> COALESCE(
+                            ($3::uuid IS NULL OR ($3 <> j.exclude_agent AND $3 <> COALESCE(
                                 (SELECT a.merged_into FROM agents a WHERE a.id = j.exclude_agent),
                                 j.exclude_agent)))
                             AND NOT EXISTS (
                                 SELECT 1 FROM sessions s
-                                 WHERE s.token_id = $2
+                                 WHERE s.token_id = $1
                                    AND (s.agent_id = j.exclude_agent
                                         OR s.agent_id = (
                                             SELECT m.merged_into FROM agents m
@@ -181,31 +188,37 @@ impl PostgresStore {
                      ORDER BY j.created_at, j.id
                      LIMIT 1
                      FOR UPDATE SKIP LOCKED)
-             RETURNING ",
-            job_cols!()
-        ))
-        .bind(Uuid::now_v7())
+             RETURNING id",
+        )
         .bind(claimer.token.as_uuid())
-        .bind(now + lease_for)
         .bind(now)
         .bind(claimer.agent.map(|a| a.as_uuid()))
         .bind(claimer.reviewer.map(|r| r.as_str()))
         .bind(claimer.skip)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(row) = row.as_ref() {
-            let id: Uuid = row.try_get("id")?;
-            let token: Uuid = row.try_get("lease_token")?;
-            let attempts: i32 = row.try_get("attempts")?;
-            let synced = sqlx::query("UPDATE effects_queue SET state='leased',attempts=$2,lease_token=$3,lease_until=$4,updated_at=$5 WHERE id=$1 AND kind='review_job'").bind(id).bind(attempts).bind(token).bind(now+lease_for).bind(now).execute(&mut *tx).await?.rows_affected();
-            if synced != 1 {
-                return Err(StoreError::Corrupt(
-                    "review job queue row missing during claim".into(),
-                ));
-            }
+        let Some(id) = id else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        // The queue row is the fence: a claimer that raced past the subquery finds it
+        // already leased here and gives the job up.
+        let leased = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=$2,lease_until=$3,updated_at=$4 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state IN ('pending','leased') AND next_attempt_at<=$4 AND (lease_until IS NULL OR lease_until<=$4) AND attempts<max_attempts")
+            .bind(id).bind(Uuid::now_v7()).bind(now + lease_for).bind(now)
+            .execute(&mut *tx).await?.rows_affected();
+        if leased != 1 {
+            tx.rollback().await?;
+            return Ok(None);
         }
+        let row = sqlx::query(concat!(
+            job_select!(),
+            " WHERE j.scope_id = axl_current_scope() AND j.id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
         tx.commit().await?;
-        row.as_ref().map(job_from).transpose()
+        job_from(&row).map(Some)
     }
 
     pub(super) async fn renew_review_job(
@@ -216,26 +229,34 @@ impl PostgresStore {
         lease_for: Duration,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        let n = sqlx::query(
-            "UPDATE review_jobs SET lease_until = $3, updated_at = $4
-              WHERE id = $1 AND state = 'leased' AND lease_token = $2",
-        )
-        .bind(id)
-        .bind(lease_token)
-        .bind(now + lease_for)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if n == 1 {
-            let synced = sqlx::query("UPDATE effects_queue SET lease_until=$3,updated_at=$4 WHERE id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2").bind(id).bind(lease_token).bind(now+lease_for).bind(now).execute(&mut *tx).await?.rows_affected();
-            if synced != 1 {
-                return Err(StoreError::Corrupt(
-                    "review job queue row missing during renewal".into(),
-                ));
-            }
+        // The job row first, then its queue row: the order every review-job write takes.
+        if !self.touch_leased_job(&mut tx, id, None, now).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let n = sqlx::query("UPDATE effects_queue SET lease_until=$3,updated_at=$4 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2")
+            .bind(id).bind(lease_token).bind(now + lease_for).bind(now)
+            .execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
         }
         tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Sets the leased job's state (`None` keeps it) and `updated_at`, locking its row before
+    /// the queue row fences the caller's lease. False when the job is not leased.
+    async fn touch_leased_job(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        id: Uuid,
+        state: Option<&str>,
+        now: OffsetDateTime,
+    ) -> StoreResult<bool> {
+        let n = sqlx::query("UPDATE review_jobs SET state=COALESCE($2,state),updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND state='leased'")
+            .bind(id).bind(state).bind(now)
+            .execute(tx).await?.rows_affected();
         Ok(n == 1)
     }
 
@@ -246,20 +267,23 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
+        // The job row first, then its queue row: the order every review-job write takes.
+        if !self
+            .touch_leased_job(&mut tx, id, Some("queued"), now)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         // The `WHERE` is the rule: a live lease under this token (a lapsed one is lost).
-        let n = sqlx::query("UPDATE review_jobs SET state='queued',lease_token=NULL,lease_until=NULL,attempts=GREATEST(attempts-1,0),updated_at=$3 WHERE id=$1 AND state='leased' AND lease_token=$2 AND lease_until>$3")
+        let n = sqlx::query("UPDATE effects_queue SET state='pending',attempts=GREATEST(attempts-1,0),lease_token=NULL,lease_until=NULL,next_attempt_at=$3,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2 AND lease_until>$3")
             .bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
-        if n == 1 {
-            let synced = sqlx::query("UPDATE effects_queue SET state='pending',attempts=GREATEST(attempts-1,0),lease_token=NULL,lease_until=NULL,next_attempt_at=$3,updated_at=$3 WHERE id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2")
-                .bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
-            if synced != 1 {
-                return Err(StoreError::Corrupt(
-                    "review job queue row missing during release".into(),
-                ));
-            }
+        if n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
         }
         tx.commit().await?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     pub(super) async fn finish_review_job(
@@ -270,27 +294,22 @@ impl PostgresStore {
         now: OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = begin(&self.db).await?;
-        let n = sqlx::query(
-            "UPDATE review_jobs SET state = $3, lease_until = NULL, updated_at = $4
-              WHERE id = $1 AND state = 'leased' AND lease_token = $2",
-        )
-        .bind(id)
-        .bind(lease_token)
-        .bind(end.state().as_str())
-        .bind(now)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if n == 1 {
-            let synced = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2").bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
-            if synced != 1 {
-                return Err(StoreError::Corrupt(
-                    "review job queue row missing during finish".into(),
-                ));
-            }
+        // The job row first, then its queue row: the order every review-job write takes.
+        if !self
+            .touch_leased_job(&mut tx, id, Some(end.state().as_str()), now)
+            .await?
+        {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let n = sqlx::query("UPDATE effects_queue SET state='done',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE scope_id=axl_current_scope() AND id=$1 AND kind='review_job' AND state='leased' AND lease_token=$2")
+            .bind(id).bind(lease_token).bind(now).execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            tx.rollback().await?;
+            return Ok(false);
         }
         tx.commit().await?;
-        Ok(n == 1)
+        Ok(true)
     }
 
     pub(super) async fn cancel_review_jobs_for_older_heads(
@@ -302,8 +321,8 @@ impl PostgresStore {
     ) -> StoreResult<u64> {
         let mut tx = begin(&self.db).await?;
         let n = sqlx::query(
-            "UPDATE review_jobs SET state = 'cancelled', lease_until = NULL, updated_at = $4
-              WHERE repo = $1 AND number = $2 AND head_sha <> $3
+            "UPDATE review_jobs SET state = 'cancelled', updated_at = $4
+              WHERE scope_id = axl_current_scope() AND repo = $1 AND number = $2 AND head_sha <> $3
                 AND state IN ('queued', 'leased', 'failed')",
         )
         .bind(repo)
@@ -313,7 +332,7 @@ impl PostgresStore {
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        sqlx::query("UPDATE effects_queue q SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=$1 FROM review_jobs j WHERE j.id=q.id AND q.kind='review_job' AND j.repo=$2 AND j.number=$3 AND j.head_sha<>$4 AND j.state='cancelled'").bind(now).bind(repo).bind(number).bind(current_head).execute(&mut *tx).await?;
+        sqlx::query("UPDATE effects_queue q SET state='cancelled',lease_token=NULL,lease_until=NULL,updated_at=$1 FROM review_jobs j WHERE q.scope_id=axl_current_scope() AND j.scope_id=q.scope_id AND j.id=q.id AND q.kind='review_job' AND j.repo=$2 AND j.number=$3 AND j.head_sha<>$4 AND j.state='cancelled'").bind(now).bind(repo).bind(number).bind(current_head).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(n)
     }
@@ -325,10 +344,11 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         // The job row's lock orders this against a take-over, finish or cancel of the lease.
         let held = sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM review_jobs
-              WHERE id = $1 AND state = 'leased' AND lease_token = $2
-                AND lease_holder IS NOT NULL
-              FOR UPDATE",
+            "SELECT j.id FROM review_jobs j
+               JOIN effects_queue q ON q.scope_id = j.scope_id AND q.kind = 'review_job' AND q.id = j.id
+              WHERE j.scope_id = axl_current_scope() AND j.id = $1 AND j.state = 'leased'
+                AND q.state = 'leased' AND q.lease_token = $2 AND j.lease_holder IS NOT NULL
+              FOR UPDATE OF j, q",
         )
         .bind(r.job_id)
         .bind(r.lease_token)

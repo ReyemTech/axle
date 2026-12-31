@@ -1339,3 +1339,53 @@ store_matrix_raw!(
         let _ = std::fs::remove_file(&dest);
     }
 );
+
+/// An archive written before the effects queue owned task-source scheduling carries the
+/// mirror columns: a new export leaves them out, the import drops them, and each imported
+/// open effect gets its queue row.
+async fn old_task_source_effect_rows_drop_their_legacy_columns(
+    src: Arc<dyn Store>,
+    src_raw: RawDb,
+    dst: Arc<dyn Store>,
+    dst_raw: RawDb,
+) {
+    seed_store(&*src, &src_raw).await;
+    let mut sink = export(&*src).await;
+    let mut effects = 0;
+    for (table, row) in &mut sink.rows {
+        if table == "task_source_effects" {
+            effects += 1;
+            for legacy in ["attempts", "claimed_at", "lease_until"] {
+                assert!(!row.contains_key(legacy), "{legacy} is exported");
+            }
+            row.insert("attempts".into(), serde_json::json!(3));
+            row.insert("claimed_at".into(), serde_json::Value::Null);
+            row.insert("lease_until".into(), serde_json::Value::Null);
+        }
+    }
+    assert!(effects > 0, "the dataset seeds task-source effects");
+    let seq = sink.snapshot.as_ref().unwrap().outbox_seq;
+    import(&*dst, &sink, &plan(seq)).await.expect("import");
+    assert_eq!(
+        dst_raw
+            .count("SELECT COUNT(*) FROM task_source_effects")
+            .await,
+        effects
+    );
+    assert_eq!(
+        dst_raw
+            .count(
+                "SELECT COUNT(*) FROM task_source_effects e WHERE e.completed_at IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM effects_queue q WHERE q.id = e.id \
+                 AND q.kind = 'task_source.' || e.kind)"
+            )
+            .await,
+        0,
+        "every open effect is scheduled"
+    );
+}
+
+pair_matrix!(
+    archive_old_task_source_effect_rows_drop_their_legacy_columns,
+    old_task_source_effect_rows_drop_their_legacy_columns
+);

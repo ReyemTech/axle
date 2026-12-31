@@ -235,12 +235,13 @@ pub const TABLES: &[TableSpec] = &[
     ]),
     // Pending lifecycle effects travel with their source links; active leases are short-lived
     // and will expire if a worker was interrupted by the archive move.
+    // Attempts and leases are the effects queue's (`TASK_SOURCE_EFFECT_LEGACY`); the import
+    // enqueues each open effect afresh.
     export!("task_source_effects", key: ["id"], order: "created_at, id", deferred: [],
-        identity: None, columns: [
+        identity: None, generated: ["attempts", "claimed_at", "lease_until"], columns: [
         "id" => Uuid, "source" => Text, "host" => Text, "external_id" => Text,
-        "effect_key" => Text, "kind" => Text, "payload_json" => Json, "attempts" => Int,
-        "available_at" => Ts, "claimed_at" => Ts, "lease_until" => Ts, "completed_at" => Ts,
-        "last_error" => Text, "created_at" => Ts,
+        "effect_key" => Text, "kind" => Text, "payload_json" => Json,
+        "available_at" => Ts, "completed_at" => Ts, "last_error" => Text, "created_at" => Ts,
     ]),
     export!("task_workspaces", key: ["task_id"], order: "task_id", deferred: [],
         identity: None, columns: [
@@ -1149,11 +1150,21 @@ pub fn verify_counts(
     }
 }
 
+/// `task_source_effects` columns older archives carry and imports drop: the effects queue
+/// schedules and fences each effect.
+pub const TASK_SOURCE_EFFECT_LEGACY: &[&str] = &["attempts", "claimed_at", "lease_until"];
+
 /// The one change an import makes to a row: a delegation stored as `active` (shown as
 /// `active` or `quiet`, which is computed from its last activity) becomes `lost`, since its
 /// subagent ran against the source and cannot report to the target. Everything else, the
 /// brief, `harness_agent_id` and the paths included, is kept as history.
 pub fn adjust_on_import(table: &str, row: &mut ArchiveRow) {
+    // Archives written before the effects queue owned scheduling carry its mirror columns.
+    if table == "task_source_effects" {
+        for col in TASK_SOURCE_EFFECT_LEGACY {
+            row.remove(*col);
+        }
+    }
     if table == "delegations"
         && matches!(
             row.get("status").and_then(|v| v.as_str()),

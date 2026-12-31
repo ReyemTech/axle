@@ -450,7 +450,9 @@ per sink over the event log, and a worker checks every 10 seconds. Any 2xx answe
 delivery; the answer's body is not read. A timeout, an unreachable host, another status, or a
 refusal by the egress guard is a failure: the event is retried first after 5 seconds, then
 10, 20, and so on up to 30 minutes, and the events after it wait. Going over the 60 calls a
-minute limit is not a failure: the next pass goes on. Events are hints, as inside Axle: a sink
+minute limit is not a failure: the next pass goes on. An attempt whose worker stopped before
+it finished (its lease ran out) counts as a failure too, so a crashing worker cannot retry an
+event forever. Events are hints, as inside Axle: a sink
 that needs the truth reads the API.
 
 **Switch-off and resume.** After 10 failures of the same event in a row (about 45 minutes),

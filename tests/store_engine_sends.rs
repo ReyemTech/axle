@@ -3,7 +3,6 @@
 //! record) is taken over with the earlier claim time, a seeded send blocks every claim, and
 //! only the attempt holding the claim may finish it.
 
-#[cfg(feature = "pg-tests")]
 use crate::common;
 
 use std::sync::Arc;
@@ -623,3 +622,65 @@ store_matrix!(legacy_admission_claim, |store: Arc<dyn Store>| async move {
         }
     }
 });
+
+// The legacy `engine_sends` lease columns are a mirror older pods write: a claim and its
+// finish follow the effects queue whatever they hold.
+store_matrix_raw!(
+    send_legacy_columns_are_not_fences,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let k = key();
+        let SendClaim::Claimed {
+            attempt,
+            lease_token,
+            ..
+        } = store
+            .claim_engine_send(&claim(&k, "t/legacy", T0))
+            .await
+            .unwrap()
+        else {
+            panic!("a new key is claimed");
+        };
+        let stale = uuid::Uuid::now_v7();
+        // The mirror says another token holds a lapsed lease and the next try is far off.
+        raw.execute(&format!(
+            "UPDATE engine_sends SET lease_token = '{stale}', lease_until = '2000-01-01T00:00:00Z', \
+             next_attempt_at = '2099-01-01T00:00:00Z' WHERE send_key = 't/legacy'"
+        ))
+        .await;
+        let row = store.engine_send("t/legacy").await.unwrap().unwrap();
+        assert_eq!(row.lease_token, Some(lease_token), "read from the queue");
+        assert_eq!(row.lease_until, Some(T0 + LEASE));
+        assert_eq!(row.next_attempt_at, None);
+        assert!(matches!(
+            store
+                .claim_engine_send(&claim(&k, "t/legacy", T0 + Duration::seconds(30)))
+                .await
+                .unwrap(),
+            SendClaim::Busy(_)
+        ));
+        let done = |lease_token| EngineSendFinish {
+            send_key: "t/legacy",
+            attempt,
+            lease_token,
+            state: SendState::Sent,
+            error_class: None,
+            reason: "r",
+            next_attempt_at: None,
+            refund: false,
+            now: T0 + Duration::seconds(30),
+        };
+        assert!(!store.finish_engine_send(&done(stale)).await.unwrap());
+        assert!(store.finish_engine_send(&done(lease_token)).await.unwrap());
+        assert!(
+            !store.finish_engine_send(&done(lease_token)).await.unwrap(),
+            "it settles once"
+        );
+        assert!(matches!(
+            store
+                .claim_engine_send(&claim(&k, "t/legacy", T0 + Duration::hours(1)))
+                .await
+                .unwrap(),
+            SendClaim::Finished(r) if r.state == SendState::Sent
+        ));
+    }
+);

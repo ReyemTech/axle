@@ -1087,3 +1087,53 @@ store_matrix!(
         assert_eq!(reapproved.failures, 0);
     }
 );
+
+// The legacy `event_sinks` lease and retry columns are a mirror older pods write: a claim and
+// its settle follow the effects queue whatever they hold, and the holder name fences nothing.
+store_matrix_raw!(
+    event_sink_legacy_columns_are_not_fences,
+    |store: Arc<dyn Store>, raw: crate::common::RawDb| async move {
+        let (project, registry) = sink_setup(&store).await;
+        let held = store
+            .claim_event_sink(&sink_claim(project, registry, "a", SINK_T0))
+            .await
+            .unwrap()
+            .unwrap();
+        raw.execute(&format!(
+            "UPDATE event_sinks SET lease_holder = 'z', lease_until = '2000-01-01T00:00:00Z', \
+             failures = 7, next_attempt_at = '2099-01-01T00:00:00Z' WHERE project_id = '{project}'"
+        ))
+        .await;
+        let listed = &store.event_sinks().await.unwrap()[0];
+        assert_eq!((listed.failures, listed.next_attempt_at), (0, None));
+        assert_eq!(
+            listed.lease_until,
+            Some(SINK_T0 + time::Duration::minutes(2))
+        );
+        assert!(
+            store
+                .claim_event_sink(&sink_claim(
+                    project,
+                    registry,
+                    "z",
+                    SINK_T0 + time::Duration::seconds(30)
+                ))
+                .await
+                .unwrap()
+                .is_none(),
+            "the queue's live lease holds"
+        );
+        let mut stale = sink_settle(project, registry, "a", uuid::Uuid::now_v7());
+        stale.cursor_seq = 5;
+        assert!(!store.settle_event_sink(&stale).await.unwrap());
+        // The token settles, whatever holder name the mirror or the caller carries.
+        let mut done = sink_settle(project, registry, "other", held.lease_token.unwrap());
+        done.cursor_seq = 5;
+        assert!(store.settle_event_sink(&done).await.unwrap());
+        assert!(
+            !store.settle_event_sink(&done).await.unwrap(),
+            "it settles once"
+        );
+        assert_eq!(store.event_sinks().await.unwrap()[0].cursor_seq, 5);
+    }
+);

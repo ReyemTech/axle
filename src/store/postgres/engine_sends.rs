@@ -12,19 +12,24 @@ use crate::store::{
 use super::PostgresStore;
 use super::common::{begin, parse_text};
 
-macro_rules! send_cols {
+// The lease and the next attempt are the effects queue's; the ledger keeps the action's
+// state, attempts and history. Callers add `WHERE e.scope_id = $1 AND e.send_key = $2`.
+macro_rules! send_select {
     () => {
-        "send_key, forge, host, repo_path, number, head_sha, rule, action_kind, \
-                    task_id, state, attempts, lease_token, lease_until, next_attempt_at, error_class, reason, \
-                    backfilled, claimed_at, finished_at, created_at, updated_at"
+        "SELECT e.send_key, e.forge, e.host, e.repo_path, e.number, e.head_sha, e.rule, \
+         e.action_kind, e.task_id, e.state, e.attempts, q.lease_token, q.lease_until, \
+         CASE WHEN q.state = 'pending' THEN q.next_attempt_at END AS next_attempt_at, \
+         e.error_class, e.reason, e.backfilled, e.claimed_at, e.finished_at, e.created_at, \
+         e.updated_at \
+         FROM engine_sends e LEFT JOIN effects_queue q \
+         ON q.scope_id = e.scope_id AND q.kind = 'engine_send' AND q.effect_key = e.send_key"
     };
 }
 
 const INSERT: &str = "INSERT INTO engine_sends
          (send_key, forge, host, repo_path, number, head_sha, rule, action_kind, task_id, state,
-          attempts, lease_token, lease_until, reason, backfilled, claimed_at, finished_at, created_at,
-          updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18)
+          attempts, reason, backfilled, claimed_at, finished_at, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $16)
      ON CONFLICT (scope_id, send_key) DO NOTHING";
 
 fn send_from(r: &PgRow) -> StoreResult<EngineSend> {
@@ -67,10 +72,10 @@ impl PostgresStore {
         let queued = sqlx::query("SELECT state,attempts,max_attempts,next_attempt_at,lease_token,lease_until,last_error_class FROM effects_queue WHERE scope_id=$1 AND kind='engine_send' AND effect_key=$2 FOR UPDATE")
             .bind(self.db.scope_id().as_uuid()).bind(c.send_key).fetch_one(&mut *tx).await?;
         let row = sqlx::query(concat!(
-            "SELECT ",
-            send_cols!(),
-            " FROM engine_sends WHERE send_key=$1 FOR UPDATE"
+            send_select!(),
+            " WHERE e.scope_id=$1 AND e.send_key=$2 FOR UPDATE OF e"
         ))
+        .bind(self.db.scope_id().as_uuid())
         .bind(c.send_key)
         .fetch_optional(&mut *tx)
         .await?
@@ -118,13 +123,13 @@ impl PostgresStore {
         } else if attempts >= max_attempts {
             sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE scope_id=$1 AND kind='engine_send' AND effect_key=$2")
                 .bind(self.db.scope_id().as_uuid()).bind(c.send_key).bind(c.now).execute(&mut *tx).await?;
-            sqlx::query("UPDATE engine_sends SET state='failed',lease_token=NULL,lease_until=NULL,updated_at=$3 WHERE scope_id=$1 AND send_key=$2")
+            sqlx::query("UPDATE engine_sends SET state='failed',updated_at=$3 WHERE scope_id=$1 AND send_key=$2")
                 .bind(self.db.scope_id().as_uuid()).bind(c.send_key).bind(c.now).execute(&mut *tx).await?;
             let row = sqlx::query(concat!(
-                "SELECT ",
-                send_cols!(),
-                " FROM engine_sends WHERE send_key=$1"
+                send_select!(),
+                " WHERE e.scope_id=$1 AND e.send_key=$2"
             ))
+            .bind(self.db.scope_id().as_uuid())
             .bind(c.send_key)
             .fetch_one(&mut *tx)
             .await?;
@@ -138,8 +143,8 @@ impl PostgresStore {
                 .bind(self.db.scope_id().as_uuid()).bind(c.send_key).bind(token).bind(c.now+c.lease).bind(c.now).bind(recover)
                 .fetch_optional(&mut *tx).await?.ok_or_else(|| crate::store::StoreError::Conflict("engine send queue claim lost".into()))?;
             if row.is_some() {
-                let n = sqlx::query("UPDATE engine_sends SET state='sending',attempts=$2,lease_token=$3,lease_until=$4,next_attempt_at=NULL,claimed_at=$5,finished_at=NULL,updated_at=$5 WHERE send_key=$1")
-                    .bind(c.send_key).bind(attempt).bind(token).bind(c.now+c.lease).bind(c.now).execute(&mut *tx).await?.rows_affected();
+                let n = sqlx::query("UPDATE engine_sends SET state='sending',attempts=$3,claimed_at=$4,finished_at=NULL,updated_at=$4 WHERE scope_id=$1 AND send_key=$2")
+                    .bind(self.db.scope_id().as_uuid()).bind(c.send_key).bind(attempt).bind(c.now).execute(&mut *tx).await?.rows_affected();
                 if n != 1 {
                     return Err(crate::store::StoreError::Corrupt(
                         "engine send queue row has no ledger row".into(),
@@ -158,8 +163,6 @@ impl PostgresStore {
                     .bind(c.task_id)
                     .bind(SendState::Sending.as_str())
                     .bind(attempt)
-                    .bind(token)
-                    .bind(c.now + c.lease)
                     .bind("")
                     .bind(false)
                     .bind(Some(c.now))
@@ -192,17 +195,18 @@ impl PostgresStore {
         } else {
             "done"
         };
-        let queue = sqlx::query("UPDATE effects_queue SET state=CASE WHEN $5=0 AND $4='pending' AND attempts>=max_attempts THEN 'dead' ELSE $4 END,attempts=attempts-$5,next_attempt_at=COALESCE($6,next_attempt_at),lease_token=NULL,lease_until=NULL,last_error_class=CASE WHEN $5=1 THEN NULL ELSE $7 END,updated_at=$8 WHERE scope_id=$1 AND kind='engine_send' AND effect_key=$2 AND state='leased' AND lease_token=$3 AND lease_until>$8")
+        let queue = sqlx::query("UPDATE effects_queue SET state=CASE WHEN $5=0 AND $4='pending' AND attempts>=max_attempts THEN 'dead' ELSE $4 END,attempts=attempts-$5,next_attempt_at=COALESCE($6,next_attempt_at),lease_token=NULL,lease_until=NULL,last_error_class=CASE WHEN $5=1 THEN NULL ELSE $7 END,updated_at=$8 WHERE scope_id=$1 AND kind='engine_send' AND effect_key=$2 AND state='leased' AND lease_token=$3 AND lease_until>$8 AND attempts=$9")
             .bind(self.db.scope_id().as_uuid()).bind(f.send_key).bind(f.lease_token).bind(queue_state).bind(i64::from(f.refund))
-            .bind(f.next_attempt_at).bind(if f.refund { None } else { f.error_class }).bind(f.now)
+            .bind(f.next_attempt_at).bind(if f.refund { None } else { f.error_class }).bind(f.now).bind(f.attempt)
             .execute(&mut *tx).await?.rows_affected();
         if queue != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
-        let n = sqlx::query("UPDATE engine_sends SET state=$3,error_class=$4,reason=$5,next_attempt_at=$6,lease_token=NULL,lease_until=NULL,finished_at=$7,updated_at=$8,attempts=attempts-$9 WHERE send_key=$1 AND attempts=$2 AND lease_token=$10 AND state='sending'")
-            .bind(f.send_key).bind(f.attempt).bind(f.state.as_str()).bind(f.error_class).bind(f.reason)
-            .bind(f.next_attempt_at).bind(finished).bind(f.now).bind(i64::from(f.refund)).bind(f.lease_token)
+        // The queue row above fenced the lease; the ledger records the outcome.
+        let n = sqlx::query("UPDATE engine_sends SET state=$3,error_class=$4,reason=$5,finished_at=$6,updated_at=$7,attempts=attempts-$8 WHERE scope_id=$1 AND send_key=$2 AND state='sending'")
+            .bind(self.db.scope_id().as_uuid()).bind(f.send_key).bind(f.state.as_str()).bind(f.error_class).bind(f.reason)
+            .bind(finished).bind(f.now).bind(i64::from(f.refund))
             .execute(&mut *tx).await?.rows_affected();
         if n != 1 {
             tx.rollback().await?;
@@ -228,8 +232,6 @@ impl PostgresStore {
             .bind(s.task_id)
             .bind(SendState::Sent.as_str())
             .bind(0_i64)
-            .bind(None::<Uuid>)
-            .bind(None::<time::OffsetDateTime>)
             .bind(s.reason)
             .bind(true)
             .bind(None::<time::OffsetDateTime>)
@@ -244,10 +246,10 @@ impl PostgresStore {
 
     pub(super) async fn engine_send(&self, send_key: &str) -> StoreResult<Option<EngineSend>> {
         sqlx::query(concat!(
-            "SELECT ",
-            send_cols!(),
-            " FROM engine_sends WHERE send_key = $1"
+            send_select!(),
+            " WHERE e.scope_id = $1 AND e.send_key = $2"
         ))
+        .bind(self.db.scope_id().as_uuid())
         .bind(send_key)
         .fetch_optional(&mut *self.db.read().await?)
         .await?
