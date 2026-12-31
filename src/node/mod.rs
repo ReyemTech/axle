@@ -138,9 +138,12 @@ impl Daemon {
                 if self.needs_login.contains_key(&o.name) {
                     o.login = "needs_login".into();
                 }
-                // Account settings can change between probes; refresh the opaque selection
-                // on every heartbeat and claim offer without exposing account names.
-                o.account_ref = harness::selected_account_ref(&self.home, &self.cfg, &o.name);
+                // The account a local run picks can change between probes (settings,
+                // auto-switch), so every heartbeat and claim reads it again. Docker and
+                // Kubernetes runs have no accounts.
+                if !matches!(self.cfg.executor(), config::DOCKER | config::K8S) {
+                    o.account_ref = harness::selected_account_ref(&self.home, &self.cfg, &o.name);
+                }
                 o
             })
             .collect()

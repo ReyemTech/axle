@@ -58,29 +58,33 @@ pub fn headroom_of(limits: &[AccountLimit], now: OffsetDateTime) -> Option<Headr
         .map(|used| Headroom { used })
 }
 
-/// Headroom for a fleet offer's selected account. A legacy offer with no selected reference
-/// is safe to judge only when its harness has readings for one distinct account; multiple
-/// accounts are ambiguous and therefore fail open.
-pub fn headroom_for_offer(
+/// Headroom of the account a fleet node's next run of `harness` launches with, from the
+/// node's readings. An offer that names its account (`account_ref`) is judged on that
+/// account's rows alone, so a newer reading of another account never decides it. A legacy
+/// offer without one is judged on the harness's rows only while at most one account has a
+/// usable reading: several are ambiguous and fail open.
+pub fn offer_headroom(
     rows: &[AccountLimit],
+    harness: &str,
     account_ref: Option<&str>,
     now: OffsetDateTime,
 ) -> Option<Headroom> {
-    if let Some(account_ref) = account_ref {
-        let selected: Vec<_> = rows
-            .iter()
-            .filter(|row| row.key.account_ref == account_ref)
-            .cloned()
-            .collect();
-        return headroom_of(&selected, now);
-    }
-    let accounts: std::collections::HashSet<_> = rows
+    let rows: Vec<AccountLimit> = rows
         .iter()
-        .map(|row| row.key.account_ref.as_str())
+        .filter(|l| l.key.harness == harness && account_ref.is_none_or(|r| l.key.account_ref == r))
+        .cloned()
         .collect();
-    (accounts.len() <= 1)
-        .then(|| headroom_of(rows, now))
-        .flatten()
+    if account_ref.is_none() {
+        let fresh: std::collections::HashSet<&str> = rows
+            .iter()
+            .filter(|l| limits::usable(l, now))
+            .map(|l| l.key.account_ref.as_str())
+            .collect();
+        if fresh.len() > 1 {
+            return None;
+        }
+    }
+    headroom_of(&rows, now)
 }
 
 /// Whether `headroom` holds its account at `limit_percent`: a usable reading at or above it.
@@ -167,6 +171,7 @@ mod tests {
                 used_percent: used,
                 resets_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::days(30)),
             },
+            account_name: None,
             plan: None,
             source: crate::store::LimitSource::ClaudeStatusline,
             session: None,
@@ -178,26 +183,31 @@ mod tests {
     #[test]
     fn offer_headroom_selects_one_account_and_fails_open_when_ambiguous() {
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let h =
+            |rows: &[AccountLimit], r: Option<&str>| offer_headroom(rows, "claude-code", r, now);
         let rows = [
-            account_limit("selected", 100.0, now),
+            account_limit("selected", 100.0, now - time::Duration::minutes(1)),
             account_limit("other", 10.0, now),
         ];
+        assert_eq!(h(&rows, Some("selected")), Some(Headroom { used: 100.0 }));
+        assert_eq!(h(&rows, Some("other")), Some(Headroom { used: 10.0 }));
+        assert_eq!(h(&rows, None), None, "two fresh accounts are ambiguous");
+        assert_eq!(h(&rows, Some("missing")), None);
+        assert_eq!(h(&rows[..1], None), Some(Headroom { used: 100.0 }));
         assert_eq!(
-            headroom_for_offer(&rows, Some("selected"), now),
-            Some(Headroom { used: 100.0 })
+            offer_headroom(&rows, "codex", Some("selected"), now),
+            None,
+            "another harness's rows never count"
         );
-        assert_eq!(headroom_for_offer(&rows, None, now), None);
-        assert_eq!(headroom_for_offer(&rows, Some("missing"), now), None);
-        assert_eq!(
-            headroom_for_offer(&rows[..1], None, now),
-            Some(Headroom { used: 100.0 })
-        );
-        let stale = [account_limit(
-            "selected",
-            100.0,
-            now - time::Duration::minutes(16),
-        )];
-        assert_eq!(headroom_for_offer(&stale, Some("selected"), now), None);
+        let old = now - time::Duration::minutes(16);
+        let stale = [account_limit("selected", 100.0, old)];
+        assert_eq!(h(&stale, Some("selected")), None);
+        // A legacy offer is not made ambiguous by an account that no longer reports.
+        let legacy = [
+            account_limit("old", 10.0, old),
+            account_limit("now", 100.0, now),
+        ];
+        assert_eq!(h(&legacy, None), Some(Headroom { used: 100.0 }));
     }
 
     #[test]

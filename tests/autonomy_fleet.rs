@@ -537,67 +537,156 @@ store_matrix!(
     }
 );
 
-store_matrix!(dispatch_uses_the_selected_account_reading, |store: Arc<
-    dyn Store,
->| async move {
+/// A reading for the account gate: `(host, account_ref, used percent, minutes the clock
+/// moves on after it)`.
+type Reading<'a> = (&'a str, &'a str, f64, i64);
+
+/// Queues one autonomy run on `macmini` before any reading, records `readings` in order,
+/// then has the node beat and claim offering claude-code on `selected` (signed out on a
+/// vault key when `vault`). Returns whether dispatch queues a second task and whether the
+/// claim takes a run: the two gates must agree.
+async fn account_gate(
+    store: Arc<dyn Store>,
+    selected: Option<&str>,
+    vault: bool,
+    readings: &[Reading<'_>],
+) -> (bool, bool) {
     let env = Env::new(store);
     let author = env.session("author").await;
-    let task = env.open(&author, "selected account at limit").await;
+    let first = env.open(&author, "first").await;
     env.clock.advance(Duration::hours(1));
     let node = env.node("macmini").await;
-    env.beat_offers(&node, &["claude-code"], "ok", Some("selected"))
+    let login = if vault { "needs_login" } else { "ok" };
+    if vault {
+        common::bind_vault_key(&*env.store, None, env.now()).await;
+    }
+    env.beat_offers(&node, &["claude-code"], login, selected)
         .await;
     env.set(&author, "work.autonomy", json!("pickup")).await;
     env.set(&author, "fleet.auto_dispatch", json!(true)).await;
-    env.reading_ref(&author, "macmini", "claude-code", "other", 10.0)
+    env.set(&author, "work.autonomy_idle_minutes", json!(5))
         .await;
-    env.clock.advance(Duration::seconds(1));
-    env.reading_ref(&author, "macmini", "claude-code", "selected", 100.0)
+    env.autonomy.tick().await.unwrap();
+    assert_eq!(
+        env.runs(first.id).await.len(),
+        1,
+        "queued before the readings"
+    );
+
+    for (host, account, used, then) in readings {
+        env.reading_ref(&author, host, "claude-code", account, *used)
+            .await;
+        env.clock.advance(Duration::minutes(*then));
+    }
+    // The second task sits its 5 minutes, well inside a reading's 15 fresh ones.
+    let second = env.open(&author, "second").await;
+    env.clock.advance(Duration::minutes(6));
+    env.beat_offers(&node, &["claude-code"], login, selected)
         .await;
-    assert_eq!(env.autonomy.tick().await.unwrap().routed, 0);
-    assert!(env.runs(task.id).await.is_empty());
+    env.autonomy.tick().await.unwrap();
+    let dispatched = !env.runs(second.id).await.is_empty();
+
+    let fleet = axle::service::fleet::FleetService::new(
+        env.store.clone(),
+        env.clock.clone(),
+        EventBus::new(env.store.clone(), env.clock.clone()),
+        env.tasks.clone(),
+        None,
+        Some(axle::delivery::seal::SecretKey::from_base64(TEST_KEY).unwrap()),
+    );
+    let req = axle::shared::fleet::ClaimRequest {
+        free: 1,
+        harnesses: vec![HarnessOffer {
+            name: "claude-code".into(),
+            version: "9.9.9".into(),
+            login: login.into(),
+            account_ref: selected.map(str::to_owned),
+        }],
+    };
+    let claimed = fleet.claim(&node, &req).await.unwrap().is_some();
+    (dispatched, claimed)
+}
+
+store_matrix!(
+    a_newer_healthy_reading_of_another_account_does_not_release_the_selected_one,
+    |store: Arc<dyn Store>| async move {
+        let readings = [
+            ("macmini", "selected", 100.0, 1),
+            ("macmini", "other", 10.0, 0),
+            ("macmini.f1", "other", 10.0, 0),
+        ];
+        let got = account_gate(store, Some("selected"), false, &readings).await;
+        assert_eq!(got, (false, false), "the selected account is spent");
+    }
+);
+
+store_matrix!(
+    a_newer_spent_reading_of_another_account_does_not_hold_the_selected_one,
+    |store: Arc<dyn Store>| async move {
+        let readings = [
+            ("macmini", "selected", 10.0, 1),
+            ("macmini", "other", 100.0, 0),
+            ("macmini.f1", "other", 100.0, 0),
+        ];
+        let got = account_gate(store, Some("selected"), false, &readings).await;
+        assert_eq!(got, (true, true), "the selected account has room");
+    }
+);
+
+store_matrix!(
+    a_selected_account_spent_on_a_slot_holds_the_node,
+    |store: Arc<dyn Store>| async move {
+        let readings = [("macmini.f1", "selected", 100.0, 0)];
+        let got = account_gate(store, Some("selected"), false, &readings).await;
+        assert_eq!(got, (false, false));
+    }
+);
+
+store_matrix!(
+    a_selected_account_without_a_reading_fails_open,
+    |store: Arc<dyn Store>| async move {
+        let readings = [("macmini", "other", 100.0, 0)];
+        let got = account_gate(store, Some("selected"), false, &readings).await;
+        assert_eq!(got, (true, true), "no reading for the selected account");
+    }
+);
+
+store_matrix!(a_stale_selected_reading_fails_open, |store: Arc<
+    dyn Store,
+>| async move {
+    let readings = [("macmini", "selected", 100.0, 20)];
+    let got = account_gate(store, Some("selected"), false, &readings).await;
+    assert_eq!(got, (true, true), "the selected reading is stale");
 });
 
 store_matrix!(
-    newer_other_account_readings_do_not_hold_dispatch_or_claim,
+    a_legacy_offer_with_one_account_is_still_gated,
     |store: Arc<dyn Store>| async move {
-        let env = Env::new(store);
-        let author = env.session("author").await;
-        let task = env.open(&author, "selected account has room").await;
-        env.clock.advance(Duration::hours(1));
-        let node = env.node("macmini").await;
-        env.beat_offers(&node, &["claude-code"], "ok", Some("selected"))
-            .await;
-        env.set(&author, "work.autonomy", json!("pickup")).await;
-        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
-        env.reading_ref(&author, "macmini", "claude-code", "selected", 10.0)
-            .await;
-        env.clock.advance(Duration::seconds(1));
-        env.reading_ref(&author, "macmini", "claude-code", "other", 100.0)
-            .await;
-        env.reading_ref(&author, "macmini.f1", "claude-code", "other", 100.0)
-            .await;
-        assert_eq!(env.autonomy.tick().await.unwrap().routed, 1);
+        let readings = [("macmini", "native", 100.0, 0)];
+        let got = account_gate(store, None, false, &readings).await;
+        assert_eq!(got, (false, false));
+    }
+);
 
-        let fleet = axle::service::fleet::FleetService::new(
-            env.store.clone(),
-            env.clock.clone(),
-            EventBus::new(env.store.clone(), env.clock.clone()),
-            env.tasks.clone(),
-            None,
-            None,
+store_matrix!(
+    a_legacy_offer_with_several_accounts_fails_open,
+    |store: Arc<dyn Store>| async move {
+        let readings = [("macmini", "one", 100.0, 1), ("macmini.f1", "two", 10.0, 0)];
+        let got = account_gate(store, None, false, &readings).await;
+        assert_eq!(
+            got,
+            (true, true),
+            "ambiguous: which account runs is unknown"
         );
-        let req = axle::shared::fleet::ClaimRequest {
-            free: 1,
-            harnesses: vec![HarnessOffer {
-                name: "claude-code".into(),
-                version: "9.9.9".into(),
-                login: "ok".into(),
-                account_ref: Some("selected".into()),
-            }],
-        };
-        let claimed = fleet.claim(&node, &req).await.unwrap();
-        assert_eq!(claimed.unwrap().task, task.id.as_uuid());
+    }
+);
+
+store_matrix!(
+    a_vault_keyed_offer_skips_the_selected_account_gate,
+    |store: Arc<dyn Store>| async move {
+        let readings = [("macmini", "selected", 100.0, 0)];
+        let got = account_gate(store, Some("selected"), true, &readings).await;
+        assert_eq!(got, (true, true), "the vault key spends no subscription");
     }
 );
 
