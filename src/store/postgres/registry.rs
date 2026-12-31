@@ -212,8 +212,17 @@ impl PostgresStore {
             let held: Option<i32> = match x.project_id {
                 Some(p) => sqlx::query_scalar("SELECT 1 FROM effects_queue WHERE scope_id = axl_current_scope() AND kind = $1 AND effect_key = $2 AND lease_token::text = $3 AND state = 'leased' FOR UPDATE")
                     .bind(PROJECT_CONFIG_SYNC).bind(p.to_string()).bind(token).fetch_optional(&mut *tx).await?,
-                None => sqlx::query_scalar("SELECT 1 FROM config_bindings b JOIN effects_queue q ON q.scope_id = b.scope_id AND q.kind = 'config_sync' AND q.effect_key = 'binding' WHERE b.scope_id = axl_current_scope() AND q.state = 'leased' AND q.lease_token = $1 FOR UPDATE OF b")
-                    .bind(crate::store::config_sync_lease_token(token)).fetch_optional(&mut *tx).await?,
+                None => {
+                    // The binding first, then the queue row (the order a re-bind takes); the
+                    // second statement reads the token after the binding lock is held.
+                    let bound: Option<i32> = sqlx::query_scalar("SELECT 1 FROM config_bindings WHERE scope_id = axl_current_scope() FOR UPDATE")
+                        .fetch_optional(&mut *tx).await?;
+                    match bound {
+                        Some(_) => sqlx::query_scalar("SELECT 1 FROM effects_queue WHERE scope_id = axl_current_scope() AND kind = 'config_sync' AND effect_key = 'binding' AND state = 'leased' AND lease_token = $1 FOR UPDATE")
+                            .bind(crate::store::config_sync_lease_token(token)).fetch_optional(&mut *tx).await?,
+                        None => None,
+                    }
+                }
             };
             if held.is_none() {
                 return Err(StoreError::NotFound(LEASE_LOST));

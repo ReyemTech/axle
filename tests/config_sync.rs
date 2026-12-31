@@ -1514,3 +1514,53 @@ store_matrix_raw!(
         );
     }
 );
+
+// A sync whose lease lapsed and was taken by another cannot write the workspace file, and a
+// re-bind revokes the new holder's token as well.
+store_matrix!(
+    a_retaken_or_rebound_lease_fences_the_snapshot_write,
+    |store: Arc<dyn Store>| async move {
+        use axle::store::{ConfigSnapshotWrite, LEASE_LOST, StoreError};
+        let s = store.as_ref();
+        let bind = |repo_id| ConfigBindingWrite {
+            repo_id,
+            repo: "acme/ws".into(),
+            branch: "main".into(),
+            trust_merges: false,
+            now: NOW,
+        };
+        let snapshot = || ConfigSnapshotWrite {
+            id: uuid::Uuid::now_v7(),
+            project_id: None,
+            source_id: None,
+            commit_sha: sha('a'),
+            path: "axle.toml".into(),
+            blob_sha: None,
+            parsed_json: Some(json!({ "settings": {}, "lock": [] })),
+            errors: json!([]),
+            state: "applied".into(),
+            created_at: NOW,
+        };
+        let lost = |r: Result<_, StoreError>| matches!(r, Err(StoreError::NotFound(LEASE_LOST)));
+        s.put_config_binding(&bind(7)).await.unwrap();
+        let lapse = NOW + Duration::minutes(2);
+        s.claim_config_sync("old", lapse, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        s.claim_config_sync("new", lapse + Duration::minutes(2), lapse)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lost(
+            s.apply_config_snapshot(&snapshot(), None, None, &[], Some("old"))
+                .await
+        ));
+        s.put_config_binding(&bind(8)).await.unwrap();
+        assert!(lost(
+            s.apply_config_snapshot(&snapshot(), None, None, &[], Some("new"))
+                .await
+        ));
+        assert!(s.live_config_snapshots().await.unwrap().is_empty());
+    }
+);
