@@ -76,13 +76,11 @@ impl DeliveryService {
             .list_project_delivery()
             .await?
             .into_iter()
-            .filter(|d| {
-                !d.stages.is_empty() && d.github_enabled && d.repo.as_deref() == Some(&row)
-            })
+            .filter(|d| !d.stages.is_empty() && d.github_enabled && d.repo.as_deref() == Some(&row))
             .collect();
         for d in projects {
-            let settings = crate::service::settings::effective(&*self.store, Some(d.project_id))
-                .await?;
+            let settings =
+                crate::service::settings::effective(&*self.store, Some(d.project_id)).await?;
             if settings.triage_unlinked_prs() {
                 self.triage_project(tasks, forge_repo, repo, d.project_id, recent)
                     .await?;
@@ -132,8 +130,8 @@ impl DeliveryService {
         let marks = self.store.engine_marks_of_rule(RULE, &keys).await?;
         let linked = self.store.linked_pr_numbers(&row, &numbers).await?;
         // Only the tasks a mark records are triage tasks Axle opened.
-        let ours: Vec<(i64, crate::domain::Task)> = live
-            .into_iter()
+        let ours: Vec<&(i64, crate::domain::Task)> = live
+            .iter()
             .filter(|(n, t)| {
                 marks
                     .iter()
@@ -141,7 +139,7 @@ impl DeliveryService {
             })
             .collect();
         let mut open = 0;
-        for (n, t) in &ours {
+        for (n, t) in ours {
             let closed = recent.iter().any(|p| p.number == *n && !p.open);
             if linked.contains(n) || closed {
                 if let Err(e) = tasks.cancel(Caller::Human, t.id).await {
@@ -195,19 +193,37 @@ impl DeliveryService {
             if !won {
                 continue;
             }
-            let task = tasks
-                .create(
-                    Caller::Human,
-                    NewTask {
-                        project_id: project,
-                        title: format!("{TITLE_PREFIX}{}: {}", pull.number, quote(&cap_chars(&pull.title, 200))),
-                        body: body(repo, pull),
-                        requires_plan: Some(false),
-                        priority: Some(Priority::Normal),
-                        ..NewTask::default()
-                    },
-                )
-                .await?;
+            // A task an earlier attempt created but could not record: adopted, not doubled.
+            let first = tried.iter().map(|m| m.created_at).min();
+            let earlier = first.and_then(|since| {
+                live.iter().find(|(n, t)| {
+                    *n == pull.number
+                        && matches!(t.created_by, crate::domain::Actor::Human)
+                        && t.created_at >= since
+                })
+            });
+            let task = match earlier {
+                Some((_, t)) => t.clone(),
+                None => {
+                    tasks
+                        .create(
+                            Caller::Human,
+                            NewTask {
+                                project_id: project,
+                                title: format!(
+                                    "{TITLE_PREFIX}{}: {}",
+                                    pull.number,
+                                    quote(&cap_chars(&pull.title, 200))
+                                ),
+                                body: body(repo, pull),
+                                requires_plan: Some(false),
+                                priority: Some(Priority::Normal),
+                                ..NewTask::default()
+                            },
+                        )
+                        .await?
+                }
+            };
             self.store
                 .merge_engine_mark(&EngineMarkWrite {
                     key: &key,

@@ -2752,53 +2752,52 @@ fn live(tasks: &[(String, TaskStatus)]) -> Vec<&str> {
         .collect()
 }
 
-store_matrix!(
-    triage_opens_one_task_per_unlinked_pr,
-    |store| async move {
-        let f = fx(store).await;
-        let p = f.triager();
-        let pulls = [
-            recent(40, "feat/x", "Add thing", true),
-            recent(9, "feat/linked", "Linked", true),
-        ];
-        // Off by default: nothing.
-        p.link_recent(&repo(), &pulls).await.unwrap();
-        assert!(f.triage_tasks().await.is_empty());
-        // On: two passes open one task for #40, none for the linked #9.
-        f.triage_on().await;
-        p.link_recent(&repo(), &pulls).await.unwrap();
-        p.link_recent(&repo(), &pulls).await.unwrap();
-        let all = f.triage_tasks().await;
-        assert_eq!(live(&all), ["Triage PR #40: Add thing"], "{all:?}");
-        // At most three open per project; the rest wait.
-        let more: Vec<_> = (41..46)
-            .map(|n| recent(n, &format!("feat/{n}"), "More", true))
-            .collect();
-        p.link_recent(&repo(), &more).await.unwrap();
-        assert_eq!(live(&f.triage_tasks().await).len(), 3);
-        // A slot frees when a triage task is done: the next pass fills it.
-        let t40 = f
-            .store
-            .list_tasks(&axle::store::TaskFilter {
-                project: Some(f.project.id),
-                title: Some("Triage PR #40".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .remove(0);
-        f.tasks.cancel(Caller::Human, t40.id).await.unwrap();
-        p.link_recent(&repo(), &more).await.unwrap();
-        assert_eq!(live(&f.triage_tasks().await).len(), 3);
-        // #40 is triaged once, ever: no second task after its first one ended.
-        p.link_recent(&repo(), &pulls).await.unwrap();
-        let all = f.triage_tasks().await;
-        assert_eq!(
-            all.iter().filter(|(t, _)| t.starts_with("Triage PR #40")).count(),
-            1
-        );
-    }
-);
+store_matrix!(triage_opens_one_task_per_unlinked_pr, |store| async move {
+    let f = fx(store).await;
+    let p = f.triager();
+    let pulls = [
+        recent(40, "feat/x", "Add thing", true),
+        recent(9, "feat/linked", "Linked", true),
+    ];
+    // Off by default: nothing.
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    assert!(f.triage_tasks().await.is_empty());
+    // On: two passes open one task for #40, none for the linked #9.
+    f.triage_on().await;
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    let all = f.triage_tasks().await;
+    assert_eq!(live(&all), ["Triage PR #40: Add thing"], "{all:?}");
+    // At most three open per project; the rest wait.
+    let more: Vec<_> = (41..46)
+        .map(|n| recent(n, &format!("feat/{n}"), "More", true))
+        .collect();
+    p.link_recent(&repo(), &more).await.unwrap();
+    assert_eq!(live(&f.triage_tasks().await).len(), 3);
+    // A slot frees when a triage task is done: the next pass fills it.
+    let t40 = f
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(f.project.id),
+            title: Some("Triage PR #40".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    f.tasks.cancel(Caller::Human, t40.id).await.unwrap();
+    p.link_recent(&repo(), &more).await.unwrap();
+    assert_eq!(live(&f.triage_tasks().await).len(), 3);
+    // #40 is triaged once, ever: no second task after its first one ended.
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    let all = f.triage_tasks().await;
+    assert_eq!(
+        all.iter()
+            .filter(|(t, _)| t.starts_with("Triage PR #40"))
+            .count(),
+        1
+    );
+});
 
 store_matrix!(triage_closes_when_pr_linked, |store| async move {
     let f = fx(store).await;
@@ -2827,7 +2826,10 @@ store_matrix!(triage_closes_when_pr_linked, |store| async move {
     let all = f.triage_tasks().await;
     assert_eq!(
         all,
-        [("Triage PR #53: Real work".to_string(), TaskStatus::Cancelled)]
+        [(
+            "Triage PR #53: Real work".to_string(),
+            TaskStatus::Cancelled
+        )]
     );
     // A closed PR's triage task is cancelled too.
     let open = vec![recent(54, "feat/gone", "Gone", true)];
@@ -2837,4 +2839,48 @@ store_matrix!(triage_closes_when_pr_linked, |store| async move {
         .await
         .unwrap();
     assert!(live(&f.triage_tasks().await).is_empty());
+});
+
+store_matrix!(triage_adopts_an_unrecorded_task, |store| async move {
+    let f = fx(store).await;
+    f.triage_on().await;
+    // An earlier attempt claimed #40 and created its task, but never recorded it.
+    let key = repo().key(40);
+    f.store
+        .put_engine_mark(&axle::store::EngineMarkWrite {
+            key: &key,
+            head_sha: "open",
+            rule: "pr_triage",
+            detail: &serde_json::json!({}),
+            now: f.clock.now(),
+        })
+        .await
+        .unwrap();
+    let orphan = f
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: f.project.id,
+                title: "Triage PR #40: Add thing".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pulls = [recent(40, "feat/x", "Add thing", true)];
+    // A fresh claim: nobody retries yet.
+    f.triager().link_recent(&repo(), &pulls).await.unwrap();
+    assert_eq!(f.triage_tasks().await.len(), 1);
+    // A stale one: the retry adopts the orphan instead of opening a second task.
+    f.clock.advance(Duration::minutes(6));
+    f.triager().link_recent(&repo(), &pulls).await.unwrap();
+    assert_eq!(f.triage_tasks().await.len(), 1);
+    let marks = f.store.engine_marks(&key).await.unwrap();
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.detail["task"] == serde_json::json!(orphan.id.to_string())),
+        "{marks:?}"
+    );
 });
