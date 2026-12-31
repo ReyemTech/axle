@@ -1,0 +1,8 @@
+# Given an "all" source with auto_install on and a machine-wide Never install approval,
+# when a plain put re-saves it for [web], then it still applies to "all";
+# when set_source_applies_to([web]) replaces the list, then it applies to [web],
+# auto_install is off, the approval stands, web asks once and another project does not.
+[[spec]]
+name = "replace-narrows-applies-to"
+run = "cargo nextest run -E 'test(/^store_plugin_installs::replacing_applies_to_narrows_a_source/)'"
+expect = "fail"
