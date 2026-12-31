@@ -245,7 +245,10 @@ fn a_skipped_rule_does_not_run() {
     assert_eq!(json["rules"][0]["id"], "x");
     assert_eq!(json["rules"][0]["status"], "skip");
     assert_eq!(json["rules"][0]["note"], "skipped with --skip");
-    assert!(!repo.0.join("bin/bad.files").exists(), "the skipped rule ran");
+    assert!(
+        !repo.0.join("bin/bad.files").exists(),
+        "the skipped rule ran"
+    );
     assert!(
         stderr(&out).contains("--skip nope matches no rule"),
         "{}",
