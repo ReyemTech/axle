@@ -1028,3 +1028,267 @@ fn an_interrupted_check_stops_the_reviewers() {
         assert!(gone, "the reviewer's child {sleeper} still runs");
     }
 }
+
+const DRAFT_RULES: &str = ".axle/rules.toml.draft";
+
+fn workflow(repo: &Path, name: &str, yaml: &str) {
+    let dir = repo.join(".github/workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), yaml).unwrap();
+}
+
+fn import_ci(repo: &Path, args: &[&str]) -> Output {
+    let mut init = vec!["init", "--from-ci"];
+    init.extend_from_slice(args);
+    axl(repo, &init)
+}
+
+#[test]
+fn init_from_ci_generates_a_deterministic_parseable_rust_draft() {
+    let repo = repo();
+    let dir = &repo.0;
+    workflow(dir, "ci.yml", include_str!("fixtures/check-init/rust.yml"));
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::write(dir.join("scripts/check-local.sh"), "touch sentinel\n").unwrap();
+    let out = isolated(&mut Command::new(AXL), dir)
+        .current_dir(dir.join("src"))
+        .args(["check", "init", "--from-ci"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read_to_string(dir.join(DRAFT_RULES)).unwrap();
+    let parsed = axle::check::parse(&draft).unwrap();
+    assert_eq!(parsed.len(), 5, "{draft}");
+    use axle::check::Action::Run;
+    assert_eq!(parsed[0].action, Run("cargo fmt --check".into()));
+    assert_eq!(
+        parsed[1].action,
+        Run("cargo clippy --all-targets -- -D warnings".into())
+    );
+    assert!(parsed[1].timeout.as_secs() >= 180);
+    assert!(parsed[1].paths.as_ref().unwrap().is_match("src/main.rs"));
+    assert!(parsed[1].paths.as_ref().unwrap().is_match("tests/cli.rs"));
+    assert!(!parsed[1].paths.as_ref().unwrap().is_match("docs/cli.md"));
+    assert!(draft.contains("test suite"), "{draft}");
+    assert!(draft.contains("cache action"), "{draft}");
+    assert!(draft.contains("setup action"), "{draft}");
+    assert!(draft.contains("shell syntax"), "{draft}");
+    assert!(!dir.join(".axle/rules.toml").exists());
+    assert!(!dir.join("sentinel").exists());
+
+    std::fs::remove_file(dir.join(DRAFT_RULES)).unwrap();
+    assert!(import_ci(dir, &[]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(dir.join(DRAFT_RULES)).unwrap(),
+        draft
+    );
+}
+
+#[test]
+fn init_from_ci_understands_node_tool_wrappers_and_working_directory() {
+    let repo = repo();
+    let dir = &repo.0;
+    workflow(
+        dir,
+        "node.yaml",
+        include_str!("fixtures/check-init/node.yaml"),
+    );
+    std::fs::create_dir(dir.join("site")).unwrap();
+    let out = import_ci(dir, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read_to_string(dir.join(DRAFT_RULES)).unwrap();
+    let parsed = axle::check::parse(&draft).unwrap();
+    assert_eq!(parsed.len(), 4, "{draft}");
+    for rule in &parsed {
+        let axle::check::Action::Run(command) = &rule.action else {
+            panic!("expected a run rule");
+        };
+        assert!(command.starts_with("cd ./site && "), "{command}");
+        assert!(rule.paths.is_none());
+    }
+    assert!(draft.contains("test suite"), "{draft}");
+}
+
+#[test]
+fn init_from_ci_comments_exclusions_without_exposing_workflow_commands() {
+    let repo = repo();
+    let dir = &repo.0;
+    workflow(
+        dir,
+        "ci.yml",
+        include_str!("fixtures/check-init/services.yml"),
+    );
+    let out = import_ci(dir, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read_to_string(dir.join(DRAFT_RULES)).unwrap();
+    assert_eq!(axle::check::parse(&draft).unwrap().len(), 3, "{draft}");
+    for reason in [
+        "services",
+        "matrix",
+        "credentials",
+        "deployment",
+        "expression",
+    ] {
+        assert!(draft.contains(reason), "missing {reason} in {draft}");
+    }
+    assert!(!draft.contains("\nrun = \"touch sentinel\""));
+    assert!(!draft.contains("secrets.READ_ONLY"));
+    assert!(!dir.join("sentinel").exists());
+}
+
+#[test]
+fn init_from_ci_preserves_existing_files_and_requires_an_explicit_write() {
+    let repo = repo();
+    let dir = &repo.0;
+    workflow(
+        dir,
+        "ci.yml",
+        "on: push\njobs: { lint: { steps: [{run: cargo fmt --check}] } }\n",
+    );
+    rules(dir, "# existing rules\n");
+    let out = import_ci(dir, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read(dir.join(DRAFT_RULES)).unwrap();
+    assert!(!import_ci(dir, &[]).status.success());
+    assert!(!import_ci(dir, &["--write"]).status.success());
+    assert_eq!(std::fs::read(dir.join(DRAFT_RULES)).unwrap(), draft);
+    assert_eq!(
+        std::fs::read(dir.join(".axle/rules.toml")).unwrap(),
+        b"# existing rules\n"
+    );
+
+    std::fs::remove_file(dir.join(".axle/rules.toml")).unwrap();
+    let out = import_ci(dir, &["--write"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(std::fs::read(dir.join(".axle/rules.toml")).unwrap(), draft);
+    assert_eq!(std::fs::read(dir.join(DRAFT_RULES)).unwrap(), draft);
+}
+
+#[test]
+fn init_from_ci_rejects_conflicting_invocations() {
+    let repo = repo();
+    workflow(&repo.0, "ci.yml", "on: push\njobs: {}\n");
+    for args in [
+        &["init", "--write"][..],
+        &["init", "--from-ci", "--all"][..],
+        &["--json", "init", "--from-ci"][..],
+        &["--no-report", "init", "--from-ci"][..],
+        &["--review", "codex:clean", "init", "--from-ci"][..],
+        &["--reason", "a=b", "init", "--from-ci"][..],
+    ] {
+        let out = axl(&repo.0, args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr(&out));
+    }
+    assert!(!repo.0.join(DRAFT_RULES).exists());
+}
+
+#[test]
+fn init_from_ci_rejects_malformed_unbounded_or_ambiguous_yaml() {
+    let repo = repo();
+    let dir = &repo.0;
+    let deep = format!("jobs: {}x{}\n", "[".repeat(128), "]".repeat(128));
+    let big = "#".repeat(2 * 1024 * 1024);
+    for (yaml, reason) in [
+        ("jobs: [\n", "YAML"),
+        ("jobs: &jobs {}\nother: *jobs\n", "anchor"),
+        ("jobs: !custom {}\n", "tag"),
+        ("jobs: {}\njobs: {}\n", "duplicate"),
+        ("jobs: {}\n---\njobs: {}", "document"),
+        (&deep, "nesting"),
+        (&big, "size"),
+    ] {
+        workflow(dir, "ci.yml", yaml);
+        let out = import_ci(dir, &[]);
+        assert!(!out.status.success(), "{yaml:.100}");
+        assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+        assert!(!dir.join(DRAFT_RULES).exists());
+    }
+}
+
+#[test]
+fn init_from_ci_handles_unrestricted_events_and_unsupported_filters() {
+    let repo = repo();
+    let dir = &repo.0;
+    let job = "jobs: { lint: { steps: [{run: cargo fmt --check}] } }\n";
+    let check = |triggers: &str, count| {
+        workflow(dir, "ci.yml", &format!("{triggers}\n{job}"));
+        let out = import_ci(dir, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let draft = std::fs::read_to_string(dir.join(DRAFT_RULES)).unwrap();
+        assert_eq!(axle::check::parse(&draft).unwrap().len(), count);
+        std::fs::remove_file(dir.join(DRAFT_RULES)).unwrap();
+        draft
+    };
+    let draft = check("on: {push: {paths: ['src/**']}, pull_request: null}", 1);
+    assert!(!draft.contains("paths = "), "{draft}");
+    let draft = check("on: {push: {paths: ['src/**', '!src/generated/**']}}", 0);
+    assert!(draft.contains("negated path"), "{draft}");
+    let draft = check("on: {pull_request: {paths-ignore: ['docs/**']}}", 0);
+    assert!(draft.contains("paths-ignore"), "{draft}");
+}
+
+#[cfg(unix)]
+#[test]
+fn init_from_ci_rejects_symlinked_inputs_and_output_directory() {
+    use std::os::unix::fs::symlink;
+
+    let repo = repo();
+    let dir = &repo.0;
+    let outside = temp_dir();
+    let yaml = "on: push\njobs: { lint: { steps: [{run: cargo fmt --check}] } }\n";
+    workflow(dir, "ci.yml", yaml);
+    std::fs::write(outside.0.join("other.yml"), yaml).unwrap();
+    let link = dir.join(".github/workflows/other.yml");
+    symlink(outside.0.join("other.yml"), &link).unwrap();
+    assert!(stderr(&import_ci(dir, &[])).contains("symlink"));
+    std::fs::remove_file(link).unwrap();
+
+    symlink(&outside.0, dir.join(".axle")).unwrap();
+    for args in [&[][..], &["--write"][..]] {
+        let out = import_ci(dir, args);
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("symlink"), "{}", stderr(&out));
+    }
+    assert!(!outside.0.join("rules.toml").exists());
+    assert!(!outside.0.join("rules.toml.draft").exists());
+}
+
+#[test]
+fn init_from_ci_keeps_a_cargo_lock_flag_used_by_local_rules() {
+    let repo = repo();
+    workflow(
+        &repo.0,
+        "ci.yml",
+        "on: push\njobs: { lint: { steps: [{run: cargo clippy --locked}] } }\n",
+    );
+    rules(
+        &repo.0,
+        "[[rule]]\nid = 'lint'\nrun = 'cargo clippy --locked'\n",
+    );
+    let out = import_ci(&repo.0, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read_to_string(repo.0.join(DRAFT_RULES)).unwrap();
+    let parsed = axle::check::parse(&draft).unwrap();
+    assert_eq!(
+        parsed[0].action,
+        axle::check::Action::Run("cargo clippy --locked".into())
+    );
+}
+
+#[test]
+fn init_from_ci_escapes_source_labels_in_comments() {
+    let repo = repo();
+    workflow(
+        &repo.0,
+        "file\n[[rule]].yml",
+        "on: push\njobs: {\"bad\\nid = 'injected'\": {steps: [{run: cargo fmt --check}]} }\n",
+    );
+    let out = import_ci(&repo.0, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let draft = std::fs::read_to_string(repo.0.join(DRAFT_RULES)).unwrap();
+    assert_eq!(axle::check::parse(&draft).unwrap().len(), 1, "{draft}");
+    assert!(
+        draft.contains("file\\n[[rule]].yml / bad\\nid = "),
+        "{draft}"
+    );
+}

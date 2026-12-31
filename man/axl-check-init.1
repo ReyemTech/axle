@@ -1,0 +1,25 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-check-init 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-check\-init \- Draft local guardrail rules from GitHub Actions workflows
+.SH SYNOPSIS
+\fBaxl check init\fR \fB\-\-from\-ci\fR [\fB\-\-write\fR]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Draft local guardrail rules from GitHub Actions workflows
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-\-from\-ci\fR
+Read workflows and write .axle/rules.toml.draft for review
+.TP
+\fB\-\-write\fR
+Write .axle/rules.toml directly, only if it does not exist
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help

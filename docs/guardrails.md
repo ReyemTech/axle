@@ -16,6 +16,34 @@ dependency. Never block to hold a claim; a running subagent or an open PR keeps 
 end the turn. A wait on an open, unstarted task returns a hint to add a `blocked-by` link and
 call `task_release`.
 
+## Draft rules from GitHub Actions
+
+Run from anywhere inside the repository.
+
+```sh
+axl check init --from-ci
+```
+
+Axle reads the repository's `.github/workflows/*.yml` and `*.yaml` files and creates
+`.axle/rules.toml.draft`. Review each generated command, its scripts and its path filters.
+Copy the reviewed rules into `.axle/rules.toml` or merge them into the existing file.
+When you want to create a new live rules file directly, use
+`axl check init --from-ci --write`. Both forms create a new file and refuse to replace
+their destination. A later `axl check` runs the live rules with your local permissions.
+
+The importer recognizes single-command formatting checks, linters, static analyzers and
+direct repository scripts. It assigns local timeouts and drops Cargo's `--locked` flag
+when the same command does not already appear in the live local rules. It takes positive
+`push` and `pull_request` path filters together. If either event has no path filter, the
+rule applies to every change. Check wildcard behavior when reviewing the draft because
+Axle evaluates the copied filters with globset syntax.
+
+Comments identify skipped workflow steps and give the reason. They cover test suites,
+service containers, credentials, deployments, matrix jobs, actions (including setup and
+cache), complex shell commands, and unsupported path filters such as `paths-ignore` or
+negation. Importing only reads workflow data and validates the draft with Axle's rules
+parser. It runs no workflow steps and posts no check result.
+
 ## The rules file
 
 ```toml

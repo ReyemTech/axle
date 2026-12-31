@@ -1,0 +1,15 @@
+on: [push, pull_request]
+jobs:
+  lint:
+    defaults:
+      run:
+        working-directory: site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+      - run: npm ci
+      - run: npx prettier --check '**/*.{md,js}'
+      - run: npm exec -- eslint "src files"
+      - run: npm run lint
+      - run: npm test
+      - run: pnpm exec markdownlint-cli2 '**/*.md'

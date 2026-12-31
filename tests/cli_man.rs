@@ -132,6 +132,19 @@ fn one_man_page_per_visible_command_each_with_name_and_synopsis() {
             "axl.1 links {page}, which does not exist"
         );
     }
+    // An optional subcommand with its own arguments has a separate usage line.
+    let check = &pages["axl-check.1"];
+    let synopsis = check.split(".SH SYNOPSIS\n").nth(1).unwrap();
+    assert!(
+        !synopsis.lines().next().unwrap().contains("command"),
+        "{check}"
+    );
+    assert!(
+        synopsis.contains("\n.br\n\\fBaxl check\\fR <\\fIcommand\\fR>"),
+        "{check}"
+    );
+    let init = &pages["axl-check-init.1"];
+    assert!(init.contains("axl check init"), "{init}");
     // A nested page names the command as typed and links its own subcommands.
     let github = &pages["axl-github.1"];
     assert!(github.contains("\\fBaxl github\\fR"), "{github}");
