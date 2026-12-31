@@ -1,0 +1,11 @@
+# ci-guardrails-step: the thin job checks out depth 2 and runs axl-thin check --no-report
+# --json on pull_request only.
+[[spec]]
+name = "ci-guardrails-step"
+run = "grep -q 'axl-thin check --no-report --json' .github/workflows/ci.yml"
+
+# check-skip-flag: with a failing run rule x, axl check --skip x exits 0 and x shows skip
+# with the note.
+[[spec]]
+name = "check-skip-flag"
+run = "cargo nextest run -E 'test(/a_skipped_rule_does_not_run/)'"

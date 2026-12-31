@@ -232,6 +232,31 @@ fn a_rule_whose_paths_match_nothing_is_skipped() {
 }
 
 #[test]
+fn a_skipped_rule_does_not_run() {
+    let repo = repo();
+    let bad = rule_bin(&repo.0, "bad", "exit 1");
+    rules(
+        &repo.0,
+        &format!("[[rule]]\nid = \"x\"\nrun = \"{}\"\n", bad.display()),
+    );
+    let out = axl(&repo.0, &["--json", "--skip", "x", "--skip", "nope"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["rules"][0]["id"], "x");
+    assert_eq!(json["rules"][0]["status"], "skip");
+    assert_eq!(json["rules"][0]["note"], "skipped with --skip");
+    assert!(
+        !repo.0.join("bin/bad.files").exists(),
+        "the skipped rule ran"
+    );
+    assert!(
+        stderr(&out).contains("--skip nope matches no rule"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
 fn a_rule_that_times_out_blocks() {
     let repo = repo();
     let slow = rule_bin(&repo.0, "slow", "sleep 30");

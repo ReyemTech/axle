@@ -163,6 +163,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          # The PR's merge commit and its first parent (the base), for `axl check` below.
+          fetch-depth: 2
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
@@ -182,6 +184,23 @@ jobs:
             echo "::error::the thin axl depends on a server-only crate (above)"
             exit 1
           fi
+      # The repository's guardrails (.axle/rules.toml, docs/guardrails.md) on the PR's diff,
+      # with the axl-thin `cargo test -p axl` built. Advisory (continue-on-error) until CI
+      # has an override path for a blocking rule, e.g. a PR label.
+      - name: Guardrails (axl check on the PR diff, advisory)
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        env:
+          AXL_CHECK_REVIEWER: 'off'
+        run: |
+          git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
+          git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$GITHUB_BASE_REF"
+          out="$RUNNER_TEMP/check.json"; rc=0
+          target/debug/axl-thin check --no-report --json > "$out" || rc=$?
+          jq -r '.rules[]? | "\(.id): \(.status) \(.note // "")\n\(.output // "")"' "$out"
+          jq -r '.rules[]? | select(.status=="block") | "::warning title=axl check::\(.id) blocks"' "$out"
+          jq -e '.rules | length > 0' "$out" >/dev/null || { echo "::error::axl check checked nothing"; exit 1; }
+          exit "$rc"
 
   # The minimum supported Rust version (`rust-version` in Cargo.toml) still compiles every
   # target. Bump the toolchain here and `rust-version` together; the first step fails when

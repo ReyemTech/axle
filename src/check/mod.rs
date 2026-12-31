@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 /// The rules file, relative to the repository root.
 pub const RULES_FILE: &str = ".axle/rules.toml";
+/// The note of a rule the caller skipped with `axl check --skip`.
+pub const SKIPPED_NOTE: &str = "skipped with --skip";
 /// A rule's timeout when it names none, in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// The environment variable that carries the changed files to each rule, one per line.
@@ -153,7 +155,7 @@ pub enum Status {
     Block,
     /// It would block, and the caller gave a reason.
     Override,
-    /// It did not run (its `paths` or `unless_changed`), or its question got no answer: neither
+    /// It did not run (its `paths` or `unless_changed`, or `--skip`), or its question got no answer: neither
     /// passed nor blocking. `note` says why.
     Skip,
 }
@@ -198,7 +200,8 @@ impl Report {
     }
 }
 
-/// Runs `rules` in order on `diff` in `root`. `reasons` maps rule id to its reason.
+/// Runs `rules` in order on `diff` in `root`. `reasons` maps rule id to its reason; a rule
+/// whose id is in `skips` does not run and is skipped.
 /// `questions` is what the `ask` rules need: the diff's patch, the reviewer (an `Err` says
 /// why there is none) and the answer cache. Without it every `ask` rule is skipped.
 pub async fn check(
@@ -206,6 +209,7 @@ pub async fn check(
     diff: git::Diff,
     rules: &[Rule],
     reasons: &BTreeMap<String, String>,
+    skips: &HashSet<String>,
     questions: Option<Questions>,
 ) -> Report {
     let changed = diff.changed_files.join("\n");
@@ -231,7 +235,12 @@ pub async fn check(
             output: String::new(),
             note: None,
         };
-        if let Some(why) = rule.skip_reason(&diff.changed_files) {
+        let why = if skips.contains(&rule.id) {
+            Some(SKIPPED_NOTE)
+        } else {
+            rule.skip_reason(&diff.changed_files)
+        };
+        if let Some(why) = why {
             result.note = Some(why.into());
             results.push(result);
             continue;

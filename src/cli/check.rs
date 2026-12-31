@@ -1,4 +1,4 @@
-//! `axl check [--reason <rule-id>="why"]... [--all] [--no-report] [--json]`: runs the
+//! `axl check [--reason <rule-id>="why"]... [--skip <rule-id>]... [--all] [--no-report] [--json]`: runs the
 //! repository's guardrail rules (`.axle/rules.toml`, see [`crate::check`]) on the branch's
 //! diff, then its acceptance specs (`.axle/specs/`, see [`crate::check::specs`]).
 //!
@@ -11,7 +11,7 @@
 //! The server records it on the session's tasks or the repository's matching PR/task. Recording
 //! is fail-open too: no token or server prints one line on stderr and changes nothing else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -24,6 +24,9 @@ pub struct CheckArgs {
     /// Override a blocking rule: <rule-id>="why". Repeat for each rule
     #[arg(long = "reason", value_name = "RULE=WHY", value_parser = parse_reason)]
     pub reasons: Vec<(String, String)>,
+    /// Do not run this rule; it is reported as skipped. Repeat for each rule
+    #[arg(long = "skip", value_name = "RULE")]
+    pub skips: Vec<String>,
     /// Run every spec file in .axle/specs, not only the one whose task short id is in the
     /// branch name
     #[arg(long)]
@@ -123,6 +126,7 @@ pub async fn run(args: CheckArgs) -> ExitCode {
         return fail_open(&format!("no rules in {}", check::RULES_FILE));
     }
     let reasons: BTreeMap<String, String> = args.reasons.into_iter().collect();
+    let skips: HashSet<String> = args.skips.into_iter().collect();
     // Read before anything runs: a rule or spec that writes files must not make the tree it
     // saw dirty.
     let dirty = check::git::dirty(&root);
@@ -133,8 +137,13 @@ pub async fn run(args: CheckArgs) -> ExitCode {
                     eprintln!("axl check: no rule `{id}`; its reason is ignored");
                 }
             }
-            let questions = asks(&root, &diff, &rules).await;
-            Some(check::check(&root, diff, &rules, &reasons, questions).await)
+            for id in &skips {
+                if !rules.iter().any(|r| &r.id == id) {
+                    eprintln!("axl check: --skip {id} matches no rule");
+                }
+            }
+            let questions = asks(&root, &diff, &rules, &skips).await;
+            Some(check::check(&root, diff, &rules, &reasons, &skips, questions).await)
         }
         None => None,
     };
@@ -223,11 +232,13 @@ async fn asks(
     root: &Path,
     diff: &check::git::Diff,
     rules: &[check::Rule],
+    skips: &HashSet<String>,
 ) -> Option<check::Questions> {
     rules
         .iter()
         .any(|r| {
             matches!(r.action, check::Action::Ask(_))
+                && !skips.contains(&r.id)
                 && r.skip_reason(&diff.changed_files).is_none()
         })
         .then_some(())?;
