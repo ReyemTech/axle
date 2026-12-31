@@ -151,7 +151,7 @@ impl Daemon {
             offers = k8s::probe(&self.cfg, k).await;
         } else {
             for h in wire::HARNESSES {
-                if let Some(o) = harness::probe(&self.cfg, h).await {
+                if let Some(o) = harness::probe(&self.home, &self.cfg, h).await {
                     offers.push(o);
                 }
             }

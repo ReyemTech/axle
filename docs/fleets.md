@@ -56,6 +56,7 @@ allow = ["Bash(cargo:*)"]        # Claude Code's extra tools under acceptEdits
 [harness.claude-code]
 bin = "claude"                   # default: claude on PATH
 permission_mode = "auto"         # or "acceptEdits" (with `allow`)
+account = "work"                 # optional: pin every run to this account (see Accounts)
 
 [harness.codex]
 bin = "codex"
@@ -81,6 +82,18 @@ uses `auto`; if `auto` is not available on the account, set
 `permission_mode = "acceptEdits"` for Claude Code and list the extra tools a run needs in
 `allow` (the Axle tools are always allowed). The Fleet page shows each node's profile in
 words.
+
+## Accounts
+
+On a `local` or recipe node, a Claude Code or Codex run starts on a named account
+([`axl account`](cli.md#axl-account)) the way `axl claude` and `axl codex` do: on the machine's default
+account, with auto-switch when it is on in `~/.axl/accounts.toml`. The run log says which
+account it used and when auto-switch moved it. `account = "<name>"` under
+`[harness.claude-code]` or `[harness.codex]` pins every run to that account (`default` is
+the harness's normal login) and turns auto-switch off for it; a pin that names no account
+fails the run. The node's sign-in check, and so `needs_login`, is the one of the account the
+next run uses. A run on a vault API key keeps the key and uses no account. Docker and
+Kubernetes runs have no accounts.
 
 ## What a run does on the node
 

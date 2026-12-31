@@ -120,5 +120,4 @@ docs say so.
 
 - Re-auth through a temporary folder, and duplicate-account detection.
 - A per-account label in the UI, which needs a migration.
-- Headless, fleet and wake launches on a named account.
 - Mid-session switching on a confirmed limit stop.

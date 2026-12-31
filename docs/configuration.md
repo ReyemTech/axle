@@ -720,6 +720,8 @@ each run runs. `[k8s]` takes `namespace` (required), `image` (default
 `ephemeral_storage` (defaults `2`, `4Gi`, `20Gi`), `workdir_size` (default `10Gi`),
 `runtime_class` and `active_deadline_secs` (default 8 hours); see
 [Kubernetes](fleets.md#kubernetes).
+`[harness.claude-code]` and `[harness.codex]` take `account = "<name>"`, which pins a local
+or recipe node's runs to that account (see [Accounts](fleets.md#accounts)).
 
 Follow-ups on a task a fleet run held queue a `followup` run by themselves; they have no
 setting of their own (see [Follow-ups on a fleet run's task](delivery.md#follow-ups-on-a-fleet-runs-task)).
