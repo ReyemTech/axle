@@ -118,10 +118,22 @@ impl ReviewThreadReplyService {
                 None => repos.push((repo, vec![number])),
             }
         }
+        // The current PR's repo first: the common case then costs one request.
+        if let Some(current) = self
+            .store
+            .task_pr(task_id)
+            .await?
+            .and_then(|p| RepoRef::parse(&p.repo))
+            && let Some(i) = repos.iter().position(|(r, _)| *r == current)
+        {
+            repos[..=i].rotate_right(1);
+        }
         if repos.is_empty() {
             return Err(ReplyError::NoLinkedPr);
         }
+        // A repo's credentials may not see another repo's thread: keep trying after any error.
         let mut found = None;
+        let mut first_err = None;
         for (repo, numbers) in repos {
             match self.github.review_thread_pr(&repo, thread).await {
                 Ok(n) if numbers.contains(&n) => {
@@ -129,10 +141,16 @@ impl ReviewThreadReplyService {
                     break;
                 }
                 Ok(_) | Err(GhError::NotFound) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
             }
         }
-        let repo = found.ok_or(ReplyError::ThreadMismatch)?;
+        let repo = match (found, first_err) {
+            (Some(repo), _) => repo,
+            (None, Some(e)) => return Err(e.into()),
+            (None, None) => return Err(ReplyError::ThreadMismatch),
+        };
         let effective =
             crate::service::settings::effective(self.store.as_ref(), Some(task.project_id)).await?;
         let reply_as = effective.review_reply_as();
