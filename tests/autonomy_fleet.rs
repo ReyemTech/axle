@@ -211,6 +211,18 @@ impl Env {
 
     /// A reading of `used` percent for `harness` reported under `host`.
     async fn reading(&self, by: &Resolved, host: &str, harness: &str, used: f64) {
+        self.reading_ref(by, host, harness, &format!("acct-{host}"), used)
+            .await;
+    }
+
+    async fn reading_ref(
+        &self,
+        by: &Resolved,
+        host: &str,
+        harness: &str,
+        account_ref: &str,
+        used: f64,
+    ) {
         let now = self.now();
         self.store
             .record_account_limits(&LimitReport {
@@ -218,7 +230,7 @@ impl Env {
                 key: AccountKey {
                     host: host.into(),
                     harness: harness.into(),
-                    account_ref: format!("acct-{host}"),
+                    account_ref: account_ref.into(),
                 },
                 source: LimitSource::ClaudeStatusline,
                 plan: None,
@@ -289,6 +301,16 @@ impl Env {
     }
 
     async fn beat_login(&self, node: &FleetNode, harnesses: &[&str], login: &str) {
+        self.beat_offers(node, harnesses, login, None).await;
+    }
+
+    async fn beat_offers(
+        &self,
+        node: &FleetNode,
+        harnesses: &[&str],
+        login: &str,
+        account_ref: Option<&str>,
+    ) {
         self.store
             .fleet_heartbeat(
                 node.id,
@@ -299,6 +321,7 @@ impl Env {
                             name: (*h).into(),
                             version: "9.9.9".into(),
                             login: login.into(),
+                            account_ref: account_ref.map(str::to_owned),
                         })
                         .collect(),
                     capacity: 2,
@@ -488,6 +511,7 @@ async fn claim_after_slot_reading(
             name: "claude-code".into(),
             version: "9.9.9".into(),
             login: "ok".into(),
+            account_ref: None,
         }],
     };
     let claimed = fleet.claim(&node, &req).await.unwrap();
@@ -510,6 +534,70 @@ store_matrix!(
         let (task, claimed, _) = claim_after_slot_reading(store, "macminix.f1").await;
         let claimed = claimed.expect("another node's slot does not hold this node");
         assert_eq!(claimed.task, task.as_uuid());
+    }
+);
+
+store_matrix!(dispatch_uses_the_selected_account_reading, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store);
+    let author = env.session("author").await;
+    let task = env.open(&author, "selected account at limit").await;
+    env.clock.advance(Duration::hours(1));
+    let node = env.node("macmini").await;
+    env.beat_offers(&node, &["claude-code"], "ok", Some("selected"))
+        .await;
+    env.set(&author, "work.autonomy", json!("pickup")).await;
+    env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+    env.reading_ref(&author, "macmini", "claude-code", "other", 10.0)
+        .await;
+    env.clock.advance(Duration::seconds(1));
+    env.reading_ref(&author, "macmini", "claude-code", "selected", 100.0)
+        .await;
+    assert_eq!(env.autonomy.tick().await.unwrap().routed, 0);
+    assert!(env.runs(task.id).await.is_empty());
+});
+
+store_matrix!(
+    newer_other_account_readings_do_not_hold_dispatch_or_claim,
+    |store: Arc<dyn Store>| async move {
+        let env = Env::new(store);
+        let author = env.session("author").await;
+        let task = env.open(&author, "selected account has room").await;
+        env.clock.advance(Duration::hours(1));
+        let node = env.node("macmini").await;
+        env.beat_offers(&node, &["claude-code"], "ok", Some("selected"))
+            .await;
+        env.set(&author, "work.autonomy", json!("pickup")).await;
+        env.set(&author, "fleet.auto_dispatch", json!(true)).await;
+        env.reading_ref(&author, "macmini", "claude-code", "selected", 10.0)
+            .await;
+        env.clock.advance(Duration::seconds(1));
+        env.reading_ref(&author, "macmini", "claude-code", "other", 100.0)
+            .await;
+        env.reading_ref(&author, "macmini.f1", "claude-code", "other", 100.0)
+            .await;
+        assert_eq!(env.autonomy.tick().await.unwrap().routed, 1);
+
+        let fleet = axle::service::fleet::FleetService::new(
+            env.store.clone(),
+            env.clock.clone(),
+            EventBus::new(env.store.clone(), env.clock.clone()),
+            env.tasks.clone(),
+            None,
+            None,
+        );
+        let req = axle::shared::fleet::ClaimRequest {
+            free: 1,
+            harnesses: vec![HarnessOffer {
+                name: "claude-code".into(),
+                version: "9.9.9".into(),
+                login: "ok".into(),
+                account_ref: Some("selected".into()),
+            }],
+        };
+        let claimed = fleet.claim(&node, &req).await.unwrap();
+        assert_eq!(claimed.unwrap().task, task.id.as_uuid());
     }
 );
 
@@ -646,6 +734,7 @@ store_matrix!(
                 name: "claude-code".into(),
                 version: "9.9.9".into(),
                 login: login.into(),
+                account_ref: None,
             }],
         };
         assert!(fleet.claim(&node, &offer("ok")).await.unwrap().is_none());

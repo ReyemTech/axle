@@ -97,6 +97,10 @@ pub struct HarnessOffer {
     pub version: String,
     /// `ok` or `needs_login`.
     pub login: String,
+    /// Opaque reference for the subscription account the next run will launch with.
+    /// `None` keeps compatibility with nodes that predate account-aware offers.
+    #[serde(default)]
+    pub account_ref: Option<String>,
 }
 
 impl HarnessOffer {

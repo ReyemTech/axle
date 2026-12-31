@@ -177,6 +177,7 @@ async fn beat_at(
                     name: "claude-code".into(),
                     version: version.into(),
                     login: login.into(),
+                    account_ref: None,
                 }],
                 capacity,
                 labels: Vec::new(),

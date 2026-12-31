@@ -239,6 +239,7 @@ async fn offers(cfg: &NodeConfig, k: &K8sConfig) -> Vec<HarnessOffer> {
             name: h.to_string(),
             version,
             login: "needs_login".into(),
+            account_ref: None,
         });
     }
     offers

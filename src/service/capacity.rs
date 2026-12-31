@@ -58,6 +58,31 @@ pub fn headroom_of(limits: &[AccountLimit], now: OffsetDateTime) -> Option<Headr
         .map(|used| Headroom { used })
 }
 
+/// Headroom for a fleet offer's selected account. A legacy offer with no selected reference
+/// is safe to judge only when its harness has readings for one distinct account; multiple
+/// accounts are ambiguous and therefore fail open.
+pub fn headroom_for_offer(
+    rows: &[AccountLimit],
+    account_ref: Option<&str>,
+    now: OffsetDateTime,
+) -> Option<Headroom> {
+    if let Some(account_ref) = account_ref {
+        let selected: Vec<_> = rows
+            .iter()
+            .filter(|row| row.key.account_ref == account_ref)
+            .cloned()
+            .collect();
+        return headroom_of(&selected, now);
+    }
+    let accounts: std::collections::HashSet<_> = rows
+        .iter()
+        .map(|row| row.key.account_ref.as_str())
+        .collect();
+    (accounts.len() <= 1)
+        .then(|| headroom_of(rows, now))
+        .flatten()
+}
+
 /// Whether `headroom` holds its account at `limit_percent`: a usable reading at or above it.
 /// No reading never holds.
 pub fn over_limit(headroom: Option<Headroom>, limit_percent: u32) -> bool {
@@ -128,6 +153,51 @@ mod tests {
 
     fn items(cs: &[Candidate<u32>]) -> Vec<u32> {
         cs.iter().map(|c| c.item).collect()
+    }
+
+    fn account_limit(account_ref: &str, used: f64, observed_at: OffsetDateTime) -> AccountLimit {
+        AccountLimit {
+            key: crate::store::AccountKey {
+                host: "node".into(),
+                harness: "claude-code".into(),
+                account_ref: account_ref.into(),
+            },
+            window: crate::store::LimitWindow {
+                minutes: 300,
+                used_percent: used,
+                resets_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::days(30)),
+            },
+            plan: None,
+            source: crate::store::LimitSource::ClaudeStatusline,
+            session: None,
+            observed_at,
+            received_at: observed_at,
+        }
+    }
+
+    #[test]
+    fn offer_headroom_selects_one_account_and_fails_open_when_ambiguous() {
+        let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1);
+        let rows = [
+            account_limit("selected", 100.0, now),
+            account_limit("other", 10.0, now),
+        ];
+        assert_eq!(
+            headroom_for_offer(&rows, Some("selected"), now),
+            Some(Headroom { used: 100.0 })
+        );
+        assert_eq!(headroom_for_offer(&rows, None, now), None);
+        assert_eq!(headroom_for_offer(&rows, Some("missing"), now), None);
+        assert_eq!(
+            headroom_for_offer(&rows[..1], None, now),
+            Some(Headroom { used: 100.0 })
+        );
+        let stale = [account_limit(
+            "selected",
+            100.0,
+            now - time::Duration::minutes(16),
+        )];
+        assert_eq!(headroom_for_offer(&stale, Some("selected"), now), None);
     }
 
     #[test]

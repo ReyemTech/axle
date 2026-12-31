@@ -107,6 +107,27 @@ pub fn run_account(
     Ok((accounts::launch_env(home, h, account.as_deref()), note))
 }
 
+/// The opaque limits reference for the account `run_account` selects. Nodes without named
+/// accounts keep the legacy offer shape so existing native account readings still apply.
+pub fn selected_account_ref(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<String> {
+    let h = match harness {
+        "claude-code" => accounts::Harness::Claude,
+        "codex" => accounts::Harness::Codex,
+        _ => return None,
+    };
+    if accounts::list(home, h).is_empty() {
+        return None;
+    }
+    let (env, _) = run_account(home, cfg, harness, false, time::OffsetDateTime::now_utc()).ok()?;
+    let running = accounts::Running::from_vars(h, &|key| {
+        env.iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.as_ref())
+            .map(|value| value.to_string_lossy().into_owned())
+    });
+    Some(running.account_ref(home, h, None))
+}
+
 /// A variable as `env` leaves it: its change if it has one, else this process's value.
 pub fn account_var(env: &[(String, Option<OsString>)], key: &str) -> Option<String> {
     match env.iter().find(|(k, _)| k == key) {
@@ -144,6 +165,7 @@ pub async fn probe(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<Harne
         name: harness.to_string(),
         version,
         login: login.to_string(),
+        account_ref: selected_account_ref(home, cfg, harness),
     })
 }
 
@@ -407,6 +429,74 @@ mod tests {
         );
         let err = run_account(h, &cfg, "claude-code", false, now).unwrap_err();
         assert!(err.contains("no claude account `gone`"), "{err}");
+    }
+
+    #[test]
+    fn offer_account_ref_tracks_pinned_default_and_auto_switch_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        for account in ["work", "other"] {
+            std::fs::create_dir_all(crate::accounts::account_dir(
+                h,
+                crate::accounts::Harness::Claude,
+                account,
+            ))
+            .unwrap();
+            std::fs::write(
+                crate::accounts::account_dir(h, crate::accounts::Harness::Claude, account)
+                    .join(".claude.json"),
+                r#"{"oauthAccount":{}}"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(h.join(".claude.json"), r#"{"oauthAccount":{}}"#).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let expected = |name: &str| {
+            crate::usage::limits::account_ref(Some(&format!("axl-account:claude:{name}")))
+        };
+        let mut cfg = NodeConfig::new("https://axle.example", "mini");
+        cfg.harness.insert(
+            "claude-code".into(),
+            super::super::config::HarnessConfig {
+                account: Some("other".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            selected_account_ref(h, &cfg, "claude-code"),
+            Some(expected("other"))
+        );
+
+        cfg.harness.get_mut("claude-code").unwrap().account = None;
+        let mut settings = crate::accounts::Settings::default();
+        settings.default.insert("claude".into(), "work".into());
+        crate::accounts::save(h, &settings).unwrap();
+        assert_eq!(
+            selected_account_ref(h, &cfg, "claude-code"),
+            Some(expected("work"))
+        );
+
+        settings.default.clear();
+        settings.auto_switch = true;
+        crate::accounts::save(h, &settings).unwrap();
+        crate::accounts::record_reading(
+            h,
+            crate::accounts::Harness::Claude,
+            None,
+            &[crate::usage::limits::WireWindow {
+                minutes: 300,
+                used_percent: 100.0,
+                resets_at: Some(
+                    (now + time::Duration::hours(1))
+                        .format(&time::format_description::well_known::Rfc3339)
+                        .unwrap(),
+                ),
+            }],
+        );
+        assert_eq!(
+            selected_account_ref(h, &cfg, "claude-code"),
+            Some(expected("other"))
+        );
     }
 
     fn claim(harness: &str) -> wire::ClaimedRun {

@@ -165,6 +165,7 @@ impl Env {
                         name: "claude-code".into(),
                         version: "1".into(),
                         login: login.into(),
+                        account_ref: None,
                     }],
                     capacity: 1,
                     labels: vec![],
@@ -436,6 +437,7 @@ store_matrix!(
                 name: "claude-code".into(),
                 version: MIN_VERSIONS[0].1.into(),
                 login: "needs_login".into(),
+                account_ref: None,
             }],
         };
         assert!(svc.claim(&node, &req).await.unwrap().is_none());

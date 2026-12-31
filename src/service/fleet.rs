@@ -672,7 +672,15 @@ impl FleetService {
                     .filter(|l| &l.key.harness == *h)
                     .cloned()
                     .collect();
-                capacity::over_limit(capacity::headroom_of(&rows, now), limit_percent)
+                let account_ref = req
+                    .harnesses
+                    .iter()
+                    .find(|offer| &offer.name == *h)
+                    .and_then(|offer| offer.account_ref.as_deref());
+                capacity::over_limit(
+                    capacity::headroom_for_offer(&rows, account_ref, now),
+                    limit_percent,
+                )
             })
             .cloned()
             .collect();

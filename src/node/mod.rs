@@ -138,6 +138,9 @@ impl Daemon {
                 if self.needs_login.contains_key(&o.name) {
                     o.login = "needs_login".into();
                 }
+                // Account settings can change between probes; refresh the opaque selection
+                // on every heartbeat and claim offer without exposing account names.
+                o.account_ref = harness::selected_account_ref(&self.home, &self.cfg, &o.name);
                 o
             })
             .collect()
