@@ -296,8 +296,13 @@ another server picks up a job whose worker died. The approval records an ordinar
 planner and queues the builder's wake as a pending wake, which the wake service retries under
 the usual pauses and limits. `work.plan_low` (per project, a list of globs, empty by default,
 at most 200) adds paths that count as low risk for this only; it never changes how a pull
-request is tiered. A path matching no glob counts when the tiers' default is `low` (the `high` list is then the only fence), a possible `high`
-match always wins, and paths under `migrations/` or `src/settings.rs` never qualify. Both keys
+request is tiered. A path matching no glob counts when the tiers' default is `low` (the `high` list is then the only fence), and a `high`
+match always wins: a file name must match the glob, while a directory or wildcard path loses
+to a glob with a fixed prefix it may overlap (`src/http/**` beats `src/**`) or whose name one
+of its own segments matches (`**/auth*/**` beats `src/auth/**`; a wildcard segment such as
+`*.md` is compared as a pattern, so `**/*secret*` beats `docs/*.md`). A name-only glob such as
+`**/*secret*` does not refuse `tests/node_exec/**`: auto-merge still checks each changed file
+of the pull request. Paths under `migrations/` or `src/settings.rs` never qualify. Both keys
 are gated in config files.
 
 <a id="stale-holders"></a>**Stale holders.** `work.stall_release_hours` (per project, 0 to

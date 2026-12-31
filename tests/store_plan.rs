@@ -1847,7 +1847,7 @@ store_matrix!(
         env.set(
             "delivery.auto_merge_tiers",
             serde_json::json!({
-                "high": ["**/*secret*"],
+                "high": ["vendor.v1/**/*secret*"],
                 "low": ["vendor.v1/**"],
                 "default": "high"
             }),
