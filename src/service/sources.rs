@@ -664,9 +664,11 @@ pub async fn request_install_approval(
     now: OffsetDateTime,
 ) -> StoreResult<PendingChange> {
     let subject = format!("{} @ {}", source.repo, commit);
+    // A superseded card is no answer: the source moved away and back, so ask again.
     if let Some(existing) = store
         .find_pending_change("source_install", &subject)
         .await?
+        .filter(|c| c.state != "superseded")
     {
         return Ok(existing);
     }
@@ -698,32 +700,38 @@ pub async fn request_install_approval(
             source.repo
         )
     };
-    store
-        .create_pending_change(&PendingChangeWrite {
-            id: Uuid::now_v7(),
-            kind: "source_install".into(),
-            subject,
-            from_value: None,
-            to_value: Some(serde_json::json!({
-                "repo": &source.repo,
-                "commit": commit,
-                "trust": if official { "official" } else { "untrusted" },
-                "warning": warning,
-                "skills": &contents.contents.skills,
-                "external": &contents.external,
-                "dropped": &contents.contents.dropped,
-                "inventory": &contents.inventory,
-                "plugins": &contents.plugins,
-                "versions": &contents.versions,
-                "commits": &contents.commits,
-                "packages": &contents.packages,
-                "marketplace": &contents.marketplace,
-                "changes": changes,
-            })),
-            snapshot_id: None,
-            created_at: now,
-        })
-        .await
+    let change = PendingChangeWrite {
+        id: Uuid::now_v7(),
+        kind: "source_install".into(),
+        subject,
+        from_value: None,
+        to_value: Some(serde_json::json!({
+            "repo": &source.repo,
+            "commit": commit,
+            "trust": if official { "official" } else { "untrusted" },
+            "warning": warning,
+            "skills": &contents.contents.skills,
+            "external": &contents.external,
+            "dropped": &contents.contents.dropped,
+            "inventory": &contents.inventory,
+            "plugins": &contents.plugins,
+            "versions": &contents.versions,
+            "commits": &contents.commits,
+            "packages": &contents.packages,
+            "marketplace": &contents.marketplace,
+            "changes": changes,
+        })),
+        snapshot_id: None,
+        created_at: now,
+    };
+    // The official marketplace has one pinned commit to decide: a card for a commit it moved
+    // away from is closed, not left open beside the new one.
+    if source.origin.as_deref() == Some(ORIGIN_OFFICIAL) {
+        let prefix = format!("{} @ ", source.repo);
+        store.replace_pending_change(&change, &prefix).await
+    } else {
+        store.create_pending_change(&change).await
+    }
 }
 
 /// Reconciles the official marketplace (at startup and with each hourly poll): subscribes
@@ -743,12 +751,12 @@ pub async fn bootstrap_builtin_sources(
         return Ok(());
     };
     let subject = format!("{} @ {}", source.repo, source.revision);
-    // Approved (live), or already asked (open or decided): nothing to read.
+    // Approved (live), or already asked (open or decided, not superseded): nothing to read.
     if source.live_commit.is_some()
         || store
             .find_pending_change("source_install", &subject)
             .await?
-            .is_some()
+            .is_some_and(|c| c.state != "superseded")
     {
         return Ok(());
     }

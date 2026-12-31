@@ -1113,3 +1113,160 @@ store_matrix!(
         );
     }
 );
+
+fn install_card(subject: &str, at: time::OffsetDateTime) -> axle::store::PendingChangeWrite {
+    axle::store::PendingChangeWrite {
+        id: uuid::Uuid::now_v7(),
+        kind: "source_install".into(),
+        subject: subject.into(),
+        from_value: None,
+        to_value: None,
+        snapshot_id: None,
+        created_at: at,
+    }
+}
+
+store_matrix!(
+    replace_pending_change_closes_only_open_cards_under_the_prefix,
+    |store: Arc<dyn Store>| async move {
+        let later = now() + time::Duration::minutes(5);
+        let old = store
+            .create_pending_change(&install_card(&format!("acme/a @ {A}"), now()))
+            .await
+            .unwrap();
+        let decided = store
+            .create_pending_change(&install_card(&format!("acme/a @ {C}"), now()))
+            .await
+            .unwrap();
+        store
+            .decide_pending_change(decided.id, "rejected", "owner", now())
+            .await
+            .unwrap();
+        let same = store
+            .create_pending_change(&install_card(&format!("acme/a @ {B}"), now()))
+            .await
+            .unwrap();
+        let other_repo = store
+            .create_pending_change(&install_card(&format!("acme/ab @ {A}"), now()))
+            .await
+            .unwrap();
+        let mut other_kind = install_card(&format!("acme/a @ {A}"), now());
+        other_kind.kind = KIND.into();
+        let other_kind = store.create_pending_change(&other_kind).await.unwrap();
+        let new = store
+            .replace_pending_change(&install_card(&format!("acme/a @ {B}"), later), "acme/a @ ")
+            .await
+            .unwrap();
+        assert_eq!(new.state, "open");
+        let open: std::collections::HashSet<_> = store
+            .open_pending_changes()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let want: std::collections::HashSet<_> =
+            [same.id, other_repo.id, other_kind.id, new.id].into();
+        assert_eq!(open, want);
+        let find = |commit: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .find_pending_change("source_install", &format!("acme/a @ {commit}"))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+        let closed = find(A).await;
+        assert_eq!(closed.id, old.id);
+        assert_eq!(
+            (
+                closed.state.as_str(),
+                closed.decided_by.as_deref(),
+                closed.decided_at
+            ),
+            ("superseded", Some("axle"), Some(later))
+        );
+        assert_eq!(find(C).await.state, "rejected");
+    }
+);
+
+/// Bootstraps the official marketplace after naming `acme/market` official and then the
+/// default again, with the default's head at `commit`: it is unsubscribed and back.
+async fn official_moves_to(
+    store: &Arc<dyn Store>,
+    stub: &GithubStub,
+    t: &Transport,
+    commit: &str,
+    at: time::OffsetDateTime,
+) {
+    use axle::service::sources::bootstrap_builtin_sources;
+    use axle::settings::SettingScope;
+    for repo in ["acme/market", OFFICIAL] {
+        store
+            .put_setting(
+                SettingScope::User,
+                "registry.official_repo",
+                Some(&json!(repo)),
+                "human",
+                at,
+            )
+            .await
+            .unwrap();
+        if repo == OFFICIAL {
+            stub.skills_repo("reyemtech/axle-plugins", commit);
+        }
+        bootstrap_builtin_sources(&**store, t, at).await.unwrap();
+    }
+}
+
+/// The open install cards of the official marketplace.
+async fn official_cards(store: &dyn Store) -> Vec<String> {
+    store
+        .open_pending_changes()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.kind == "source_install" && c.subject.starts_with(OFFICIAL))
+        .map(|c| c.subject)
+        .collect()
+}
+
+async fn official_card(store: &dyn Store, commit: &str) -> axle::store::PendingChange {
+    store
+        .find_pending_change("source_install", &format!("{OFFICIAL} @ {commit}"))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+store_matrix!(
+    the_official_marketplace_moved_supersedes_its_old_install_card,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::sources::bootstrap_builtin_sources;
+        let stub = GithubStub::start().await;
+        let t = transport(&stub);
+        stub.skills_repo("reyemtech/axle-plugins", A);
+        stub.skills_repo("acme/market", C);
+        bootstrap_builtin_sources(&*store, &t, now()).await.unwrap();
+        let later = now() + time::Duration::hours(1);
+        official_moves_to(&store, &stub, &t, B, later).await;
+        assert_eq!(
+            official_cards(&*store).await,
+            vec![format!("{OFFICIAL} @ {B}")]
+        );
+        let old = official_card(&*store, A).await;
+        assert_eq!(
+            (old.state.as_str(), old.decided_by.as_deref()),
+            ("superseded", Some("axle"))
+        );
+        // Back to A: a superseded card is no answer, so A is asked again and B closes.
+        official_moves_to(&store, &stub, &t, A, later + time::Duration::hours(1)).await;
+        assert_eq!(
+            official_cards(&*store).await,
+            vec![format!("{OFFICIAL} @ {A}")]
+        );
+        assert_eq!(official_card(&*store, B).await.state, "superseded");
+    }
+);

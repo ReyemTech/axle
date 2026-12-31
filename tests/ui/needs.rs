@@ -2097,6 +2097,48 @@ async fn source_install_card_lists_plugin_contents_with_changes_first() {
 }
 
 #[tokio::test]
+async fn a_superseded_official_install_card_leaves_needs_you() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let repo = "ReyemTech/axle-plugins";
+    let (old, new) = (
+        "1111111111111111111111111111111111111111",
+        "2222222222222222222222222222222222222222",
+    );
+    let card = |commit: &str, at| PendingChangeWrite {
+        id: uuid::Uuid::now_v7(),
+        kind: "source_install".into(),
+        subject: format!("{repo} @ {commit}"),
+        from_value: None,
+        to_value: Some(serde_json::json!({
+            "repo": repo, "commit": commit, "trust": "official", "skills": [], "inventory": [],
+        })),
+        snapshot_id: None,
+        created_at: at,
+    };
+    let store = &app.state.store;
+    store
+        .create_pending_change(&card(old, app.clock.now()))
+        .await
+        .unwrap();
+    store
+        .replace_pending_change(
+            &card(new, app.clock.now() + time::Duration::minutes(1)),
+            &format!("{repo} @ "),
+        )
+        .await
+        .unwrap();
+    let page = app.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(
+        select_texts(&page, ".need-card[data-need=source-install]").len(),
+        1
+    );
+    assert!(page.body.contains(new));
+    assert!(!page.body.contains(old), "the superseded card is gone");
+}
+
+#[tokio::test]
 async fn source_install_cards_can_be_dismissed_and_restored() {
     let app = app().await;
     let cookie = app.login().await;

@@ -18,7 +18,9 @@ Nothing from it is enabled by default: it serves no skill and installs nothing u
 approve its pinned commit. Its install card on **Needs you** names the official marketplace
 and the commit, and lists its contents whatever they are; **Approve install** is the one
 click that makes that commit live, and plugins install from this marketplace at that commit.
-Later commits follow the `review` policy.
+If the subscription moves to another commit before you decide (it is removed and made again),
+the card for the new commit replaces the old one, which closes as superseded. Later commits
+follow the `review` policy.
 
 Two [settings](configuration.md#agent-context-source-updates), both lockable from
 `axle.toml`, control it: `registry.official` (`on` or `off`) and `registry.official_repo`

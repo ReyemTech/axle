@@ -3357,6 +3357,14 @@ pub trait Store: Send + Sync {
         &self,
         change: &PendingChangeWrite,
     ) -> StoreResult<PendingChange>;
+    /// In one transaction: supersedes (by `axle`, at `change.created_at`) every open change
+    /// of `change.kind` whose subject starts with `supersede_prefix` and is not
+    /// `change.subject`, then creates `change`.
+    async fn replace_pending_change(
+        &self,
+        change: &PendingChangeWrite,
+        supersede_prefix: &str,
+    ) -> StoreResult<PendingChange>;
     async fn find_pending_change(
         &self,
         kind: &str,

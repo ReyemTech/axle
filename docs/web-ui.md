@@ -2298,6 +2298,8 @@ runs and a link to its file at that commit. A plugin that runs nothing says so. 
 Everything in the table is text from the plugin's repository, framed as information.
 The official marketplace's card names it and its pinned commit; **Approve install** there
 makes that commit live, which is what starts serving it (nothing from it is enabled before).
+Only one such card is open at a time: when it is asked again at a new commit, the older card
+closes as superseded and leaves **Needs you**.
 Other repositories' cards say **Untrusted · from owner/repo**.
 
 **Installed commit not approved** appears when a machine reports an expected plugin installed
