@@ -1,0 +1,23 @@
+[[spec]]
+name = "default-low-counts"
+# given: delivery.auto_merge_tiers has default "low" and no low rule covers a declared path
+# when: plan auto-approve evaluates the plan
+# then: the path counts as matched by "default tier" and the plan is eligible
+run = "cargo nextest run -E 'test(/default_low_tier_counts_for_plan_auto_approve/)'"
+expect = "fail"
+
+[[spec]]
+name = "high-and-default-high-block"
+# given: a high glob covers or overlaps a declared path, or the default tier is high
+# when: plan auto-approve evaluates the plan
+# then: it stays manual (path_high or path_not_low)
+run = "cargo nextest run -E 'test(/high_glob_still_blocks|default_high_still_blocks/)'"
+expect = "fail"
+
+[[spec]]
+name = "submission-queues-under-default-low"
+# given: a project whose tiers default to low and an S task declaring src/lib.rs
+# when: the plan is submitted
+# then: the plan_auto job is pending instead of manual
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/plan_auto_gates_each_failure_stays_manual/)'"
+expect = "fail"
