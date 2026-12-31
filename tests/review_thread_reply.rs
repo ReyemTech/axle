@@ -228,6 +228,120 @@ async fn rejects_thread_for_another_linked_pull_request() {
     assert_eq!(stub.requests().len(), 1);
 }
 
+async fn link_second_pr(f: &Fixture) {
+    f.store
+        .link_pr(&LinkPrRequest {
+            task: f.task,
+            pr: NewTaskPr {
+                repo: "acme/web".into(),
+                number: Some(8),
+                url: "https://github.com/acme/web/pull/8".into(),
+                linked_by: PrLinkedBy::Agent,
+                project_id: None,
+            },
+            actor: Actor::Agent(f.owner.agent.id, f.owner.session.id),
+            token: Some(f.owner.session.token_id),
+            now: NOW,
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn accepts_thread_on_lower_pr_of_stack() {
+    let f = fixture().await;
+    link_second_pr(&f).await;
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            thread_pr(7, "acme/web"),
+            StubResponse::ok(
+                json!({"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"reply"}}}}),
+            ),
+        ],
+    );
+    let service = ReviewThreadReplyService::new(
+        f.store.clone(),
+        client(&stub, f.store.clone(), "token"),
+        f.clock.clone(),
+    );
+    let result = service
+        .reply(&f.owner, f.task, "thread", "fixed", false, None)
+        .await
+        .unwrap();
+    assert!(result.replied);
+}
+
+#[tokio::test]
+async fn rejects_thread_outside_stack() {
+    let f = fixture().await;
+    link_second_pr(&f).await;
+    let stub = GithubStub::start().await;
+    stub.on("POST", "/graphql", vec![thread_pr(9, "acme/web")]);
+    let service = ReviewThreadReplyService::new(
+        f.store.clone(),
+        client(&stub, f.store.clone(), "token"),
+        f.clock.clone(),
+    );
+    assert!(matches!(
+        service
+            .reply(&f.owner, f.task, "thread", "fixed", true, None)
+            .await,
+        Err(ReplyError::ThreadMismatch)
+    ));
+    assert_eq!(stub.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn followup_subtask_replies_on_parent_pr() {
+    let f = fixture().await;
+    let tasks = TaskService::new(
+        f.store.clone(),
+        f.clock.clone(),
+        time::Duration::minutes(15),
+        time::Duration::hours(2),
+        time::Duration::seconds(90),
+    );
+    let sub = tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: f.owner.project.as_ref().unwrap().id,
+                parent_id: Some(f.task),
+                title: "Fix review on PR #7".into(),
+                body: "fix it\n\nAxle follow-up round: github.com/acme/web#7 head rule".into(),
+                start_now: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    tasks.claim(&f.owner, sub.id).await.unwrap();
+    let stub = GithubStub::start().await;
+    stub.on(
+        "POST",
+        "/graphql",
+        vec![
+            thread_pr(7, "acme/web"),
+            StubResponse::ok(
+                json!({"data":{"addPullRequestReviewThreadReply":{"comment":{"id":"reply"}}}}),
+            ),
+        ],
+    );
+    let service = ReviewThreadReplyService::new(
+        f.store.clone(),
+        client(&stub, f.store.clone(), "token"),
+        f.clock.clone(),
+    );
+    let result = service
+        .reply(&f.owner, sub.id, "thread", "fixed", false, None)
+        .await
+        .unwrap();
+    assert!(result.replied);
+}
+
 #[tokio::test]
 async fn agent_mode_returns_fallback_without_posting() {
     let f = fixture().await;

@@ -17,7 +17,7 @@ pub enum ReplyError {
     NotOwner,
     #[error("task has no linked GitHub pull request")]
     NoLinkedPr,
-    #[error("review thread does not belong to the task's linked pull request")]
+    #[error("review thread does not belong to the task's pull requests")]
     ThreadMismatch,
     #[error("reply body must contain between 1 and 10000 bytes")]
     InvalidBody,
@@ -99,16 +99,40 @@ impl ReviewThreadReplyService {
         if !current_owner || !active {
             return Err(ReplyError::NotOwner);
         }
-        let pr = self
-            .store
-            .task_pr(task_id)
-            .await?
-            .ok_or(ReplyError::NoLinkedPr)?;
-        let number = pr.number.ok_or(ReplyError::NoLinkedPr)?;
-        let repo = RepoRef::parse(&pr.repo).ok_or(ReplyError::NoLinkedPr)?;
-        if self.github.review_thread_pr(&repo, thread).await? != number {
-            return Err(ReplyError::ThreadMismatch);
+        // Every PR of the task's stack; a PR follow-up subtask has none, so it takes the one PR
+        // its round tag names.
+        let mut prs = self.store.task_prs(&[task_id]).await?;
+        if prs.is_empty()
+            && let Some((_, pr)) =
+                crate::service::delivery::followup::pr_task(&*self.store, &task).await?
+        {
+            prs.push(pr);
         }
+        let mut repos: Vec<(RepoRef, Vec<i64>)> = Vec::new();
+        for pr in &prs {
+            let (Some(number), Some(repo)) = (pr.number, RepoRef::parse(&pr.repo)) else {
+                continue;
+            };
+            match repos.iter_mut().find(|(r, _)| *r == repo) {
+                Some((_, numbers)) => numbers.push(number),
+                None => repos.push((repo, vec![number])),
+            }
+        }
+        if repos.is_empty() {
+            return Err(ReplyError::NoLinkedPr);
+        }
+        let mut found = None;
+        for (repo, numbers) in repos {
+            match self.github.review_thread_pr(&repo, thread).await {
+                Ok(n) if numbers.contains(&n) => {
+                    found = Some(repo);
+                    break;
+                }
+                Ok(_) | Err(GhError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let repo = found.ok_or(ReplyError::ThreadMismatch)?;
         let effective =
             crate::service::settings::effective(self.store.as_ref(), Some(task.project_id)).await?;
         let reply_as = effective.review_reply_as();
