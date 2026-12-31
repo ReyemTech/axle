@@ -1,0 +1,15 @@
+# Given a task completed while delivery was off, its PR linked before it was done and still open,
+# when stages are turned on and a snapshot shows the PR open,
+# then the task moves to delivering at In PR once, and a second tick changes nothing.
+[[spec]]
+name = "stages-enabled-resumes-open-pr"
+run = "cargo nextest run -E 'test(/^store_delivery::resume_moves_task_done_before_stages_enabled/)'"
+expect = "fail"
+
+# Given a task the human marked done with an open PR, and a task whose PR snapshot shows it merged,
+# when stages are on and resume_late_links runs,
+# then both stay done.
+[[spec]]
+name = "resume-skips-marked-done"
+run = "cargo nextest run -E 'test(/^store_delivery::resume_skips_marked_done_and_merged/)'"
+expect = "fail"
