@@ -214,6 +214,47 @@ that never appears never fired. `GET /v1/metrics` returns the same counts as
 `guardrail_rules`. See [the web UI](web-ui.md#task-page) and
 [process metrics](process-metrics.md#guardrail-rules).
 
+## In CI
+
+`axl check` runs in any CI job that has `axl` (or the thin `axl-thin`). This repository's
+`thin` job runs it on each pull request; the same steps work in another repository's
+GitHub Actions workflow:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 2 # the PR's merge commit and its first parent, the base
+# ... install or build axl ...
+- name: Guardrails (axl check on the PR diff, advisory)
+  if: ${{ github.event_name == 'pull_request' }}
+  continue-on-error: true # advisory to start with; drop it once the rules are trusted
+  env:
+    AXL_CHECK_REVIEWER: 'off' # no model reviewer in CI: `ask` rules are skipped
+  run: |
+    git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
+    git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$GITHUB_BASE_REF"
+    out="$RUNNER_TEMP/check.json"; rc=0
+    axl check --no-report --json --skip fmt > "$out" || rc=$?
+    jq -r '.rules[]? | "\(.id): \(.status) \(.note // "")\n\(.output // "")"' "$out"
+    jq -r '.rules[]? | select(.status=="block") | "::warning title=axl check::\(.id) blocks"' "$out"
+    jq -e '.rules | length > 0' "$out" >/dev/null || { echo "::error::axl check checked nothing"; exit 1; }
+    exit "$rc"
+```
+
+- **`fetch-depth: 2`** and the two `git` lines: a pull request's checkout is its merge
+  commit, whose first parent is the base branch. Pointing `origin/<base>` and `origin/HEAD`
+  at that parent makes the diff exactly the PR's changes, without fetching history.
+- **`AXL_CHECK_REVIEWER=off`**: CI has no local reviewer, so questions end `skipped` instead
+  of asking the server for one.
+- **`--no-report --json`**: CI has no Axle session to post to, and the JSON feeds the
+  annotations. Each rule's `status` is `pass`, `block`, `override` or `skip`.
+- **The "checked nothing" guard**: `axl check` [fails open](#failing-open) with exit 0 and no
+  output. Without the guard a broken rules file or a missing base ref would look like a pass.
+- **`--skip <rule-id>`**: leave out rules CI already runs in another job (`fmt`, `clippy`)
+  or that need what the runner lacks. Repeat it for each rule.
+- Start with `continue-on-error: true`, as above, and make the step blocking once its
+  results are trusted and there is a way to override a rule in CI.
+
 ## Failing open
 
 `axl check` never blocks because of a problem of its own. In each of these cases it prints

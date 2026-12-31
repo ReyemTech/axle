@@ -685,7 +685,7 @@ while another sync runs). See
 ## `axl check`
 
 ```text
-axl check [--reason <rule-id>="why"]... [--review <codex|claude>:<clean|findings>] [--all] [--no-report] [--json]
+axl check [--reason <rule-id>="why"]... [--skip <rule-id>]... [--review <codex|claude>:<clean|findings>] [--all] [--no-report] [--json]
 ```
 
 Runs the guardrail rules in the repository's `.axle/rules.toml` on the branch's diff against
@@ -712,6 +712,7 @@ task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
 | Flag | What it does |
 |---|---|
 | `--reason <rule-id>="why"` | Override that blocking rule with a reason, shown in the table and the block. Repeat for each rule. |
+| `--skip <rule-id>` | Do not run that rule; it shows as `skipped` with the note "skipped with --skip". An id that matches no rule prints one line on stderr and is ignored. Repeat for each rule. |
 | `--review <reviewer>:<outcome>` | Record the local PR review result (`codex` or `claude`; `clean` or `findings`) with the check. |
 | `--all` | Run every spec file in `.axle/specs/`, not only the branch's task's. |
 | `--no-report` | Do not post the result to the Axle server (for CI). |
