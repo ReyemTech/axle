@@ -60,7 +60,11 @@ async fn claim(
 ) -> Result<Json<Value>, ApiError> {
     agent_only(kind)?;
     // No body (an older worker) claims any job.
-    let ClaimRequest { reviewer, skip } = body.map(|Json(b)| b).unwrap_or_default();
+    let ClaimRequest {
+        reviewer,
+        skip,
+        after,
+    } = body.map(|Json(b)| b).unwrap_or_default();
     let reviewer = reviewer
         .map(|r| {
             r.parse().map_err(|_| {
@@ -69,7 +73,7 @@ async fn claim(
         })
         .transpose()?;
     let job = service(&state)
-        .claim(token, None, reviewer, &skip)
+        .claim(token, None, reviewer, &skip, after)
         .await
         .map_err(api_error)?;
     Ok(Json(json!({ "job": job })))
@@ -81,6 +85,9 @@ struct ClaimRequest {
     /// Jobs not to hand out: the ones this worker already tried.
     #[serde(default)]
     skip: Vec<Uuid>,
+    /// Only jobs after this one in claim order (a worker whose skip list is full).
+    #[serde(default)]
+    after: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]

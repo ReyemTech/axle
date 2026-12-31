@@ -12,10 +12,10 @@
 //! review failed or timed out gets no receipt, and its lease lapses. Either way another
 //! worker can take it, and this worker does not try the same job again.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,6 +44,35 @@ const MAX_FINDINGS: usize = 200;
 const MAX_TITLE: usize = 300;
 const MAX_BODY: usize = 8_000;
 const MAX_TEXT: usize = 200;
+/// The most jobs the worker keeps out of its claims; past it the oldest go first.
+const TRIED_CAP: usize = 256;
+
+/// Drops tried jobs older than the server's age limit (it fails them by then) and, past
+/// `TRIED_CAP`, the oldest, so the skip list a long-running worker sends stays small.
+fn prune_tried(tried: &mut HashMap<Uuid, Instant>, now: Instant) {
+    let max_age = crate::shared::review::REVIEW_JOB_MAX_AGE.unsigned_abs();
+    tried.retain(|_, at| now.duration_since(*at) < max_age);
+    if tried.len() > TRIED_CAP {
+        let mut by_age: Vec<(Uuid, Instant)> = tried.iter().map(|(id, at)| (*id, *at)).collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        for (id, _) in &by_age[..by_age.len() - TRIED_CAP] {
+            tried.remove(id);
+        }
+    }
+}
+
+/// The claim's skip list and cursor. Once the list is full, the claim also asks only for jobs
+/// after `last` (the latest one claimed here), so a worker with more unrunnable jobs than
+/// `TRIED_CAP` keeps moving through the queue instead of cycling back to the evicted ones.
+fn claim_args(
+    tried: &mut HashMap<Uuid, Instant>,
+    last: Option<Uuid>,
+    now: Instant,
+) -> (Vec<Uuid>, Option<Uuid>) {
+    prune_tried(tried, now);
+    let after = last.filter(|_| tried.len() >= TRIED_CAP);
+    (tried.keys().copied().collect(), after)
+}
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct ReviewerArgs {
@@ -141,11 +170,12 @@ pub async fn run(args: &ReviewerArgs, env: &ReviewerEnv) -> u8 {
     if !args.once {
         eprintln!("axl reviewer: taking review jobs from {url}");
     }
-    let mut tried: HashSet<Uuid> = HashSet::new();
+    let mut tried: HashMap<Uuid, Instant> = HashMap::new();
+    let mut last: Option<Uuid> = None;
     let mut idle = IDLE_MIN;
     loop {
         let turn = tokio::select! {
-            t = turn(&api, &token, args, env, &mut tried) => t,
+            t = turn(&api, &token, args, env, &mut tried, &mut last) => t,
             () = stopped() => {
                 eprintln!("axl reviewer: stopped");
                 return 0;
@@ -188,22 +218,30 @@ async fn turn(
     token: &str,
     args: &ReviewerArgs,
     env: &ReviewerEnv,
-    tried: &mut HashSet<Uuid>,
+    tried: &mut HashMap<Uuid, Instant>,
+    last: &mut Option<Uuid>,
 ) -> Turn {
     // The jobs tried here stay out of the claim, so one this worker cannot run does not
     // come back to it ahead of the rest of the queue.
-    let skip: Vec<Uuid> = tried.iter().copied().collect();
+    let (skip, after) = claim_args(tried, *last, Instant::now());
     let job = match api
-        .review_job_claim(token, args.reviewer.map(parse_name), &skip)
+        .review_job_claim(token, args.reviewer.map(parse_name), &skip, after)
         .await
     {
         Ok(Some(job)) => job,
-        Ok(None) => return Turn::NoJob,
+        Ok(None) => {
+            // The end of the queue: the next pass starts from its head again.
+            if after.is_some() {
+                *last = None;
+            }
+            return Turn::NoJob;
+        }
         Err(e) => {
             eprintln!("axl reviewer: could not claim a job: {e}");
             return Turn::Unreachable;
         }
     };
+    *last = Some(job.id);
     let what = format!(
         "{}#{} at {}",
         job.repo,
@@ -211,7 +249,7 @@ async fn turn(
         &job.head_sha[..job.head_sha.len().min(12)]
     );
     // Only from a server older than `skip`: it failed here once; leave it to another worker.
-    if !tried.insert(job.id) {
+    if tried.insert(job.id, Instant::now()).is_some() {
         eprintln!(
             "axl reviewer: {what}: already tried here; {}",
             release(api, token, &job).await
@@ -866,6 +904,62 @@ fn relative(path: &str, roots: &[PathBuf]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tried_list_is_bounded() {
+        // Forward from now: an Instant a day in the past may not exist on a fresh machine.
+        let start = Instant::now();
+        let now = start
+            + crate::shared::review::REVIEW_JOB_MAX_AGE.unsigned_abs()
+            + Duration::from_secs(3600);
+        let mut tried = HashMap::new();
+        let stale = Uuid::now_v7();
+        tried.insert(stale, start);
+        // TRIED_CAP + 10 fresh entries, one second apart, oldest first.
+        let fresh: Vec<Uuid> = (0..TRIED_CAP + 10).map(|_| Uuid::now_v7()).collect();
+        for (i, id) in fresh.iter().enumerate() {
+            tried.insert(*id, now - Duration::from_secs((TRIED_CAP + 10 - i) as u64));
+        }
+        prune_tried(&mut tried, now);
+        assert_eq!(tried.len(), TRIED_CAP);
+        assert!(!tried.contains_key(&stale), "past the age limit");
+        assert!(
+            fresh[..10].iter().all(|id| !tried.contains_key(id)),
+            "the oldest go"
+        );
+        assert!(fresh[10..].iter().all(|id| tried.contains_key(id)));
+    }
+
+    #[test]
+    fn a_full_skip_list_still_reaches_newer_work() {
+        // More unrunnable jobs than the cap, oldest first, then one this worker can run.
+        let queue: Vec<Uuid> = (0..TRIED_CAP + 50).map(|_| Uuid::now_v7()).collect();
+        let runnable = *queue.last().unwrap();
+        // The store's claim: the first job in queue order not skipped and after the cursor.
+        let claim = |skip: &[Uuid], after: Option<Uuid>| {
+            let from = after.map_or(0, |a| queue.iter().position(|j| *j == a).unwrap() + 1);
+            queue[from..].iter().copied().find(|j| !skip.contains(j))
+        };
+        let start = Instant::now();
+        let (mut tried, mut last) = (HashMap::new(), None);
+        for turn in 0..queue.len() * 2 {
+            let now = start + Duration::from_millis(turn as u64);
+            let (skip, after) = claim_args(&mut tried, last, now);
+            assert!(skip.len() <= TRIED_CAP);
+            let Some(job) = claim(&skip, after) else {
+                if after.is_some() {
+                    last = None;
+                }
+                continue;
+            };
+            if job == runnable {
+                return;
+            }
+            last = Some(job);
+            tried.insert(job, now);
+        }
+        panic!("never reached the runnable job");
+    }
 
     const CODEX: &str = "\
 Automatic ordering can use stale draft state.

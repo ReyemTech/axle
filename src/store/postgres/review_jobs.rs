@@ -6,8 +6,8 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::store::{
-    NewReviewJob, NewReviewReceipt, ReviewClaimer, ReviewJob, ReviewJobEnd, ReviewReceipt,
-    StoreError, StoreResult,
+    NewReviewJob, NewReviewReceipt, REVIEW_JOB_MAX_AGE, ReviewClaimer, ReviewJob, ReviewJobEnd,
+    ReviewReceipt, StoreError, StoreResult,
 };
 
 use super::PostgresStore;
@@ -162,6 +162,14 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         sqlx::query("UPDATE review_jobs j SET state='failed',updated_at=$1 FROM effects_queue q WHERE j.scope_id=axl_current_scope() AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='leased' AND q.lease_until<=$1 AND q.attempts>=q.max_attempts AND j.state='leased'").bind(now).execute(&mut *tx).await?;
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=$1 WHERE scope_id=axl_current_scope() AND kind='review_job' AND state='leased' AND lease_until<=$1 AND attempts>=max_attempts").bind(now).execute(&mut *tx).await?;
+        // A queued job no worker took within the age limit fails: the job rows first, then
+        // their queue rows (the lock order renew, release and finish use).
+        let unclaimed: Vec<Uuid> = sqlx::query_scalar("UPDATE review_jobs j SET state='failed',updated_at=$1 FROM effects_queue q WHERE j.scope_id=axl_current_scope() AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND j.state='queued' AND j.created_at<=$2 RETURNING j.id")
+            .bind(now).bind(now - REVIEW_JOB_MAX_AGE).fetch_all(&mut *tx).await?;
+        if !unclaimed.is_empty() {
+            sqlx::query("UPDATE effects_queue SET state='dead',last_error_class='unclaimed',lease_token=NULL,lease_until=NULL,updated_at=$1 WHERE scope_id=axl_current_scope() AND kind='review_job' AND state='pending' AND id = ANY($2)")
+                .bind(now).bind(&unclaimed).execute(&mut *tx).await?;
+        }
         // The subquery locks the oldest job this claimer may review whose queue row is due
         // and unleased (or its lease lapsed), skipping rows another claimer holds.
         let id: Option<Uuid> = sqlx::query_scalar(
@@ -174,6 +182,7 @@ impl PostgresStore {
                        AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=$2 AND (q.lease_until IS NULL OR q.lease_until<=$2) AND q.attempts<q.max_attempts)
                        AND ($4::text IS NULL OR j.reviewer = $4)
                        AND NOT (j.id = ANY($5::uuid[]))
+                       AND ($6::uuid IS NULL OR (j.created_at, j.id) > (SELECT c.created_at, c.id FROM review_jobs c WHERE c.scope_id = axl_current_scope() AND c.id = $6))
                        AND (j.exclude_agent IS NULL OR (
                             ($3::uuid IS NULL OR ($3 <> j.exclude_agent AND $3 <> COALESCE(
                                 (SELECT a.merged_into FROM agents a WHERE a.id = j.exclude_agent),
@@ -195,6 +204,7 @@ impl PostgresStore {
         .bind(claimer.agent.map(|a| a.as_uuid()))
         .bind(claimer.reviewer.map(|r| r.as_str()))
         .bind(claimer.skip)
+        .bind(claimer.after)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(id) = id else {

@@ -12,8 +12,8 @@ use axle::domain::{Eligibility, ProjectId, SessionId, Task, TokenId};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::tasks::{Caller, ClaimOutcome, NewTask, TaskService};
 use axle::store::{
-    NewReviewJob, NewReviewReceipt, ReviewClaimer, ReviewJob, ReviewJobEnd, ReviewJobState,
-    ReviewerKind, Store, StoreError, StuckEffectsQuery,
+    NewReviewJob, NewReviewReceipt, REVIEW_JOB_MAX_AGE, ReviewClaimer, ReviewJob, ReviewJobEnd,
+    ReviewJobState, ReviewerKind, Store, StoreError, StuckEffectsQuery,
 };
 use time::macros::datetime;
 use time::{Duration, OffsetDateTime};
@@ -121,6 +121,7 @@ async fn worker(store: &dyn Store) -> ReviewClaimer<'static> {
         agent: None,
         reviewer: None,
         skip: &[],
+        after: None,
     }
 }
 
@@ -227,6 +228,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(author.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -241,6 +243,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(author.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -256,6 +259,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: None,
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -272,6 +276,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(neighbour.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -292,6 +297,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(reviewer.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     let got = store
         .claim_review_job(other, T0, LEASE)
@@ -349,6 +355,7 @@ store_matrix!(
                     agent: None,
                     reviewer: Some(ReviewerKind::Claude),
                     skip: &[],
+                    after: None,
                 },
                 T0,
                 LEASE,
@@ -364,6 +371,7 @@ store_matrix!(
             agent: None,
             reviewer: None,
             skip: &[codex.id],
+            after: None,
         };
         assert!(
             store
@@ -380,6 +388,7 @@ store_matrix!(
                     agent: None,
                     reviewer: None,
                     skip: &[],
+                    after: None,
                 },
                 T0,
                 LEASE,
@@ -905,6 +914,123 @@ store_matrix!(
         );
     }
 );
+
+// `after` hands out only jobs later in claim order than the named one.
+store_matrix!(claim_after_moves_past_the_cursor, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store.clone());
+    let author = env.session("laptop", "claude-code", None).await;
+    let task = env.claimed(&author).await;
+    let w = worker(&*store).await;
+    let a = env.enqueue(&task, 1, "a", T0).await;
+    let b = env.enqueue(&task, 2, "b", T0 + Duration::seconds(1)).await;
+    let t1 = T0 + Duration::seconds(1);
+    let past = |id| ReviewClaimer {
+        after: Some(id),
+        ..w
+    };
+    let got = store
+        .claim_review_job(past(a.id), t1, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, b.id, "the older job is behind the cursor");
+    assert!(
+        store
+            .claim_review_job(past(b.id), t1, LEASE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Without it, the claim starts from the head again.
+    let head = store.claim_review_job(w, t1, LEASE).await.unwrap().unwrap();
+    assert_eq!(head.id, a.id);
+});
+
+// A queued job no worker takes within REVIEW_JOB_MAX_AGE fails at the next claim, its queue
+// row dead as `unclaimed`; a younger job and one under a live lease are left alone.
+store_matrix!(unclaimed_job_fails_after_max_age, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store.clone());
+    let author = env.session("laptop", "claude-code", None).await;
+    let task = env.claimed(&author).await;
+    let w = worker(&*store).await;
+
+    // Claimed once and released: back in the queue, unclaimed since.
+    let old = env.enqueue(&task, 1, "old", T0).await;
+    let first = store.claim_review_job(w, T0, LEASE).await.unwrap().unwrap();
+    assert_eq!(first.id, old.id);
+    let t1 = T0 + Duration::minutes(1);
+    assert!(
+        store
+            .release_review_job(old.id, first.lease_token.unwrap(), t1)
+            .await
+            .unwrap()
+    );
+
+    // Under a lease that outlives the age limit.
+    let held = env.enqueue(&task, 2, "held", t1).await;
+    let skip_old = [old.id];
+    let leased = store
+        .claim_review_job(
+            ReviewClaimer {
+                skip: &skip_old,
+                after: None,
+                ..w
+            },
+            t1,
+            Duration::hours(48),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(leased.id, held.id);
+
+    let young = env
+        .enqueue(&task, 3, "young", T0 + Duration::hours(1))
+        .await;
+    let at = T0 + REVIEW_JOB_MAX_AGE;
+    let skip_young = [young.id];
+    assert!(
+        store
+            .claim_review_job(
+                ReviewClaimer {
+                    skip: &skip_young,
+                    after: None,
+                    ..w
+                },
+                at,
+                LEASE
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store.review_job(old.id).await.unwrap().unwrap().state,
+        ReviewJobState::Failed
+    );
+    let stuck = store
+        .list_stuck_effects(StuckEffectsQuery {
+            now: at,
+            limit: 100,
+        })
+        .await
+        .unwrap();
+    let effect = stuck.iter().find(|e| e.id == old.id).unwrap();
+    assert_eq!(effect.state, "dead");
+    assert_eq!(effect.last_error_class.as_deref(), Some("unclaimed"));
+
+    let still = store.review_job(held.id).await.unwrap().unwrap();
+    assert_eq!(still.state, ReviewJobState::Leased);
+    assert_eq!(still.lease_token, leased.lease_token);
+    assert_eq!(still.lease_until, leased.lease_until);
+
+    let next = store.claim_review_job(w, at, LEASE).await.unwrap().unwrap();
+    assert_eq!(next.id, young.id);
+});
 
 store_matrix!(
     review_job_lease_exhaustion_dead_letters_then_manual_retry_reopens,

@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, TaskId};
 use crate::store::{
-    NewReviewJob, NewReviewReceipt, ReviewClaimer, ReviewJob, ReviewJobEnd, ReviewReceipt,
-    StoreError, StoreResult,
+    NewReviewJob, NewReviewReceipt, REVIEW_JOB_MAX_AGE, ReviewClaimer, ReviewJob, ReviewJobEnd,
+    ReviewReceipt, StoreError, StoreResult,
 };
 
 use super::SqliteStore;
@@ -155,6 +155,13 @@ impl SqliteStore {
             .bind(in_scope).bind(ts::enc(now)).execute(&mut *tx).await?;
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='review_job' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
             .bind(in_scope).bind(ts::enc(now)).execute(&mut *tx).await?;
+        // A queued job no worker took within the age limit fails (queue row first: the job's
+        // `queued` state is what picks it).
+        let cutoff = ts::enc(now - REVIEW_JOB_MAX_AGE);
+        sqlx::query("UPDATE effects_queue SET state='dead',last_error_class='unclaimed',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='review_job' AND state='pending' AND id IN (SELECT id FROM review_jobs WHERE scope_id=?1 AND state='queued' AND created_at<=?3)")
+            .bind(in_scope).bind(ts::enc(now)).bind(&cutoff).execute(&mut *tx).await?;
+        sqlx::query("UPDATE review_jobs SET state='failed',updated_at=?2 WHERE scope_id=?1 AND state='queued' AND created_at<=?3 AND id IN (SELECT id FROM effects_queue WHERE scope_id=?1 AND kind='review_job' AND state='dead' AND last_error_class='unclaimed')")
+            .bind(in_scope).bind(ts::enc(now)).bind(&cutoff).execute(&mut *tx).await?;
         // The oldest job this claimer may review whose queue row is due and unleased (or its
         // lease lapsed); the write lock is held, so nothing claims it in between.
         let id: Option<String> = sqlx::query_scalar(
@@ -163,6 +170,7 @@ impl SqliteStore {
                 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)
                 AND (?5 IS NULL OR j.reviewer = ?5)
                 AND j.id NOT IN (SELECT value FROM json_each(?6))
+                AND (?7 IS NULL OR (j.created_at, j.id) > (SELECT c.created_at, c.id FROM review_jobs c WHERE c.scope_id = ?1 AND c.id = ?7))
                 AND (j.state IN ('queued', 'leased') OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                 AND (j.exclude_agent IS NULL OR (
                      (?4 IS NULL OR (?4 <> j.exclude_agent AND ?4 <> COALESCE(
@@ -186,6 +194,7 @@ impl SqliteStore {
         .bind(claimer.agent.map(|a| a.to_string()))
         .bind(claimer.reviewer.map(|r| r.as_str()))
         .bind(serde_json::to_string(claimer.skip).map_err(|e| StoreError::Corrupt(e.to_string()))?)
+        .bind(claimer.after.map(|a| a.to_string()))
         .fetch_optional(&mut *tx)
         .await?;
         let Some(id) = id else {

@@ -338,7 +338,8 @@ fn pushed_refs(refs: &str) -> Vec<(String, String)> {
             let [_, local_sha, remote, _] = w.as_slice() else {
                 return None;
             };
-            if local_sha.len() != 40
+            // SHA-1 or SHA-256 object ids.
+            if !matches!(local_sha.len(), 40 | 64)
                 || !local_sha.bytes().all(|b| b.is_ascii_hexdigit())
                 || local_sha.bytes().all(|b| b == b'0')
             {
@@ -556,7 +557,7 @@ fn lines(overlaps: &[CheckOverlap]) -> Vec<String> {
 mod tests {
     use super::{
         CheckOverlap, Fixing, MAX_LISTED, PUSH_TAIL, TAIL, fixing_lines, lines, main_lines,
-        pushed_branches, same_repo,
+        pushed_branches, pushed_refs, same_repo,
     };
 
     #[test]
@@ -599,6 +600,11 @@ mod tests {
         );
         assert_eq!(pushed_branches(&refs), ["fix-me"]);
         assert!(pushed_branches("").is_empty());
+        // A SHA-256 repository's ids are 64 hex.
+        let (z, b) = ("0".repeat(64), "b".repeat(64));
+        let refs =
+            format!("HEAD {b} refs/heads/sha256 {z}\nrefs/heads/x {z} refs/heads/gone {b}\n");
+        assert_eq!(pushed_refs(&refs), [("sha256".to_string(), b.clone())]);
     }
 
     fn overlap(title: &str) -> CheckOverlap {

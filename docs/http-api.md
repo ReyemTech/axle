@@ -315,8 +315,13 @@ and posts a receipt. Agent tokens only (a node, run or operator token gets 403
 `{"job": {...}}`, or `{"job": null}` when there is none. The body is optional:
 `{"reviewer": "codex"|"claude", "skip": ["<job id>", …]}` takes only a job that asks for that
 reviewer (400 for another name) and none of the listed jobs (a worker lists the ones it already
-tried); no body, or `null`, takes any. A token that a session of the task's claimer uses never
+tried); `"after": "<job id>"` takes only a job after that one in claim order (queue time,
+then id), so a worker whose skip list is full moves on through the queue. No body, or `null`,
+takes any. A token that a session of the task's claimer uses never
 gets that task's job, so an author never reviews its own change.
+A queued job no claim takes within 24 hours of being queued fails at the next claim; its
+queue row is dead-lettered with `last_error_class` `unclaimed`. A job under a live lease is
+left alone.
 
 ```json
 {"job": {"id": "0194…", "task_id": "…", "repo": "acme/web", "number": 7,
@@ -1201,10 +1206,10 @@ completed push or update the task's pushed head.
 | `session_id` | Required. The live session identified by the bearer token. |
 | `host` | Required. The GitHub host of the remote. |
 | `repo` | Required. The GitHub PR repository as `owner/name`. |
-| `intents` | Required, 1–16 updates. Each item has the pushed PR head `branch` and full 40-character local commit `head` SHA. |
+| `intents` | Required, 1–16 updates. Each item has the pushed PR head `branch` and full local commit `head` id: 40 hex digits (SHA-1) or 64 (SHA-256). |
 
 `204` when at least one intent was recorded. `400` for a malformed body (an empty or
-oversized list, a branch over 200 bytes, a head that is not 40 hex digits, a bad repository),
+oversized list, a branch over 200 bytes, a head that is not 40 or 64 hex digits, a bad repository),
 `403` when the token does not own the session, `409` when the host is not this server's
 GitHub host or no held task matches. A retried push of the same head within the 30-second window extends it by 30 seconds from the
 retry and keeps its start; a retry after it expired starts a new window.
