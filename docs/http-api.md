@@ -1197,7 +1197,8 @@ completed push or update the task's pushed head.
 `204` when at least one intent was recorded. `400` for a malformed body (an empty or
 oversized list, a branch over 200 bytes, a head that is not 40 hex digits, a bad repository),
 `403` when the token does not own the session, `409` when the host is not this server's
-GitHub host or no held task matches. A retried push of the same head refreshes its intent.
+GitHub host or no held task matches. A retried push of the same head within the 30-second window extends it by 30 seconds from the
+retry and keeps its start; a retry after it expired starts a new window.
 
 The pre-push guard is fail-open and ignores every answer. A missing or expired intent does
 not suppress the human pause for an otherwise unexplained user push.

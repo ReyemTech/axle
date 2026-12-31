@@ -890,6 +890,30 @@ async fn push_intent(
             repo_path: pr.repo.to_ascii_lowercase(),
             number: pr.number.expect("filtered above"),
         };
+        // One mark per (task, session, lease, head): a retried push refreshes its window
+        // instead of adding a row. A retry inside the current window keeps its start, so a
+        // webhook received in the first window still matches when it is worked later; a
+        // retry after it expired starts a new window.
+        let intent_head = format!(
+            "intent:{}:{}:{}:{}",
+            task.id, caller.session.id, task.lease_epoch, intent.head
+        );
+        let at = state
+            .store
+            .engine_marks(&key)
+            .await
+            .map_err(ApiError::internal)?
+            .iter()
+            .find(|m| {
+                m.rule == crate::service::delivery::followup::PUSH_INTENT_RULE
+                    && m.head_sha == intent_head
+            })
+            .and_then(|m| {
+                let at = m.detail.get("at")?.as_i64()?;
+                let expires = m.detail.get("expires_at")?.as_i64()?;
+                (expires > now.unix_timestamp()).then_some(at)
+            })
+            .unwrap_or(now.unix_timestamp());
         let expires_at = now + crate::service::delivery::followup::PUSH_INTENT_TTL;
         let detail = serde_json::json!({
             "task_id": task.id,
@@ -897,15 +921,9 @@ async fn push_intent(
             "lease_epoch": task.lease_epoch,
             "branch": intent.branch,
             "head": intent.head,
-            "at": now.unix_timestamp(),
+            "at": at,
             "expires_at": expires_at.unix_timestamp(),
         });
-        // One mark per (task, session, lease, head): a retried push refreshes its window
-        // instead of adding a row.
-        let intent_head = format!(
-            "intent:{}:{}:{}:{}",
-            task.id, caller.session.id, task.lease_epoch, intent.head
-        );
         let mark = crate::store::EngineMarkWrite {
             key: &key,
             head_sha: &intent_head,
