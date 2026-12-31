@@ -142,6 +142,9 @@ pub struct LimitStopReport {
     pub id: String,
     pub chain_id: String,
     pub key: AccountKey,
+    /// The machine account's name (`AXL_ACCOUNT`); `None` for the normal login. A new stop
+    /// sets the session's name unless a newer window reading already bound it.
+    pub account_name: Option<String>,
     pub session: SessionId,
     pub stop: LimitStop,
     pub observed_at: OffsetDateTime,

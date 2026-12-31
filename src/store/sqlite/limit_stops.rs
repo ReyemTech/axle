@@ -84,7 +84,7 @@ impl SqliteStore {
     pub(super) async fn record_limit_stop(&self, r: &LimitStopReport) -> StoreResult<LimitWait> {
         let scope = self.db.scope();
         let mut tx = self.db.write().await?;
-        sqlx::query(
+        let fresh = sqlx::query(
             "INSERT INTO limit_stops (scope_id, id, host, harness, account_ref, session_id,
                  window_kind, model_family, stopped_at, resets_at, cooldown_until)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -106,7 +106,26 @@ impl SqliteStore {
         .bind(r.stop.resets_at.map(ts::enc))
         .bind(ts::enc(r.cooldown_until))
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected()
+            == 1;
+        // A new stop is a reading too: it names the session's account, unless a newer window
+        // reading already bound the session.
+        if fresh {
+            sqlx::query(
+                "UPDATE sessions SET account_name = ?3
+                  WHERE scope_id = ?1 AND id = ?2
+                    AND NOT EXISTS (SELECT 1 FROM session_limit_accounts l
+                                     WHERE l.scope_id = ?1 AND l.session_id = ?2
+                                       AND l.observed_at > ?4)",
+            )
+            .bind(scope)
+            .bind(r.session.to_string())
+            .bind(&r.account_name)
+            .bind(ts::enc(r.observed_at))
+            .execute(&mut *tx)
+            .await?;
+        }
         if let Some(due_at) = r.continue_at {
             sqlx::query(
                 "INSERT INTO limit_continuations (scope_id, stop_id, session_id, due_at, chain_id, chain_count)

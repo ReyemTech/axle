@@ -213,6 +213,7 @@ impl UsageService {
                     id,
                     chain_id,
                     key: report.key,
+                    account_name: report.account_name,
                     session: r.session.id,
                     stop,
                     observed_at: valid.observed_at,

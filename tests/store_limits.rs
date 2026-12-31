@@ -118,6 +118,7 @@ store_matrix!(
         let s = session(&store, "mbp", "claude-code").await;
         let reset = T0 + Duration::hours(2);
         let report = LimitStopReport {
+            account_name: None,
             id: "stop-one".into(),
             chain_id: "session-opus-weekly".into(),
             key: key("mbp", "claude-code", "default"),
@@ -167,6 +168,7 @@ store_matrix!(
         );
         let weekly_reset = T0 + Duration::days(7);
         let weekly = LimitStopReport {
+            account_name: None,
             id: "stop-weekly-future".into(),
             chain_id: "session-weekly".into(),
             stop: LimitStop {
@@ -723,3 +725,63 @@ store_matrix!(
         assert_eq!(row_name().await, None);
     }
 );
+
+store_matrix!(stop_only_report_sets_session_account_name, |store: Arc<
+    dyn Store,
+>| async move {
+    let s = session(&store, "mbp", "claude-code").await;
+    let stop = |id: &str, observed, name: Option<&str>| LimitStopReport {
+        account_name: name.map(str::to_string),
+        id: id.into(),
+        chain_id: format!("chain-{id}"),
+        key: key("mbp", "claude-code", "default"),
+        session: s.session.id,
+        stop: LimitStop {
+            kind: LimitKind::FiveHour,
+            model: None,
+            resets_at: None,
+        },
+        observed_at: observed,
+        cooldown_until: observed + Duration::hours(5),
+        continue_at: None,
+        chain_count: 1,
+    };
+    let name_of = || async {
+        store.get_sessions(&[s.session.id]).await.unwrap()[0]
+            .account_name
+            .clone()
+    };
+    // A session whose only report is a stop is labelled by it.
+    store
+        .record_limit_stop(&stop("a", T0, Some("work")))
+        .await
+        .unwrap();
+    assert_eq!(name_of().await.as_deref(), Some("work"));
+    // A newer window reading binds the session; an older stop does not undo it.
+    let reading = LimitReport {
+        account_name: Some("personal".into()),
+        ..report(
+            &s,
+            "default",
+            T0 + Duration::minutes(10),
+            vec![window(300, 10.0)],
+        )
+    };
+    store.record_account_limits(&reading).await.unwrap();
+    store
+        .record_limit_stop(&stop("b", T0 + Duration::minutes(5), Some("work")))
+        .await
+        .unwrap();
+    assert_eq!(name_of().await.as_deref(), Some("personal"));
+    // A replayed stop changes nothing; a newer stop of the normal login clears it.
+    store
+        .record_limit_stop(&stop("a", T0, Some("work")))
+        .await
+        .unwrap();
+    assert_eq!(name_of().await.as_deref(), Some("personal"));
+    store
+        .record_limit_stop(&stop("c", T0 + Duration::minutes(20), None))
+        .await
+        .unwrap();
+    assert_eq!(name_of().await, None);
+});

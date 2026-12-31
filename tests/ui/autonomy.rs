@@ -368,6 +368,7 @@ async fn task_page_shows_and_cancels_its_limit_continuation() {
     app.state
         .store
         .record_limit_stop(&LimitStopReport {
+            account_name: None,
             id: "ui-stop".into(),
             chain_id: "ui-chain".into(),
             key: AccountKey {
