@@ -338,7 +338,7 @@ async fn refresh(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Resp
 async fn remove(State(state): State<AppState>, Json(b): Json<RepoBody>) -> Response {
     let r = async {
         let keys = project_keys(&state).await?;
-        let s = match sources::remove_repo(&*state.store, &b.repo).await {
+        let s = match sources::remove_repo(&*state.store, &b.repo, state.clock.now()).await {
             Err(e) => return Err(read_only(&state, &b.repo, e).await),
             Ok(s) => s,
         };

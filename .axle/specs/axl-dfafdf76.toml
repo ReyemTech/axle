@@ -3,11 +3,9 @@
 [[spec]]
 name = "update-waits-for-install"
 run = "cargo nextest run -E 'test(/^store_source_updates::an_update_on_an_unapproved_official_source_is_refused/)'"
-expect = "fail"
 
 # Given a source with an open update card (and an open install card),
 # when the source is removed, then axle supersedes its cards and leaves other repos' cards open.
 [[spec]]
 name = "remove-supersedes-update-card"
 run = "cargo nextest run -E 'test(/^store_source_updates::removing_a_source_supersedes_its_open_update_card/)'"
-expect = "fail"

@@ -371,6 +371,20 @@ pub async fn decide(
         (Some("gone"), true) => Some(movement(text("to"), text("to"), Some(text("policy")))),
         _ => None,
     };
+    // The official marketplace serves nothing until its install card is approved; an update
+    // approved first would move it past the commit that card asks about.
+    if approve
+        && apply.is_some()
+        && store
+            .list_sources()
+            .await?
+            .iter()
+            .any(|s| s.id == source_id && crate::service::skills::official_pending(s))
+    {
+        return Err(StoreError::Invalid(
+            "approve the official marketplace's install card first".into(),
+        ));
+    }
     let state = if approve { "approved" } else { "rejected" };
     let done = store
         .decide_source_change(id, state, actor, now, apply.as_ref())
