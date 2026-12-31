@@ -28,6 +28,11 @@ pub struct HarnessConfig {
     /// list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// Claude Code and Codex on a local or recipe node: the account (`axl account`) every run
+    /// uses, `default` for the normal login. Unset: the machine's default account, with
+    /// auto-switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +249,24 @@ impl NodeConfig {
         }
         cfg.check_executor()
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        cfg.check_accounts()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Refuses a `[harness.<h>] account` that is not an account name.
+    fn check_accounts(&self) -> Result<(), String> {
+        for (h, c) in &self.harness {
+            if let Some(name) = c.account.as_deref()
+                && name != crate::accounts::DEFAULT
+                && !crate::accounts::valid_name(name)
+            {
+                return Err(format!(
+                    "[harness.{h}] account `{name}` is not an account name: use 1 to 32 of a-z, 0-9, - and _"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses an executor that names nothing, an empty `start`, a zero timeout, and a Docker
@@ -518,6 +540,10 @@ mod tests {
                 "may not start with -",
             ),
             ("executor = \"vm\"\n", "is not local, docker"),
+            (
+                "[harness.claude-code]\naccount = \"Work Account\"\n",
+                "is not an account name",
+            ),
             ("executor = \"k8s\"\n", "needs a [k8s] table"),
             (
                 "executor = \"k8s\"\n[k8s]\nnamespace = \"axl\"\nimage = \" \"\n",

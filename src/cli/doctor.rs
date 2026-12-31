@@ -168,7 +168,7 @@ pub async fn harness(h: Harness, path_env: Option<&OsStr>) -> Check {
         Harness::Codex => "codex login",
         _ => return Check::new(name, Outcome::Pass, bin.display().to_string(), None),
     };
-    if signed_in(h.name(), &bin.to_string_lossy()).await {
+    if signed_in(h.name(), &bin.to_string_lossy(), &[]).await {
         Check::new(name, Outcome::Pass, "signed in", None)
     } else {
         Check::new(name, Outcome::Fail, "not signed in", Some(login))

@@ -69,6 +69,8 @@ done
   echo "AXL_HOST=$AXL_HOST"
   echo "AXL_FLEET_RUN=$AXL_FLEET_RUN"
   echo "AXL_SERVER_URL=$AXL_SERVER_URL"
+  echo "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR"
+  echo "AXL_ACCOUNT=$AXL_ACCOUNT"
   echo "PARENT=$(ps -o args= -p $PPID)"
   echo "STDIN=$(wc -c < /dev/stdin | tr -d ' ')"
 } > "$d/claude.env"
@@ -408,6 +410,61 @@ create_timeout_secs = {create_timeout}"#
         std::fs::read_to_string(self.bin.join(name)).unwrap_or_default()
     }
 
+    /// A signed-in Claude account (`default`: the normal login) whose last reading has its
+    /// weekly window at `used` percent.
+    fn account(&self, name: &str, used: f64) {
+        use time::format_description::well_known::Rfc3339;
+        let accounts = self.home.0.join(".axl/accounts/claude");
+        let dir = if name == "default" {
+            self.home.0.clone()
+        } else {
+            accounts.join(name)
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&accounts).unwrap();
+        std::fs::write(
+            dir.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"x"}}"#,
+        )
+        .unwrap();
+        let resets = (time::OffsetDateTime::now_utc() + time::Duration::days(1))
+            .format(&Rfc3339)
+            .unwrap();
+        std::fs::write(
+            accounts.join(format!(".{name}.limits.json")),
+            format!(
+                r#"{{"windows":[{{"minutes":10080,"used_percent":{used},"resets_at":"{resets}"}}]}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// `~/.axl/accounts.toml`.
+    fn account_settings(&self, text: &str) {
+        std::fs::write(self.home.0.join(".axl/accounts.toml"), text).unwrap();
+    }
+
+    /// The `CLAUDE_CONFIG_DIR` and `AXL_ACCOUNT` the fake `claude` ran with.
+    fn claude_account(&self) -> (String, String) {
+        let env = self.file("claude.env");
+        let var = |k: &str| {
+            env.lines()
+                .find_map(|l| l.strip_prefix(&format!("{k}=")))
+                .unwrap_or_else(|| panic!("no {k}: {env}"))
+                .to_string()
+        };
+        (var("CLAUDE_CONFIG_DIR"), var("AXL_ACCOUNT"))
+    }
+
+    fn account_dir(&self, name: &str) -> String {
+        self.home
+            .0
+            .join(".axl/accounts/claude")
+            .join(name)
+            .display()
+            .to_string()
+    }
+
     fn run_dir(&self, run: FleetRunId) -> PathBuf {
         self.home
             .0
@@ -679,6 +736,8 @@ async fn a_run_gets_its_env_reports_its_summary_and_masks_the_token() {
         "{env}"
     );
     assert!(env.contains("STDIN=0"), "stdin is /dev/null: {env}");
+    // No named accounts: the harness's normal login.
+    assert_eq!(node.claude_account(), (String::new(), String::new()));
     // The executor got the token on stdin: its argv names only the run.
     let parent = env.lines().find(|l| l.starts_with("PARENT=")).unwrap();
     assert!(parent.contains("node exec-run --run"), "{parent}");
@@ -730,6 +789,66 @@ async fn a_run_gets_its_env_reports_its_summary_and_masks_the_token() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("is draining"), "{text}");
     assert!(!profile.exists(), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_run_uses_default_account() {
+    let mut node = Node::new().await;
+    node.account("work", 10.0);
+    node.account_settings("[default]\nclaude = \"work\"\n");
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    assert_eq!(
+        node.claude_account(),
+        (node.account_dir("work"), "work".to_string())
+    );
+    let logs = node.logs(run).await;
+    assert!(logs.contains("on claude-code account work"), "{logs}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_run_auto_switches_off_a_limited_account() {
+    let mut node = Node::new().await;
+    node.account("default", 100.0);
+    node.account("spare", 10.0);
+    node.account_settings("auto_switch = true\n");
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    assert_eq!(
+        node.claude_account(),
+        (node.account_dir("spare"), "spare".to_string())
+    );
+    let logs = node.logs(run).await;
+    assert!(
+        logs.contains("is at its weekly limit") && logs.contains("starting on spare (auto-switch)"),
+        "{logs}"
+    );
+}
+
+/// `[harness.claude-code] account` beats the machine's default and is never switched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pinned_account_wins_over_the_default_and_is_never_switched() {
+    let mut node = Node::new().await;
+    node.account("work", 100.0);
+    node.account("spare", 10.0);
+    node.account_settings("auto_switch = true\n[default]\nclaude = \"spare\"\n");
+    node.configure("", "[harness.claude-code]\naccount = \"work\"");
+    node.mode("ok");
+    let run = node.queue().await;
+    node.start();
+    let ended = node.wait_ended(run).await;
+    assert_eq!(ended.status, RunStatus::Finished, "{ended:?}");
+    assert_eq!(
+        node.claude_account(),
+        (node.account_dir("work"), "work".to_string())
+    );
+    assert!(!node.logs(run).await.contains("auto-switch"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

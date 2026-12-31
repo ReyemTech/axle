@@ -2,12 +2,14 @@
 //! needs, and reading the run's summary. Claude Code runs `sandboxed` or `full`; Codex runs
 //! `full` only (the harness spike, §1.4: its sandbox keeps the clone's `.git` read-only).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::config::NodeConfig;
+use crate::accounts;
 use crate::shared::fleet::{self as wire, HarnessOffer};
 
 /// A probe (`--version`, the login check) gets this long.
@@ -40,7 +42,7 @@ impl RunDirs {
 /// Runs `bin args…` with stdin closed; `(exit success, stdout)`, `None` when it could not
 /// start or ran out of time.
 pub(crate) async fn probe_cmd(bin: &str, args: &[&str]) -> Option<(bool, String)> {
-    probe_cmd_within(PROBE_TIMEOUT, bin, args).await
+    probe_cmd_within(PROBE_TIMEOUT, bin, args, &[]).await
 }
 
 /// [`probe_cmd`] with its own time limit.
@@ -48,6 +50,7 @@ pub(super) async fn probe_cmd_within(
     limit: Duration,
     bin: &str,
     args: &[&str],
+    env: &[(String, Option<OsString>)],
 ) -> Option<(bool, String)> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
@@ -55,6 +58,7 @@ pub(super) async fn probe_cmd_within(
         .stderr(std::process::Stdio::null())
         .env_remove(crate::session_mode::SESSION_ENV)
         .kill_on_drop(true);
+    accounts::apply(&mut cmd, env);
     let out = tokio::time::timeout(limit, cmd.output()).await.ok()?.ok()?;
     Some((
         out.status.success(),
@@ -63,19 +67,58 @@ pub(super) async fn probe_cmd_within(
 }
 
 /// The harness's login check (plan §1.1): `claude auth status --json` and `codex login
-/// status` exit 0 when signed in.
-pub async fn signed_in(harness: &str, bin: &str) -> bool {
+/// status` exit 0 when signed in. `env` is the account's ([`run_account`]).
+pub async fn signed_in(harness: &str, bin: &str, env: &[(String, Option<OsString>)]) -> bool {
     let args: &[&str] = match harness {
         "claude-code" => &["auth", "status", "--json"],
         "codex" => &["login", "status"],
         _ => return false,
     };
-    probe_cmd(bin, args).await.is_some_and(|(ok, _)| ok)
+    probe_cmd_within(PROBE_TIMEOUT, bin, args, env)
+        .await
+        .is_some_and(|(ok, _)| ok)
+}
+
+/// An account's environment changes ([`accounts::launch_env`]): `Some` sets, `None` removes.
+pub type AccountEnv = Vec<(String, Option<OsString>)>;
+
+/// The account environment a local run of `harness` starts with, and the auto-switch note:
+/// the node's pin (`[harness.<h>] account`, never switched), else the machine's default
+/// account with auto-switch. None for a vault-backed run, whose API key the account
+/// environment would remove, or a harness without accounts.
+pub fn run_account(
+    home: &Path,
+    cfg: &NodeConfig,
+    harness: &str,
+    vault_backed: bool,
+    now: time::OffsetDateTime,
+) -> Result<(AccountEnv, Option<String>), String> {
+    let h = match harness {
+        _ if vault_backed => return Ok((Vec::new(), None)),
+        "claude-code" => accounts::Harness::Claude,
+        "codex" => accounts::Harness::Codex,
+        _ => return Ok((Vec::new(), None)),
+    };
+    let pin = cfg.harness(harness).account;
+    let (account, note) = accounts::choose_launch(home, h, pin.as_deref(), false, now)?;
+    if let Some(name) = &account {
+        accounts::create(home, h, name)?;
+    }
+    Ok((accounts::launch_env(home, h, account.as_deref()), note))
+}
+
+/// A variable as `env` leaves it: its change if it has one, else this process's value.
+pub fn account_var(env: &[(String, Option<OsString>)], key: &str) -> Option<String> {
+    match env.iter().find(|(k, _)| k == key) {
+        Some((_, v)) => v.as_ref().map(|v| v.to_string_lossy().into_owned()),
+        None => std::env::var(key).ok(),
+    }
 }
 
 /// What this node offers of `harness`: `None` when it is disabled, not installed, older
-/// than `MIN_VERSIONS`, or (Codex) the node is not `full`.
-pub async fn probe(cfg: &NodeConfig, harness: &str) -> Option<HarnessOffer> {
+/// than `MIN_VERSIONS`, or (Codex) the node is not `full`. The login is the one of the
+/// account the next run would use.
+pub async fn probe(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<HarnessOffer> {
     if cfg.harness(harness).enabled == Some(false) || (harness == "codex" && !cfg.full()) {
         return None;
     }
@@ -85,11 +128,18 @@ pub async fn probe(cfg: &NodeConfig, harness: &str) -> Option<HarnessOffer> {
     if !ok || !wire::version_accepted(harness, &version) {
         return None;
     }
-    let login = if signed_in(harness, &bin).await {
-        "ok"
-    } else {
-        "needs_login"
+    let env = match run_account(home, cfg, harness, false, time::OffsetDateTime::now_utc()) {
+        Ok((env, _)) => Some(env),
+        Err(e) => {
+            eprintln!("axl node: {e}");
+            None
+        }
     };
+    let ok = match env {
+        Some(env) => signed_in(harness, &bin, &env).await,
+        None => false,
+    };
+    let login = if ok { "ok" } else { "needs_login" };
     Some(HarnessOffer {
         name: harness.to_string(),
         version,
@@ -308,6 +358,56 @@ pub fn codex_thread(line: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn signed_in_probe_runs_on_the_account_env() {
+        let check = [
+            "-c",
+            "test \"$CLAUDE_CONFIG_DIR\" = /acct && test -z \"$ANTHROPIC_API_KEY\"",
+        ];
+        let env: AccountEnv = vec![
+            ("CLAUDE_CONFIG_DIR".into(), Some("/acct".into())),
+            ("ANTHROPIC_API_KEY".into(), None),
+        ];
+        let probe = |env| probe_cmd_within(PROBE_TIMEOUT, "/bin/sh", &check, env);
+        assert_eq!(probe(&env).await.map(|(ok, _)| ok), Some(true));
+        assert_eq!(probe(&[]).await.map(|(ok, _)| ok), Some(false));
+    }
+
+    #[test]
+    fn vault_run_keeps_its_api_key() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir_all(h.join(".axl/accounts/claude/work")).unwrap();
+        std::fs::write(
+            h.join(".axl/accounts.toml"),
+            "[default]\nclaude = \"work\"\n",
+        )
+        .unwrap();
+        let cfg = NodeConfig::new("https://axle.example", "mini");
+        let now = time::OffsetDateTime::now_utc();
+        // A subscription run moves to the account and drops credential variables.
+        let (env, _) = run_account(h, &cfg, "claude-code", false, now).unwrap();
+        assert!(
+            env.contains(&("AXL_ACCOUNT".into(), Some("work".into()))),
+            "{env:?}"
+        );
+        assert!(env.contains(&("ANTHROPIC_API_KEY".into(), None)), "{env:?}");
+        // A vault-backed run changes nothing, so its key reaches the harness.
+        let (env, note) = run_account(h, &cfg, "claude-code", true, now).unwrap();
+        assert!(env.is_empty() && note.is_none(), "{env:?}");
+        // A pin that names no account fails the run instead of falling back.
+        let mut cfg = cfg;
+        cfg.harness.insert(
+            "claude-code".into(),
+            super::super::config::HarnessConfig {
+                account: Some("gone".into()),
+                ..Default::default()
+            },
+        );
+        let err = run_account(h, &cfg, "claude-code", false, now).unwrap_err();
+        assert!(err.contains("no claude account `gone`"), "{err}");
+    }
 
     fn claim(harness: &str) -> wire::ClaimedRun {
         wire::ClaimedRun {

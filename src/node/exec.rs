@@ -768,6 +768,7 @@ fn codex_rollout(codex_home: &Path, thread: &str) -> Option<PathBuf> {
 async fn flush_codex_usage(
     home: &Path,
     claim: &ClaimedRun,
+    account_env: &harness::AccountEnv,
     session: Option<crate::bridge::session_file::SessionInfo>,
     thread: Option<&str>,
     log: &Logger,
@@ -776,7 +777,7 @@ async fn flush_codex_usage(
         log.node("no Codex session to report usage for");
         return;
     };
-    let codex_home = harness::codex_home(home, &|k| std::env::var(k).ok());
+    let codex_home = harness::codex_home(home, &|k| harness::account_var(account_env, k));
     let Some(rollout) = codex_rollout(&codex_home, thread) else {
         log.node("no Codex rollout file to report usage from");
         return;
@@ -787,11 +788,12 @@ async fn flush_codex_usage(
     })
     .to_string();
     let token = claim.token.clone();
+    let account_env = account_env.clone();
     let env = move |k: &str| {
         if k == "AXL_TOKEN" {
             Some(token.clone())
         } else {
-            std::env::var(k).ok()
+            harness::account_var(&account_env, k)
         }
     };
     let collect = crate::usage::collect::Collect {
@@ -1049,11 +1051,45 @@ async fn execute(
     if let Some((provider_env, _)) = provider_env {
         harness_env.extend(provider_env);
     }
-    let spawned = tokio::process::Command::new(&launch.program)
+    let (account_env, note) = match harness::run_account(
+        home,
+        cfg,
+        &claim.harness,
+        vault_backed,
+        time::OffsetDateTime::now_utc(),
+    ) {
+        Ok(a) => a,
+        Err(e) => return fail(e),
+    };
+    if let Some(note) = note {
+        log.node(&note);
+    }
+    let account =
+        harness::account_var(&account_env, crate::accounts::ACCOUNT_ENV).filter(|a| !a.is_empty());
+    if let Some(name) = &account {
+        log.node(&format!("on {} account {name}", claim.harness));
+    }
+    // The daemon writes the fleet profile into the normal Codex home only.
+    if claim.harness == "codex" {
+        let dir = harness::codex_home(home, &|k| harness::account_var(&account_env, k));
+        if dir != harness::codex_home(home, &|k| std::env::var(k).ok()) {
+            let written = crate::client::config::write_private(
+                &harness::codex_profile_path(&dir),
+                harness::codex_profile(&axl).as_bytes(),
+            );
+            if let Err(e) = written {
+                return fail(format!("cannot write the Codex fleet profile: {e}"));
+            }
+        }
+    }
+    let mut command = tokio::process::Command::new(&launch.program);
+    command
         .args(&launch.args)
         .current_dir(&dirs.clone)
         .env_remove(crate::session_mode::SESSION_ENV)
-        .envs(harness_env.iter().map(|(k, v)| (k, v)))
+        .envs(harness_env.iter().map(|(k, v)| (k, v)));
+    crate::accounts::apply(&mut command, &account_env);
+    let spawned = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1156,7 +1192,7 @@ async fn execute(
     };
     log.node(&format!("{} exited with {exit_code}", launch.program));
     if claim.harness == "codex" {
-        flush_codex_usage(home, claim, session, thread.as_deref(), log).await;
+        flush_codex_usage(home, claim, &account_env, session, thread.as_deref(), log).await;
     }
     let (branch, head_sha) = branch_and_head(&dirs.clone).await;
     let summary = if claim.harness == "codex" {
@@ -1171,7 +1207,8 @@ async fn execute(
     // valid locally (plan §9.5). A vault-backed run needs no local login, so only the
     // patterns count for it.
     let auth_failed = exit_code != 0
-        && ((!vault_backed && !harness::signed_in(&claim.harness, &cfg.bin(&claim.harness)).await)
+        && ((!vault_backed
+            && !harness::signed_in(&claim.harness, &cfg.bin(&claim.harness), &account_env).await)
             || wire::auth_failed_in(&claim.harness, &log.tail(TAIL_BYTES)));
     let error = if auth_failed && vault_backed {
         Some(format!(
@@ -1179,8 +1216,11 @@ async fn execute(
             claim.harness
         ))
     } else if auth_failed {
+        let on = account
+            .map(|a| format!(" (account {a})"))
+            .unwrap_or_default();
         Some(format!(
-            "{} is signed out on {}: sign in there and retry",
+            "{} is signed out on {}{on}: sign in there and retry",
             claim.harness, cfg.name
         ))
     } else if exit_code != 0 {

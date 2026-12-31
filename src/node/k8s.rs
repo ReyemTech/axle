@@ -206,7 +206,7 @@ async fn offers(cfg: &NodeConfig, k: &K8sConfig) -> Vec<HarnessOffer> {
         ]);
         async move {
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            super::harness::probe_cmd_within(PROBE_TIMEOUT, "kubectl", &refs).await
+            super::harness::probe_cmd_within(PROBE_TIMEOUT, "kubectl", &refs, &[]).await
         }
     };
     let axl = run("axl".into()).await;
