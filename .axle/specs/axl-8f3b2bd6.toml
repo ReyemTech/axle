@@ -1,0 +1,14 @@
+# Given engine sends a v0.3.5 migration queued with max_attempts 6 although their rule is
+# `manual@<digest>`, when the manual_send_max_attempts migration runs on SQLite and Postgres,
+# then each manual send's queue row allows one attempt (a failed one is dead) and no other
+# row changes, and a second run changes nothing.
+[[spec]]
+name = "manual-send-backfill-fixed"
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/manual_send_max_attempts/)'"
+
+# Given a failed manual action whose queue row was migrated with max_attempts 6, when the
+# fix migration has run and the same POST /v1/engine/actions repeats with the same
+# Idempotency-Key, then it replays the first result and the handler ran once.
+[[spec]]
+name = "repeat-manual-post-replays"
+run = "cargo nextest run -E 'test(/repeat_manual_post_replays/)'"

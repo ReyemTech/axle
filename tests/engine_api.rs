@@ -123,7 +123,14 @@ struct App {
 }
 
 async fn app(with_host: bool) -> App {
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    app_on(
+        SqliteStore::connect("sqlite::memory:").await.unwrap(),
+        with_host,
+    )
+}
+
+fn app_on(store: SqliteStore, with_host: bool) -> App {
+    let store: Arc<dyn Store> = Arc::new(store);
     let calls = Arc::new(AtomicUsize::new(0));
     let mut b = ServerBuilder::new(config(), store.clone())
         .with_scope_id(scope())
@@ -576,6 +583,61 @@ async fn a_manual_action_acts_once_per_idempotency_key() {
     let (status, u) = post("human", Some("k3"), unknown).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(u["error"], "unknown_kind");
+}
+
+/// A failed manual action that v0.3.5's queue migration gave six attempts (it missed the
+/// `manual@<digest>` rule): once the fix migration has run, the same request replays the
+/// failure instead of running the handler again.
+#[tokio::test]
+async fn repeat_manual_post_replays() {
+    let file = crate::common::sqlite_file();
+    let url = format!("sqlite://{}", file.path().display());
+    let app = app_on(SqliteStore::connect(&url).await.unwrap(), true);
+    let body = json!({
+        "kind": "acme.ping", "repo": "acme/web", "pr": 7, "head_sha": "aaa",
+        "params": {"fail": true},
+    });
+    let post = || {
+        call(
+            &app,
+            "POST",
+            "/v1/engine/actions",
+            Some("human"),
+            &[("idempotency-key", "k1")],
+            Some(body.clone()),
+        )
+    };
+    let (_, first) = post().await;
+    assert_eq!(first["outcome"], "failed", "{first}");
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1);
+
+    let raw = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let n = sqlx::query(
+        "UPDATE effects_queue SET state = 'pending', max_attempts = 6,
+             next_attempt_at = created_at
+         WHERE kind = 'engine_send' AND effect_key = 'manual:k1'",
+    )
+    .execute(&raw)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(n, 1, "the queue row as v0.3.5 left it");
+    let fix = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations/sqlite/202612310539_manual_send_max_attempts.sql"
+    ))
+    .unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(fix))
+        .execute(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+
+    let (status, again) = post().await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["outcome"], "failed");
+    assert_eq!(app.calls.load(Ordering::SeqCst), 1, "the handler ran once");
 }
 
 #[tokio::test]

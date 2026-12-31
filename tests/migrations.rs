@@ -3716,3 +3716,205 @@ async fn delivery_merge_size_unzero_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The migration that moved engine sends into `effects_queue` (it missed `manual@<digest>`
+/// rules), and the one that caps those manual sends at one attempt.
+const ENGINE_SENDS_QUEUE: i64 = 202612231900;
+const MANUAL_SEND_MAX_ATTEMPTS: i64 = 202612310539;
+
+/// Engine sends as v0.3.5 found them: three manual ones (failed, sending, sent) and a failed
+/// rule send. `{s}` is the scope id.
+const MANUAL_SEND_SEED: &str = "INSERT INTO engine_sends
+    (scope_id, send_key, forge, host, repo_path, number, head_sha, rule, action_kind, state,
+     attempts, lease_until, next_attempt_at, created_at, updated_at)
+VALUES
+ ('{s}', 'manual:failed', 'github', 'github.com', 'a/b', 1, 'aaa', 'manual@abc', 'acme.ping',
+  'failed', 1, NULL, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+ ('{s}', 'manual:sending', 'github', 'github.com', 'a/b', 1, 'aaa', 'manual@abc', 'acme.ping',
+  'sending', 1, '2026-12-20T00:05:00Z', NULL, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+ ('{s}', 'manual:sent', 'github', 'github.com', 'a/b', 1, 'aaa', 'manual@abc', 'acme.ping',
+  'sent', 1, NULL, NULL, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z'),
+ ('{s}', 't/rule-failed', 'github', 'github.com', 'a/b', 1, 'aaa', 'ci_note',
+  'note_ci_failing', 'failed', 1, NULL, '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z',
+  '2026-12-20T00:00:00Z')";
+
+/// What the fix leaves: manual sends allow one attempt (a failed one is dead), a rule send
+/// keeps its six.
+const MANUAL_SEND_EXPECTED: [(&str, &str, i64); 4] = [
+    ("manual:failed", "dead", 1),
+    ("manual:sending", "leased", 1),
+    ("manual:sent", "done", 1),
+    ("t/rule-failed", "pending", 6),
+];
+
+const MANUAL_SEND_ROWS: &str = "SELECT effect_key, state, CAST(max_attempts AS BIGINT)
+    FROM effects_queue WHERE kind = 'engine_send' ORDER BY effect_key";
+
+fn manual_send_sql(backend: &str) -> String {
+    let name = versions(&format!("migrations/{backend}"))
+        .remove(&MANUAL_SEND_MAX_ATTEMPTS)
+        .expect("migration exists");
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(backend)
+            .join(name),
+    )
+    .expect("read migration")
+}
+
+#[tokio::test]
+async fn manual_send_max_attempts_caps_migrated_manual_sends() {
+    let dir = migrations_below("sqlite", ENGINE_SENDS_QUEUE);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("earlier migrations");
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("default scope");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(MANUAL_SEND_SEED.replace("{s}", &scope)))
+        .execute(&pool)
+        .await
+        .expect("seed");
+    add_migration(&dir, "sqlite", ENGINE_SENDS_QUEUE);
+    add_migration(&dir, "sqlite", MANUAL_SEND_MAX_ATTEMPTS);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("source")
+        .run(&pool)
+        .await
+        .expect("queue and fix migrations");
+    let rows = || async {
+        sqlx::query_as::<_, (String, String, i64)>(MANUAL_SEND_ROWS)
+            .fetch_all(&pool)
+            .await
+            .expect("queue rows")
+    };
+    let after = rows().await;
+    let expected: Vec<_> = MANUAL_SEND_EXPECTED
+        .iter()
+        .map(|(k, s, m)| (k.to_string(), s.to_string(), *m))
+        .collect();
+    assert_eq!(after, expected);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(manual_send_sql("sqlite")))
+        .execute(&pool)
+        .await
+        .expect("second run");
+    assert_eq!(rows().await, after, "a second run changes nothing");
+}
+
+/// `manual_send_max_attempts_caps_migrated_manual_sends` on Postgres, as a forced-RLS owner
+/// with two scopes, so the per-scope loop reaches both.
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn manual_send_max_attempts_caps_migrated_manual_sends_postgres() {
+    const OWNER: &str = "axl_test_manual_send_owner";
+    let schema = common::pg_bare_schema().await;
+    let admin = schema.admin_pool().await;
+    common::ensure_role(&admin, OWNER).await;
+    let name = schema.name().to_string();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER SCHEMA \"{name}\" OWNER TO {OWNER}"
+    )))
+    .execute(&admin)
+    .await
+    .expect("schema owner");
+    let owner = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(schema.options_as(OWNER))
+        .await
+        .expect("connect as the forced-RLS owner");
+    let dir = migrations_below("postgres", ENGINE_SENDS_QUEUE);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let owner = owner.clone();
+        let admin = admin.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("source")
+                .run(&owner)
+                .await
+                .expect("earlier migrations");
+            let first: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                    .fetch_one(&owner)
+                    .await
+                    .expect("default scope");
+            let second = uuid::Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO scopes (id, name, state, created_at) \
+                 VALUES ($1, 'second', 'active', '2026-12-20T00:00:00Z')",
+            )
+            .bind(second)
+            .execute(&owner)
+            .await
+            .expect("second scope");
+            for scope in [first, second] {
+                let mut tx = owner.begin().await.expect("seed transaction");
+                sqlx::query("SELECT set_config('axl.scope_id', $1, true)")
+                    .bind(scope.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("bind seed scope");
+                sqlx::raw_sql(sqlx::AssertSqlSafe(
+                    MANUAL_SEND_SEED.replace("{s}", &scope.to_string()),
+                ))
+                .execute(&mut *tx)
+                .await
+                .expect("seed");
+                tx.commit().await.expect("seed commit");
+            }
+            add_migration(&dir, "postgres", ENGINE_SENDS_QUEUE);
+            add_migration(&dir, "postgres", MANUAL_SEND_MAX_ATTEMPTS);
+            Migrator::new(dir.0.as_path())
+                .await
+                .expect("source")
+                .run(&owner)
+                .await
+                .expect("queue and fix migrations run under forced RLS");
+            let rows = |scope: uuid::Uuid| {
+                let admin = admin.clone();
+                async move {
+                    sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(
+                        MANUAL_SEND_ROWS.replace("ORDER BY", "AND scope_id = $1 ORDER BY"),
+                    ))
+                    .bind(scope)
+                    .fetch_all(&admin)
+                    .await
+                    .expect("queue rows")
+                }
+            };
+            let expected: Vec<_> = MANUAL_SEND_EXPECTED
+                .iter()
+                .map(|(k, s, m)| (k.to_string(), s.to_string(), *m))
+                .collect();
+            for scope in [first, second] {
+                assert_eq!(rows(scope).await, expected, "{scope}");
+            }
+            let mut tx = owner.begin().await.expect("second run transaction");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(manual_send_sql("postgres")))
+                .execute(&mut *tx)
+                .await
+                .expect("second run");
+            tx.commit().await.expect("second run commit");
+            for scope in [first, second] {
+                assert_eq!(rows(scope).await, expected, "a second run changes nothing");
+            }
+        }
+    })
+    .await;
+    owner.close().await;
+    admin.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}
