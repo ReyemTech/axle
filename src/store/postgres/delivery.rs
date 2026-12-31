@@ -291,12 +291,16 @@ static LATE_DONE_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Whether task `t`'s newest `done` / `delivered` event is a plain `done` (no `delivering`
-/// payload): it was completed while delivery was off, not marked done by the human
-/// (`delivered`) nor completed into delivery.
+/// Whether task `t`'s newest `done` / `delivered` event is an agent's plain `done` made while
+/// delivery was off: not marked done by the human (`delivered`, or a `done` without an agent),
+/// not completed into delivery (`delivering`), and not completed with stages on
+/// (`delivery_on`). A completion recorded before `delivery_on` existed counts as off: what
+/// was recorded then cannot tell an In PR-only project from one without stages.
 fn done_outside_delivery(t: &str) -> String {
     format!(
-        "COALESCE((SELECT done.kind = 'done' AND NOT COALESCE(done.payload ? 'delivering', false)
+        "COALESCE((SELECT done.kind = 'done' AND done.actor_agent_id IS NOT NULL
+                       AND NOT COALESCE(done.payload ? 'delivering', false)
+                       AND NOT COALESCE(done.payload ? 'delivery_on', false)
                  FROM task_events done
                 WHERE done.task_id = {t}.id AND done.kind IN ('done', 'delivered')
                 ORDER BY done.created_at DESC, done.id DESC LIMIT 1), false)"
@@ -1151,7 +1155,7 @@ impl PostgresStore {
         // detail cleared, waiting tasks unblocked when it lands on `done`).
         let mut finish = t.clone();
         finish.to = Some(to);
-        finish.event = completion_event(&t.event, target);
+        finish.event = completion_event(&t.event, target, &stages);
         let Some(transitioned) = transition_in(&mut tx, &finish, stage).await? else {
             // Nothing applies, the link included.
             tx.rollback().await?;

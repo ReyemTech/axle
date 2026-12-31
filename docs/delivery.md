@@ -38,7 +38,10 @@ completed from then on; done tasks are not reopened, with one exception: a task 
 completed while the project had no stages, whose linked PR is still open, is picked up. On
 its next tick, once a GitHub read shows the PR open, the delivery engine moves it to
 `delivering` at In PR, once, with a `pr_linked` event marked `resumed`. A task you marked
-done, or one whose PR already merged, stays done.
+done, one whose PR already merged, and one completed while In PR was already on (it reached
+its last stage then) stay done. A completion with stages on now records `delivery_on` on its `done`
+event; one recorded before that cannot tell an In PR-only project from one without stages,
+so it is treated as done while delivery was off.
 
 ## Link a task to its pull request
 
