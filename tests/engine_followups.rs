@@ -1921,9 +1921,16 @@ store_matrix!(
 #[cfg(feature = "pg-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn round_cap_lock_is_per_pr() {
-    use std::time::Duration as Wait;
     let (store, schema) = common::pg_store().await;
     let raw = schema.pool().await;
+    let outcome = common::catch_body(round_cap_lock_body(store, raw)).await;
+    schema.drop().await;
+    common::resume(outcome);
+}
+
+#[cfg(feature = "pg-tests")]
+async fn round_cap_lock_body(store: Arc<dyn Store>, raw: sqlx::PgPool) {
+    use std::time::Duration as Wait;
     let key = |number| axle::store::PrKey {
         forge: "github".into(),
         host: "github.com".into(),
