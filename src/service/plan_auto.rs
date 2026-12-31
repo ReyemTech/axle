@@ -204,17 +204,16 @@ fn dir_meets_high(p: &str, h: &str) -> bool {
     let name = h.strip_suffix("/**").unwrap_or(h);
     let glob = TierGlob::new(name);
     let mut ancestor = String::new();
-    p.split('/').any(|seg| {
+    let tree = p.strip_suffix("/**").unwrap_or(p);
+    tree.split('/').any(|seg| {
         if !ancestor.is_empty() {
             ancestor.push('/');
         }
         ancestor.push_str(seg);
-        // A `**` segment names only what lies below, the part the auto-merge gate checks;
-        // another wildcard segment (`[a]uth`, `*.md`) may name a matching name itself, so
-        // compare it as a pattern, failing closed when the overlap check is unsure.
-        if seg == "**" {
-            false
-        } else if has_wild(seg) {
+        // A trailing `/**` names only what lies below, the part the auto-merge gate checks;
+        // any other wildcard segment (`[a]uth`, `*.md`, a middle `**`) may itself be a
+        // matching name, so compare it as a pattern, failing closed when unsure.
+        if has_wild(seg) {
             crate::store::globs_overlap(&ancestor, name)
         } else {
             glob.is_match(&ancestor)
@@ -516,6 +515,7 @@ mod tests {
             "src/auth/**",
             "src/[a]uth/**",
             "src/**/auth/**",
+            "src/**/foo/**",
             "src/au*/**",
             "config/.env.d/**",
             "src/secret_store.rs",
