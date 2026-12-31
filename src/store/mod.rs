@@ -868,7 +868,11 @@ pub trait Store: Send + Sync {
     /// Moves each `done` task with an open late link (a numbered PR linked after `done_at`,
     /// state `open`), in a project with delivery stages and whose own stage has not reached
     /// Merged, into `delivering`, as `link_pr` now does on such a link: for links made
-    /// before it did. The PR's GitHub snapshot on `host` must show it open and be taken at
+    /// before it did. Also moves a `done` task with an open PR linked at or before
+    /// `done_at` when its newest `done` / `delivered` event is a plain `done` (no
+    /// `delivering` payload): it was completed while the project had no stages, so turning
+    /// stages on picks it up. A task the human marked done (`delivered`) or that delivery
+    /// finished stays done. The PR's GitHub snapshot on `host` must show it open and be taken at
     /// or after `since` (the engine passes its tick's start: an observation this tick made),
     /// so a PR that merged or closed unseen is not resumed. Writes what that
     /// link writes (stage In PR, a `pr_linked` event with `resumed`, the parent rule).

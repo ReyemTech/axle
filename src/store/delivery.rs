@@ -351,11 +351,22 @@ pub(crate) fn pr_linked_event(
     }
 }
 
-/// The `pr_linked` event of a late link `resume_late_links` moved into `delivering`: a link
-/// made while the task was done, before links started delivery themselves.
-pub(crate) fn late_link_resumed_event(task: TaskId, url: &str, at: OffsetDateTime) -> TaskEvent {
+/// The `pr_linked` event of a link `resume_late_links` moved into `delivering`: a late link
+/// (`late`: made while the task was done, before links started delivery themselves), or an
+/// open PR of a task completed while delivery was off.
+pub(crate) fn late_link_resumed_event(
+    task: TaskId,
+    url: &str,
+    late: bool,
+    at: OffsetDateTime,
+) -> TaskEvent {
+    let note = if late {
+        "Delivery resumed: this PR was linked after the task was done"
+    } else {
+        "Delivery resumed: the task was done while delivery was off and this PR is still open"
+    };
     TaskEvent {
-        note: Some("Delivery resumed: this PR was linked after the task was done".into()),
+        note: Some(note.into()),
         payload: Some(serde_json::json!({ "url": url, "resumed": true })),
         ..pr_linked_event(task, url, Actor::Human, at)
     }

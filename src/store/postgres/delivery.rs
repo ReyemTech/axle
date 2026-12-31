@@ -271,18 +271,37 @@ async fn record_link(
 }
 
 /// The `done` tasks `resume_late_links` moves, with the URL of each one's newest open late
-/// link: one a snapshot taken since `since` still shows open, in a project with a stage
+/// link, or of an open link made before it was done if it was done while delivery was off
+/// (`done_outside_delivery`), and whether that link is late: one a snapshot taken since `since` still shows open, in a project with a stage
 /// after In PR (with In PR alone, the link already reached the last stage). Binds: since,
 /// host.
-const LATE_DONE_SQL: &str = "SELECT t.id, p.url FROM tasks t
+static LATE_DONE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT t.id, p.url, COALESCE(p.linked_at > t.done_at, FALSE) FROM tasks t
        JOIN task_prs p ON p.task_id = t.id
        JOIN project_delivery d ON d.project_id = t.project_id
       WHERE t.status = 'done' AND d.stages NOT IN ('[]'::jsonb, '[\"in_pr\"]'::jsonb)
-        AND p.number IS NOT NULL AND p.state = 'open' AND p.linked_at > t.done_at
+        AND p.number IS NOT NULL AND p.state = 'open'
+        AND (p.linked_at > t.done_at OR {})
         AND EXISTS (SELECT 1 FROM pr_snapshots snap
              WHERE snap.forge = 'github' AND snap.host = $2 AND snap.repo_path = p.repo
                AND snap.number = p.number AND snap.state = 'open' AND snap.taken_at >= $1)
-      ORDER BY t.id, p.linked_at DESC";
+      ORDER BY t.id, p.linked_at DESC",
+        done_outside_delivery("t")
+    )
+});
+
+/// Whether task `t`'s newest `done` / `delivered` event is a plain `done` (no `delivering`
+/// payload): it was completed while delivery was off, not marked done by the human
+/// (`delivered`) nor completed into delivery.
+fn done_outside_delivery(t: &str) -> String {
+    format!(
+        "COALESCE((SELECT done.kind = 'done' AND NOT COALESCE(done.payload ? 'delivering', false)
+                 FROM task_events done
+                WHERE done.task_id = {t}.id AND done.kind IN ('done', 'delivered')
+                ORDER BY done.created_at DESC, done.id DESC LIMIT 1), false)"
+    )
+}
 
 /// `resume_late_links`' move of one task, guarded by the same rule as `LATE_DONE_SQL`, so a
 /// task moves once (a concurrent mover re-reads `status` and misses). Binds: now, id, since,
@@ -298,7 +317,7 @@ static RESUME_LATE_SQL: LazyLock<String> = LazyLock::new(|| {
                    AND d.stages NOT IN ('[]'::jsonb, '[\"in_pr\"]'::jsonb))
             AND EXISTS (SELECT 1 FROM task_prs p
                  WHERE p.task_id = tasks.id AND p.number IS NOT NULL
-                   AND p.state = 'open' AND p.linked_at > tasks.done_at
+                   AND p.state = 'open' AND (p.linked_at > tasks.done_at OR {outside})
                    AND EXISTS (SELECT 1 FROM pr_snapshots snap
                         WHERE snap.forge = 'github' AND snap.host = $4 AND snap.repo_path = p.repo
                           AND snap.number = p.number AND snap.state = 'open'
@@ -306,7 +325,8 @@ static RESUME_LATE_SQL: LazyLock<String> = LazyLock::new(|| {
             AND NOT EXISTS (SELECT 1 FROM task_stages s
                  WHERE s.task_id = tasks.id AND s.stage IN ('merged', 'released', 'deployed'))
           RETURNING {}",
-        task_cols!()
+        task_cols!(),
+        outside = done_outside_delivery("tasks"),
     )
 });
 
@@ -773,14 +793,14 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         // The lock order (see `TASK_LOCK`), as for a link: the parent rule may move parents.
         task_lock(&mut tx).await?;
-        let rows: Vec<(Uuid, String)> = sqlx::query_as(LATE_DONE_SQL)
+        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(LATE_DONE_SQL.as_str())
             .bind(since)
             .bind(host)
             .fetch_all(&mut *tx)
             .await?;
         let mut moved = Vec::new();
         let mut last = None;
-        for (id, url) in &rows {
+        for (id, url, late) in &rows {
             // Rows come newest link first per task: the first names the PR.
             if last == Some(*id) {
                 continue;
@@ -797,7 +817,7 @@ impl PostgresStore {
                 continue;
             };
             let task = task_from(&row)?;
-            let event = late_link_resumed_event(task.id, url, now);
+            let event = late_link_resumed_event(task.id, url, *late, now);
             moved.push(record_link(&mut tx, task, &event, None).await?);
         }
         tx.commit().await?;
