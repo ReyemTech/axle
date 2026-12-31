@@ -4,7 +4,6 @@
 [[spec]]
 name = "compose-start-never-exceeds-its-room"
 run = "cargo nextest run -E 'test(/compose_start_never_exceeds_its_room_with_mail/)'"
-expect = "fail"
 
 # given: 200 long messages, a held-task list and a 32 KiB handoff on /clear
 # when: the session-start hook runs repeatedly

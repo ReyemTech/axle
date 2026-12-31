@@ -2264,7 +2264,8 @@ fn compose_start<'a>(
         Some(HeldView::Leases(l)) => status_line(l, &mut left),
         None => None,
     };
-    let mail = budget::fit_mail(&picked, MAX_LISTED, left + human);
+    // `human` holds the human text plus its separator; the mail text needs a separator too.
+    let mail = budget::fit_mail(&picked, MAX_LISTED, (left + human).saturating_sub(PART_SEP));
     let mut left =
         (left + human).saturating_sub(mail.as_ref().map_or(0, |(t, _)| json_len(t) + PART_SEP));
     let findings = x
@@ -4345,6 +4346,37 @@ mod tests {
             ctx.ends_with(&findings_pointer(x.findings.as_ref().unwrap(), true).unwrap()),
             "{ctx}"
         );
+    }
+
+    #[test]
+    fn compose_start_never_exceeds_its_room_with_mail() {
+        use super::budget::{PART_SEP, json_len};
+        use super::{ResumeHandoff, StartExtra, compose_start};
+        let mut mail = vec![item("owner", true)];
+        for i in 0..6 {
+            let mut m = item(&format!("acme/peer{i} · mac · codex"), false);
+            m.preview = "a \"long\" preview ".repeat(10 + i);
+            mail.push(m);
+        }
+        // A short handoff fits whole, so the mail may fill what is left of every room.
+        let x = StartExtra {
+            handoff: Some(ResumeHandoff {
+                body: "## Notes\nmore \"detail\" here\n".repeat(8),
+                agent: None,
+                saved_at: None,
+                trigger: None,
+            }),
+            ..StartExtra::default()
+        };
+        for room in 400..=4000 {
+            let (ctx, _) = compose_start(false, &x, &mail, room);
+            // Every part is charged its separator, and one fewer is printed: never fill the room.
+            assert!(
+                json_len(&ctx) + PART_SEP <= room,
+                "room {room}: {}",
+                json_len(&ctx)
+            );
+        }
     }
 
     use super::{Harness, Item, SessionProject, adopt_line, clean, framed};
