@@ -15,9 +15,8 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, TaskId, TokenId};
 
-/// How long a queued job waits for a worker that can run it. Past it, the next claim fails
-/// the job and marks its queue row dead with `last_error_class = 'unclaimed'`.
-pub const REVIEW_JOB_MAX_AGE: time::Duration = time::Duration::hours(24);
+// In `shared` so the thin `axl reviewer` (no `server` feature) can bound its skip list by it.
+pub use crate::shared::review::REVIEW_JOB_MAX_AGE;
 
 /// Which reviewer a job asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

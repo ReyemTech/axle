@@ -3,6 +3,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// How long a queued review job waits for a worker that can run it. Past it, the next claim
+/// fails the job and marks its queue row dead with `last_error_class = 'unclaimed'`.
+pub const REVIEW_JOB_MAX_AGE: time::Duration = time::Duration::hours(24);
+
 /// A local reviewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

@@ -50,7 +50,7 @@ const TRIED_CAP: usize = 256;
 /// Drops tried jobs older than the server's age limit (it fails them by then) and, past
 /// `TRIED_CAP`, the oldest, so the skip list a long-running worker sends stays small.
 fn prune_tried(tried: &mut HashMap<Uuid, Instant>, now: Instant) {
-    let max_age = crate::store::REVIEW_JOB_MAX_AGE.unsigned_abs();
+    let max_age = crate::shared::review::REVIEW_JOB_MAX_AGE.unsigned_abs();
     tried.retain(|_, at| now.duration_since(*at) < max_age);
     if tried.len() > TRIED_CAP {
         let mut by_age: Vec<(Uuid, Instant)> = tried.iter().map(|(id, at)| (*id, *at)).collect();
@@ -888,8 +888,9 @@ mod tests {
     fn tried_list_is_bounded() {
         // Forward from now: an Instant a day in the past may not exist on a fresh machine.
         let start = Instant::now();
-        let now =
-            start + crate::store::REVIEW_JOB_MAX_AGE.unsigned_abs() + Duration::from_secs(3600);
+        let now = start
+            + crate::shared::review::REVIEW_JOB_MAX_AGE.unsigned_abs()
+            + Duration::from_secs(3600);
         let mut tried = HashMap::new();
         let stale = Uuid::now_v7();
         tried.insert(stale, start);
