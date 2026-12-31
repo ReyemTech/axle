@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use globset::GlobBuilder;
 use time::OffsetDateTime;
 
-use super::query::{GqlActor, GqlComment, GqlPr, GqlProtection, GqlRollup, Named};
+use super::query::{GqlActor, GqlComment, GqlPr, GqlProtection, GqlRollup, GqlThread, Named};
 use crate::delivery::engine::merge_queue::{MergeQueueView, QueueEntry, QueueRemoval, QueueState};
 use crate::delivery::engine::model::{
     Access, BODY_MAX, COMMENT_BODY_MAX, ChangeRequest, ChangedFile, Check, CheckRollup, CheckState,
@@ -60,6 +60,16 @@ fn comment(c: &GqlComment) -> Option<Comment> {
         created_at: parse_time(c.created_at.as_deref())?,
         url: c.url.clone(),
     })
+}
+
+/// A thread's latest page of comments (`latest`, oldest first) without its first comment.
+fn replies(t: &GqlThread) -> Vec<Comment> {
+    let first = t.comments.items().next().map(|f| &f.id);
+    t.latest
+        .items()
+        .filter(|c| Some(&c.id) != first)
+        .filter_map(comment)
+        .collect()
 }
 
 pub(crate) fn access(word: Option<&str>) -> Access {
@@ -376,7 +386,8 @@ pub(crate) fn to_snapshot(
         items: pr
             .review_threads
             .items()
-            .map(|t| Thread {
+            .map(|t| (t, replies(t)))
+            .map(|(t, replies)| Thread {
                 resolved: t.is_resolved,
                 outdated: t.is_outdated,
                 path: t.path.clone(),
@@ -390,12 +401,8 @@ pub(crate) fn to_snapshot(
                     .skip(1)
                     .filter_map(|r| r.author.as_ref().map(|a| a.login.clone()))
                     .collect(),
-                last: t
-                    .latest
-                    .items()
-                    .next()
-                    .and_then(comment)
-                    .filter(|l| t.comments.items().next().is_none_or(|f| f.id != l.id)),
+                last: replies.last().cloned(),
+                replies,
             })
             .collect(),
         complete: pr.review_threads.is_complete(),
@@ -745,6 +752,35 @@ mod tests {
         assert!(!s.threads.complete);
         assert_eq!(s.threads.items.len(), 50);
         assert!(snap(&pr(json!({}))).threads.complete);
+    }
+
+    /// `latest` is the thread's last 20 comments, oldest first: `replies` keeps them without
+    /// the first (finding) comment, and `last` is the newest.
+    #[test]
+    fn thread_replies_oldest_first_without_the_finding() {
+        assert!(super::super::query::ONE_PR_QUERY.contains("latest: comments(last: 20)"));
+        let c = |id: &str, who: &str| {
+            json!({"id": id, "author": {"__typename": "User", "login": who}, "body": id,
+                   "createdAt": "2026-12-09T11:05:00Z"})
+        };
+        let th = |latest: Vec<serde_json::Value>| {
+            json!({"reviewThreads": {"totalCount": 1, "nodes": [{
+                "isResolved": false, "isOutdated": false,
+                "comments": {"nodes": [c("f", "codex")]}, "latest": {"nodes": latest}}]}})
+        };
+        let s = snap(&pr(th(vec![
+            c("f", "codex"),
+            c("r1", "octo"),
+            c("r2", "codex"),
+        ])));
+        let t = &s.threads.items[0];
+        let ids: Vec<&str> = t.replies.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2"]);
+        assert_eq!(t.last.as_ref().map(|l| l.id.as_str()), Some("r2"));
+        // Only the finding: no replies and no `last`.
+        let s = snap(&pr(th(vec![c("f", "codex")])));
+        assert!(s.threads.items[0].replies.is_empty());
+        assert!(s.threads.items[0].last.is_none());
     }
 
     #[test]

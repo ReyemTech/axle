@@ -880,6 +880,7 @@ pub(crate) mod tests {
         ));
         s.threads.items.push(Thread {
             last: None,
+            replies: Vec::new(),
             number: None,
             repliers: Vec::new(),
             resolved: true,

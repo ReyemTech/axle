@@ -216,6 +216,7 @@ mod tests {
     fn thread(id: &str, who: &str, resolved: bool, outdated: bool) -> Thread {
         Thread {
             last: None,
+            replies: Vec::new(),
             number: None,
             repliers: Vec::new(),
             resolved,

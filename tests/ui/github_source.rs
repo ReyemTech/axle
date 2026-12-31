@@ -293,6 +293,7 @@ async fn reviewed(
                 comment_cursor: 0,
                 review_cursor: 0,
                 rounds: Some(rounds),
+                next_counted: None,
                 repo: "acme/web".into(),
                 codex_commits: vec![],
                 codex_clean_commits: vec![],
@@ -474,6 +475,7 @@ async fn a_clean_round_at_the_cap_is_no_review_cap() {
                 comment_cursor: 0,
                 review_cursor: 0,
                 rounds: Some(1),
+                next_counted: None,
                 repo: "acme/web".into(),
                 codex_commits: vec!["aaaaaaa1".into()],
                 codex_clean_commits: vec!["aaaaaaa1".into()],
@@ -613,6 +615,7 @@ async fn a_review_round_without_a_write_token_shows_in_needs_you() {
                 comment_cursor: 0,
                 review_cursor: 0,
                 rounds: Some(2),
+                next_counted: None,
                 repo: "acme/web".into(),
                 codex_commits: vec!["aa1".into()],
                 codex_clean_commits: vec![],
@@ -635,6 +638,55 @@ async fn with_merge_token() -> App {
         c.github.api_url = "http://127.0.0.1:1".into();
     })
     .await
+}
+
+#[tokio::test]
+async fn a_rejected_round_at_the_cap_is_no_review_cap() {
+    use axle::store::ReviewWrite;
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    set_setting(&app, &agent, "review.max_rounds", serde_json::json!(1)).await;
+    // One round with findings, all rejected: not clean, but the engine says the next round
+    // is a re-check.
+    let write = |next_counted| ReviewWrite {
+        task: task.id,
+        number: 12,
+        review_state: axle::domain::ReviewState::Commented,
+        comment_cursor: 0,
+        review_cursor: 0,
+        rounds: Some(1),
+        next_counted,
+        repo: "acme/web".into(),
+        codex_commits: vec!["aaaaaaa1".into()],
+        codex_clean_commits: Vec::new(),
+        findings: Vec::new(),
+        settled: Vec::new(),
+        note: None,
+        now: app.clock.now(),
+    };
+    let caps = || async {
+        let board = app.get("/ui/needs", Some(&cookie)).await;
+        texts(&board, "article[data-need=review-cap]").len()
+    };
+    assert!(
+        app.state
+            .store
+            .record_review(&write(Some(false)))
+            .await
+            .unwrap()
+    );
+    assert_eq!(caps().await, 0);
+    // A counted next round at the cap is the cap.
+    assert!(
+        app.state
+            .store
+            .record_review(&write(Some(true)))
+            .await
+            .unwrap()
+    );
+    assert_eq!(caps().await, 1);
 }
 
 /// The task page and the card show the merge-queue entry the delivery engine recorded on

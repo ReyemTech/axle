@@ -20,7 +20,7 @@ macro_rules! thread_page {
     "totalCount pageInfo { hasNextPage endCursor } nodes { isResolved isOutdated path line diffSide ",
     "comments(first: 1) { nodes { id databaseId author { __typename login } body createdAt url } } ",
     "repliers: comments(first: 20) { nodes { author { login } } } ",
-    "latest: comments(last: 1) { nodes { id databaseId author { __typename login } body createdAt url } } } "
+    "latest: comments(last: 20) { nodes { id databaseId author { __typename login } body createdAt url } } } "
         )
     };
 }

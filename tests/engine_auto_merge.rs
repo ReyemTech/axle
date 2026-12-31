@@ -405,6 +405,7 @@ fn old_p1(id: &str, title: &str) -> Thread {
         number: None,
         repliers: Vec::new(),
         last: None,
+        replies: Vec::new(),
     }
 }
 

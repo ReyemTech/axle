@@ -2162,6 +2162,7 @@ fn with_thread(mut snap: PrSnapshot, id: &str, line: i64, at: OffsetDateTime) ->
     use axle::delivery::engine::model::{Comment, Person, Thread};
     snap.threads.items.push(Thread {
         last: None,
+        replies: Vec::new(),
         number: None,
         repliers: Vec::new(),
         resolved: false,

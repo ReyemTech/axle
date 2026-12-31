@@ -1426,6 +1426,7 @@ fn review(
         comment_cursor: cursor,
         review_cursor: 0,
         rounds: None,
+        next_counted: None,
         repo: "acme/a".into(),
         codex_commits: Vec::new(),
         codex_clean_commits: Vec::new(),

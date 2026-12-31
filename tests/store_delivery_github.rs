@@ -707,6 +707,7 @@ store_matrix!(
             comment_cursor: comments,
             review_cursor: reviews,
             rounds: None,
+            next_counted: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -777,6 +778,7 @@ store_matrix!(
             comment_cursor: 0,
             review_cursor: 0,
             rounds,
+            next_counted: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -873,6 +875,7 @@ store_matrix!(findings_and_rounds_follow_the_linked_pr, |store: Arc<
                 comment_cursor: 0,
                 review_cursor: 0,
                 rounds: Some(4),
+                next_counted: None,
                 repo: "acme/web".into(),
                 codex_commits: vec![],
                 codex_clean_commits: vec![],
@@ -932,6 +935,7 @@ store_matrix!(
             comment_cursor: 0,
             review_cursor: 0,
             rounds: Some(1),
+            next_counted: None,
             repo: "acme/web".into(),
             codex_commits: vec![],
             codex_clean_commits: vec![],
@@ -1022,6 +1026,7 @@ store_matrix!(clean_codex_rounds_are_kept_apart, |store: Arc<
         comment_cursor: 0,
         review_cursor: 0,
         rounds: None,
+        next_counted: None,
         repo: "acme/web".into(),
         codex_commits: commits.iter().map(|c| c.to_string()).collect(),
         codex_clean_commits: clean.iter().map(|c| c.to_string()).collect(),
@@ -1080,6 +1085,52 @@ store_matrix!(clean_codex_rounds_are_kept_apart, |store: Arc<
     assert!(!m.codex_clean("0ff1ce0") && m.codex_clean("beef000"));
     assert!(m.codex_reviewed("0ff1ce0"));
 });
+
+store_matrix!(
+    record_review_keeps_next_counted,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        let t = g.linked(12).await;
+        let write = |next_counted: Option<bool>| ReviewWrite {
+            task: t.id,
+            number: 12,
+            review_state: ReviewState::None,
+            comment_cursor: 0,
+            review_cursor: 0,
+            rounds: None,
+            next_counted,
+            repo: "acme/web".into(),
+            codex_commits: vec![],
+            codex_clean_commits: vec![],
+            findings: vec![],
+            settled: vec![],
+            note: None,
+            now: T1,
+        };
+        let stored = || async {
+            store
+                .task_pr(t.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .review_marks
+                .next_counted
+        };
+        // Never recorded: NULL reads as None.
+        assert_eq!(stored().await, None);
+        assert!(!store.record_review(&write(None)).await.unwrap());
+        assert_eq!(stored().await, None);
+        // Only the flag changes: it is written.
+        assert!(store.record_review(&write(Some(false))).await.unwrap());
+        assert_eq!(stored().await, Some(false));
+        assert!(!store.record_review(&write(Some(false))).await.unwrap());
+        // `None` leaves the stored value alone.
+        assert!(!store.record_review(&write(None)).await.unwrap());
+        assert_eq!(stored().await, Some(false));
+        assert!(store.record_review(&write(Some(true))).await.unwrap());
+        assert_eq!(stored().await, Some(true));
+    }
+);
 
 store_matrix!(
     token_expiry_on_the_token_row,
@@ -1146,6 +1197,7 @@ store_matrix!(
             comment_cursor: 0,
             review_cursor: 0,
             rounds: Some(commits.len() as i64),
+            next_counted: None,
             repo: "acme/web".into(),
             codex_commits: commits.iter().map(|c| c.to_string()).collect(),
             codex_clean_commits: vec![],
@@ -1353,6 +1405,7 @@ store_matrix!(record_reviews_scopes_findings_by_repo, |store: Arc<
                     comment_cursor: 0,
                     review_cursor: 0,
                     rounds: None,
+                    next_counted: None,
                     repo: repo.into(),
                     codex_commits: vec![],
                     codex_clean_commits: vec![],

@@ -229,9 +229,11 @@ fn round_of(rounds: &[ReviewRound], t: OffsetDateTime) -> Option<usize> {
 
 /// For each of `rounds` (oldest first), whether it left valid blocking findings: it was not
 /// clean, and a thread the reviewer opened in it (`round_of`) has a finding at or above
-/// `cutoff` whose last reply is no trusted rejection (`reply_verdict` in a reply Axle posted,
-/// or one by the PR's author: the agent replying as the owner; anyone else could copy the
-/// marker). A round whose time or threads are unknown (no time, not every thread read) is
+/// `cutoff` that is not rejected: a reply carries a trusted marker (`reply_verdict` in a
+/// reply Axle posted, or one by the PR's author: the agent replying as the owner; anyone
+/// else could copy the marker) and the reviewer has not replied after the latest one. Only
+/// the thread's latest 20 replies are read (`Thread::replies`); a marker older than those is
+/// lost and the finding blocks. A round whose time or threads are unknown (no time, not every thread read) is
 /// blocking: unknown data counts.
 pub fn blocking_rounds(
     rounds: &[ReviewRound],
@@ -251,13 +253,25 @@ pub fn blocking_rounds(
         {
             continue;
         }
-        let rejected = t.last.as_ref().is_some_and(|l| {
+        // An older snapshot has no `replies`, only `last`.
+        let replies = if t.replies.is_empty() {
+            t.last.as_slice()
+        } else {
+            &t.replies
+        };
+        let marker = replies.iter().rposition(|l| {
             let trusted = is_axle_reply(l)
                 || l.author.as_ref().is_some_and(|a| {
                     !reviewer.is_reviewer(a)
                         && s.change.author.as_ref().is_some_and(|o| o.login == a.login)
                 });
             trusted && reply_verdict(&l.body).is_some()
+        });
+        // Only the reviewer answering the rejection reopens the finding.
+        let rejected = marker.is_some_and(|i| {
+            !replies[i + 1..]
+                .iter()
+                .any(|l| l.author.as_ref().is_some_and(|a| reviewer.is_reviewer(a)))
         });
         if rejected {
             continue;
@@ -604,6 +618,7 @@ pub(crate) mod tests {
             number: None,
             repliers: Vec::new(),
             last,
+            replies: Vec::new(),
         }
     }
 
@@ -681,6 +696,60 @@ pub(crate) mod tests {
             blocking_rounds(&rounds, &s, &Codex, Severity::P0),
             [true, true]
         );
+    }
+
+    /// One P1 round at `t`, its thread's replies `replies` (each one minute after the last).
+    fn rejected_round(replies: &[(Person, &str)]) -> (Vec<ReviewRound>, PrSnapshot) {
+        let t = datetime!(2026-12-09 10:00 UTC);
+        let mut s = snapshot("aaaaaaaa1");
+        s.reviews
+            .items
+            .push(review(codex(), "aaaaaaaa1", Some(1), t));
+        let mut th = finding_thread("P1", t, None);
+        th.replies = replies
+            .iter()
+            .zip(1..)
+            .map(|((who, body), m)| {
+                comment(
+                    &format!("r{m}"),
+                    who.clone(),
+                    body,
+                    t + time::Duration::minutes(m),
+                )
+            })
+            .collect();
+        th.last = th.replies.last().cloned();
+        s.threads.items.push(th);
+        (Codex.rounds(&s), s)
+    }
+
+    #[test]
+    fn verdict_survives_later_reply() {
+        let marker = format!("Wrong.\n\n{}", verdict_marker("invalid"));
+        for later in [person("octo", false), person("mallory", false)] {
+            let (rounds, s) = rejected_round(&[(person("octo", false), &marker), (later, "ok")]);
+            assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [false]);
+        }
+        // A copy of the marker by someone else is still not trusted.
+        let (rounds, s) = rejected_round(&[(person("mallory", false), &marker)]);
+        assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [true]);
+    }
+
+    #[test]
+    fn reviewer_reply_after_verdict_blocks_again() {
+        let marker = format!("Wrong.\n\n{}", verdict_marker("invalid"));
+        let (rounds, s) = rejected_round(&[
+            (person("octo", false), &marker),
+            (codex(), "Still a bug: the lock is not held here."),
+        ]);
+        assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [true]);
+        // A new trusted marker after the reviewer's reply rejects it again.
+        let (rounds, s) = rejected_round(&[
+            (person("octo", false), &marker),
+            (codex(), "Still a bug."),
+            (person("octo", false), &marker),
+        ]);
+        assert_eq!(blocking_rounds(&rounds, &s, &Codex, Severity::P2), [false]);
     }
 
     #[test]
