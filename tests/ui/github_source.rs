@@ -522,6 +522,7 @@ async fn a_recheck_round_without_a_write_token_says_not_counted() {
                 findings: Vec::new(),
                 settled: Vec::new(),
                 note: None,
+                next_counted: None,
                 now: app.clock.now(),
             })
             .await
