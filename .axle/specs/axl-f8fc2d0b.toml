@@ -1,0 +1,15 @@
+# given: a session start with a handoff and one human plus several long peer messages
+# when: compose_start runs at any room
+# then: the composed context never needs more than that room
+[[spec]]
+name = "compose-start-never-exceeds-its-room"
+run = "cargo nextest run -E 'test(/compose_start_never_exceeds_its_room_with_mail/)'"
+expect = "fail"
+
+# given: 200 long messages, a held-task list and a 32 KiB handoff on /clear
+# when: the session-start hook runs repeatedly
+# then: the output stays inside the budget every time
+[[spec]]
+name = "session-start-budget-test-is-stable"
+run = "cargo nextest run -E 'test(/session_start_fits_the_budget/)' --stress-count 50"
+timeout = 1800
