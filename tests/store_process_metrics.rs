@@ -671,13 +671,33 @@ store_matrix!(velocity_merges_read_the_window_with_sizes, |store: Arc<
     use axle::delivery::followups::RevertMarks;
     use axle::store::DeliveryMergeWrite;
     let work = Work::new(&store, "github.com/acme/metrics").await;
-    let other = Work::new(&store, "github.com/acme/other").await;
+    let other = store
+        .local_project(
+            "metrics",
+            "folder-other",
+            "local/metrics/other",
+            "Other",
+            START,
+        )
+        .await
+        .unwrap();
     let mine = work.create("mine").await;
-    let theirs = other.create("theirs").await;
+    let theirs = work
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: other.id,
+                title: "theirs".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
     work.link(&mine, "acme/metrics", 1).await;
     work.link(&mine, "acme/metrics", 2).await;
     work.link(&mine, "acme/metrics", 3).await;
-    other.link(&theirs, "acme/other", 4).await;
+    work.link(&theirs, "acme/other", 4).await;
     let revert = RevertMarks::default();
     let in_window = SINCE + Duration::days(1);
     for (repo, number, title, merged_at, release) in [
@@ -718,7 +738,7 @@ store_matrix!(velocity_merges_read_the_window_with_sizes, |store: Arc<
     // The linked project remains the merge's stored project id, while its canonical
     // project is now `work.project` for filtered reads.
     store
-        .move_project(other.project, work.project, START)
+        .move_project(other.id, work.project, START)
         .await
         .unwrap();
     let mine = store
@@ -731,7 +751,7 @@ store_matrix!(velocity_merges_read_the_window_with_sizes, |store: Arc<
     assert_eq!((m.additions, m.deletions), (Some(10), Some(1)));
     assert_eq!(m.opened_at, Some(in_window - Duration::hours(2)));
     assert_eq!(m.merged_at, in_window);
-    assert_eq!(mine[1].project_id, Some(other.project));
+    assert_eq!(mine[1].project_id, Some(other.id));
     // Every project keeps both assigned merges and the unassigned merge.
     let all = store.velocity_merges(&window(None)).await.unwrap();
     assert_eq!(all.iter().map(|m| m.number).collect::<Vec<_>>(), [1, 4, 5]);
