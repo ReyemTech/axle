@@ -1092,8 +1092,8 @@ and sent once they allow). Human mail bypasses the session caps and task gap. A 
 
 ### `pr_thread_reply`
 
-Reply to a GitHub review thread on a PR linked to a task you actively own. The server checks
-task ownership and verifies the review-thread node belongs to that PR before writing. The
+Reply to a GitHub review thread on any PR of the task's stack, or the PR a follow-up subtask fixes, for a task you actively own. The server checks
+task ownership and verifies the review-thread node belongs to one of those PRs before writing. The
 reply includes agent/task attribution and a hidden Axle marker. `review.reply_as` controls the
 posting identity; `agent` mode and missing App write permission return a CLI fallback. Set
 `resolve` to true to resolve the thread after the reply.
