@@ -61,7 +61,7 @@ the App's installations (at most 15 s), then starts under one supervisor:
 | `github-repositories` | server task, once | a GitHub App is configured |
 | `github-app-checks` | job, daily | a GitHub credential can exist (token, App or `AXL_SECRET_KEY`) |
 | `forge-webhook-prune` | job, hourly | forge webhooks can be verified |
-| `webhook-health-flush` | job, every 5 s and at shutdown, per scope | always; writes the forge webhook health counts this replica buffered, and does nothing while there are none |
+| `webhook-health-flush` | job, every 5 s and at shutdown, per scope | always; writes the forge webhook health counts this replica buffered, also those of the scopes a `ForgeScopes` fan-out delivered to, and does nothing while there are none |
 | `webhook-deliveries` | job, on every replica, per scope | always; works the forge deliveries the webhook queued, at once when a request on this replica queued one and every 2 s otherwise (retries, other replicas' deliveries) |
 | `findings-embeddings` | job, every 30 s, on workers, per scope | always; it does nothing until [knowledge embeddings](configuration.md#knowledge-embeddings) are configured |
 | `task-spans-backfill` | job, every 10 min, on workers, per scope | always; rebuilds the task timeline's spans from history written before the timeline existed, 200 tasks a batch, resuming where it stopped, then only checks that it is done |

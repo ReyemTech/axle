@@ -250,6 +250,21 @@ async fn webhook_inner(
     };
     let mut best: Option<Applied> = None;
     for target in &targets {
+        // Another scope's buffer: no job of this server flushes it, so this state does.
+        // shortcut: an embedder building a fresh AppState per call grows this list; prune
+        // entries with Arc::strong_count == 1 and an empty buffer if that turns up.
+        if !Arc::ptr_eq(&target.webhook_health, &state.webhook_health) {
+            let mut known = state
+                .forge_health_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !known
+                .iter()
+                .any(|(b, _)| Arc::ptr_eq(b, &target.webhook_health))
+            {
+                known.push((target.webhook_health.clone(), target.store.clone()));
+            }
+        }
         let a = apply_in_scope(
             target,
             &delivery,

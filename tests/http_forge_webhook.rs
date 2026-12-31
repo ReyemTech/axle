@@ -811,6 +811,98 @@ async fn router_fans_out_to_bound_scope() {
     assert_eq!(a.count(|r| r.unbound).await, 1);
 }
 
+/// A receives App deliveries and fans them out to A and B; installation 77 is bound in B
+/// only. Returns (A, B, A's receiving state).
+async fn fan_out_pair() -> (App, App, AppState) {
+    let env = app_env();
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let a = app_on(GithubStub::start().await, &env, "acme/web").await;
+    let b = app_on(GithubStub::start().await, &env, "acme/web").await;
+    a.listen();
+    b.listen();
+    b.store
+        .upsert_forge_account(&ForgeAccountWrite {
+            forge: "github",
+            host: &a.host,
+            external_id: "77",
+            account_login: "acme",
+            account_kind: "organization",
+            app_id: "123",
+            selection: RepoSelection::All,
+            repositories: &[],
+            permissions: &json!({}),
+            events: &[],
+            status: AccountStatus::Active,
+            binding: AccountBinding::State,
+            now: T0,
+        })
+        .await
+        .unwrap();
+    let scopes = Arc::new(Scopes(Mutex::new(vec![a.state.clone(), b.state.clone()])));
+    let receiving = a.state.clone().with_forge_scopes(scopes);
+    (a, b, receiving)
+}
+
+/// Posts an App delivery with no delivery id, so B counts it at once (no queue).
+async fn post_unqueued(receiving: &AppState, n: i64) {
+    let bytes = serde_json::to_vec(&pr_body(n, Some(77))).unwrap();
+    let r = send_to(
+        router(receiving.clone()),
+        URL,
+        "pull_request",
+        None,
+        &bytes,
+        Some(sign(SECRET.as_bytes(), &bytes)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.body);
+}
+
+async fn stored_total(app: &App) -> i64 {
+    app.store
+        .webhook_health("github", webhook_day(T0))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.accepted + r.ignored + r.duplicate + r.unbound + r.parse)
+        .sum()
+}
+
+// B's buffer belongs to a state no job of A's server flushes: A's flush writes it.
+#[tokio::test]
+async fn shutdown_flushes_every_forge_scope() {
+    let (a, b, receiving) = fan_out_pair().await;
+    post_unqueued(&receiving, 7).await;
+    assert_eq!(stored_total(&b).await, 0, "buffered, not written");
+    a.state.flush_webhook_health().await;
+    assert_eq!(stored_total(&b).await, 1, "written by A's flush");
+    assert_eq!(a.count(|r| r.unbound).await, 1);
+}
+
+#[tokio::test]
+async fn a_forge_target_is_registered_once() {
+    let (a, b, receiving) = fan_out_pair().await;
+    for n in 1..=3 {
+        post_unqueued(&receiving, n).await;
+    }
+    {
+        let targets = a.state.forge_health_targets.lock().unwrap();
+        assert_eq!(
+            targets.len(),
+            1,
+            "B only, once; A's own buffer is not listed"
+        );
+        assert!(Arc::ptr_eq(&targets[0].0, &b.state.webhook_health));
+    }
+    a.state.flush_webhook_health().await;
+    assert_eq!(b.counted.calls("add_webhook_health"), 1);
+    assert_eq!(stored_total(&b).await, 3);
+    post_unqueued(&receiving, 4).await;
+    a.state.flush_webhook_health().await;
+    assert_eq!(b.counted.calls("add_webhook_health"), 2);
+    assert_eq!(a.state.forge_health_targets.lock().unwrap().len(), 1);
+}
+
 fn key() -> SecretKey {
     SecretKey::from_base64(SECRET_KEY).unwrap()
 }

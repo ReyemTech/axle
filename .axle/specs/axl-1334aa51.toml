@@ -7,7 +7,6 @@
 [[spec]]
 name = "shutdown-flushes-every-forge-scope"
 run = "cargo nextest run -E 'test(/shutdown_flushes_every_forge_scope/)'"
-expect = "fail"
 
 # Given a ServerBuilder server in serve(),
 # when a bad-signature delivery arrives and the shutdown signal fires at once,
@@ -15,7 +14,6 @@ expect = "fail"
 [[spec]]
 name = "serve-writes-buffered-webhook-health-at-shutdown"
 run = "cargo nextest run -E 'test(/serve_writes_buffered_webhook_health_at_shutdown/)'"
-expect = "fail"
 
 # Given the same fan-out setup,
 # when three deliveries reach B through A,
@@ -23,4 +21,3 @@ expect = "fail"
 [[spec]]
 name = "a-forge-target-is-registered-once"
 run = "cargo nextest run -E 'test(/a_forge_target_is_registered_once/)'"
-expect = "fail"

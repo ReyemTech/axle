@@ -57,6 +57,17 @@ use crate::store::Store;
 use crate::ui::UiState;
 use crate::usage::prices::PriceTable;
 
+/// The other scopes' webhook health buffers a state fanned deliveries out to, each with the
+/// store it is written to (`AppState::forge_health_targets`).
+pub type ForgeHealthTargets = Arc<
+    std::sync::Mutex<
+        Vec<(
+            Arc<crate::service::forge_webhooks::WebhookHealthBuffer>,
+            Arc<dyn Store>,
+        )>,
+    >,
+>;
+
 /// Everything a request handler needs; cheap to clone.
 #[derive(Clone)]
 pub struct AppState {
@@ -95,6 +106,10 @@ pub struct AppState {
     pub forge_hook_limit: Arc<RateLimiter<String>>,
     /// The forge webhook's health counts until the `webhook-health-flush` job writes them.
     pub webhook_health: Arc<crate::service::forge_webhooks::WebhookHealthBuffer>,
+    /// Other scopes' health buffers this state's forge webhook fanned deliveries out to
+    /// (`forge::ForgeScopes`), each with its store, so `flush_webhook_health` writes them too.
+    /// The pair, not the `AppState`, so a target never keeps its receiver alive.
+    pub forge_health_targets: ForgeHealthTargets,
     /// Wakes this replica's `webhook-deliveries` job when a request queued a delivery.
     pub webhook_wake: Arc<tokio::sync::Notify>,
     /// How a server that serves several scopes hands forge deliveries and install callbacks
@@ -359,6 +374,24 @@ async fn ask_worker(
 }
 
 impl AppState {
+    /// Writes the forge webhook health this state buffered, then that of every scope its
+    /// webhook fanned a delivery out to. A failed write is logged and kept for the next one.
+    pub async fn flush_webhook_health(&self) {
+        if let Err(e) = self.webhook_health.flush(&*self.store).await {
+            eprintln!("axl: webhook health: {e}");
+        }
+        let targets = self
+            .forge_health_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (buffer, store) in targets {
+            if let Err(e) = buffer.flush(&*store).await {
+                eprintln!("axl: webhook health: {e}");
+            }
+        }
+    }
+
     /// Builds the services over `store`, with message and task changes published on one bus.
     /// Every call to `store` is timed into `axl_store_query_seconds` (whether or not a
     /// metrics listener is configured: the cost is a clock read and an atomic add).
@@ -462,6 +495,7 @@ impl AppState {
             )),
             forge_hook_limit: Arc::new(RateLimiter::per_minute(forge::FORGE_HOOK_PER_MINUTE)),
             webhook_health: Arc::default(),
+            forge_health_targets: Arc::default(),
             webhook_wake: Arc::default(),
             forge_scopes: None,
             engine_rules: Arc::new(crate::delivery::engine::registry::RuleRegistry::builtin()),
