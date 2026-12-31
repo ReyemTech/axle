@@ -1,0 +1,28 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH axl-account-reauth 1  axl 
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH NAME
+axl\-account\-reauth \- Sign in again to an existing named account without disturbing its live credentials
+.SH SYNOPSIS
+\fBaxl account reauth\fR \fIHARNESS\fR \fINAME\fR [\fILOGIN_ARGS\fR...]
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH DESCRIPTION
+Sign in again to an existing named account without disturbing its live credentials
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.SH OPTIONS
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIHARNESS\fR>
+claude or codex
+.TP
+<\fINAME\fR>
+Existing account name
+.TP
+[\fILOGIN_ARGS\fR]
+Extra arguments for the harness\*(Aqs login
