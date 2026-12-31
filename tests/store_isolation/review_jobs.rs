@@ -36,6 +36,7 @@ pg_scope_matrix!(
             agent: None,
             reviewer: None,
             skip: &[],
+            after: None,
         };
         assert!(
             w.b.claim_review_job(worker, T0, Duration::minutes(10))

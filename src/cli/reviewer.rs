@@ -61,6 +61,19 @@ fn prune_tried(tried: &mut HashMap<Uuid, Instant>, now: Instant) {
     }
 }
 
+/// The claim's skip list and cursor. Once the list is full, the claim also asks only for jobs
+/// after `last` (the latest one claimed here), so a worker with more unrunnable jobs than
+/// `TRIED_CAP` keeps moving through the queue instead of cycling back to the evicted ones.
+fn claim_args(
+    tried: &mut HashMap<Uuid, Instant>,
+    last: Option<Uuid>,
+    now: Instant,
+) -> (Vec<Uuid>, Option<Uuid>) {
+    prune_tried(tried, now);
+    let after = last.filter(|_| tried.len() >= TRIED_CAP);
+    (tried.keys().copied().collect(), after)
+}
+
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct ReviewerArgs {
     /// Take at most one job, then exit (0 when there was none or its receipt was posted)
@@ -158,10 +171,11 @@ pub async fn run(args: &ReviewerArgs, env: &ReviewerEnv) -> u8 {
         eprintln!("axl reviewer: taking review jobs from {url}");
     }
     let mut tried: HashMap<Uuid, Instant> = HashMap::new();
+    let mut last: Option<Uuid> = None;
     let mut idle = IDLE_MIN;
     loop {
         let turn = tokio::select! {
-            t = turn(&api, &token, args, env, &mut tried) => t,
+            t = turn(&api, &token, args, env, &mut tried, &mut last) => t,
             () = stopped() => {
                 eprintln!("axl reviewer: stopped");
                 return 0;
@@ -205,22 +219,29 @@ async fn turn(
     args: &ReviewerArgs,
     env: &ReviewerEnv,
     tried: &mut HashMap<Uuid, Instant>,
+    last: &mut Option<Uuid>,
 ) -> Turn {
     // The jobs tried here stay out of the claim, so one this worker cannot run does not
     // come back to it ahead of the rest of the queue.
-    prune_tried(tried, Instant::now());
-    let skip: Vec<Uuid> = tried.keys().copied().collect();
+    let (skip, after) = claim_args(tried, *last, Instant::now());
     let job = match api
-        .review_job_claim(token, args.reviewer.map(parse_name), &skip)
+        .review_job_claim(token, args.reviewer.map(parse_name), &skip, after)
         .await
     {
         Ok(Some(job)) => job,
-        Ok(None) => return Turn::NoJob,
+        Ok(None) => {
+            // The end of the queue: the next pass starts from its head again.
+            if after.is_some() {
+                *last = None;
+            }
+            return Turn::NoJob;
+        }
         Err(e) => {
             eprintln!("axl reviewer: could not claim a job: {e}");
             return Turn::Unreachable;
         }
     };
+    *last = Some(job.id);
     let what = format!(
         "{}#{} at {}",
         job.repo,
@@ -907,6 +928,37 @@ mod tests {
             "the oldest go"
         );
         assert!(fresh[10..].iter().all(|id| tried.contains_key(id)));
+    }
+
+    #[test]
+    fn a_full_skip_list_still_reaches_newer_work() {
+        // More unrunnable jobs than the cap, oldest first, then one this worker can run.
+        let queue: Vec<Uuid> = (0..TRIED_CAP + 50).map(|_| Uuid::now_v7()).collect();
+        let runnable = *queue.last().unwrap();
+        // The store's claim: the first job in queue order not skipped and after the cursor.
+        let claim = |skip: &[Uuid], after: Option<Uuid>| {
+            let from = after.map_or(0, |a| queue.iter().position(|j| *j == a).unwrap() + 1);
+            queue[from..].iter().copied().find(|j| !skip.contains(j))
+        };
+        let start = Instant::now();
+        let (mut tried, mut last) = (HashMap::new(), None);
+        for turn in 0..queue.len() * 2 {
+            let now = start + Duration::from_millis(turn as u64);
+            let (skip, after) = claim_args(&mut tried, last, now);
+            assert!(skip.len() <= TRIED_CAP);
+            let Some(job) = claim(&skip, after) else {
+                if after.is_some() {
+                    last = None;
+                }
+                continue;
+            };
+            if job == runnable {
+                return;
+            }
+            last = Some(job);
+            tried.insert(job, now);
+        }
+        panic!("never reached the runnable job");
     }
 
     const CODEX: &str = "\

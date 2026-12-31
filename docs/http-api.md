@@ -315,7 +315,9 @@ and posts a receipt. Agent tokens only (a node, run or operator token gets 403
 `{"job": {...}}`, or `{"job": null}` when there is none. The body is optional:
 `{"reviewer": "codex"|"claude", "skip": ["<job id>", …]}` takes only a job that asks for that
 reviewer (400 for another name) and none of the listed jobs (a worker lists the ones it already
-tried); no body, or `null`, takes any. A token that a session of the task's claimer uses never
+tried); `"after": "<job id>"` takes only a job after that one in claim order (queue time,
+then id), so a worker whose skip list is full moves on through the queue. No body, or `null`,
+takes any. A token that a session of the task's claimer uses never
 gets that task's job, so an author never reviews its own change.
 A queued job no claim takes within 24 hours of being queued fails at the next claim; its
 queue row is dead-lettered with `last_error_class` `unclaimed`. A job under a live lease is

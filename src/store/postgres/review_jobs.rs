@@ -182,6 +182,7 @@ impl PostgresStore {
                        AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=$2 AND (q.lease_until IS NULL OR q.lease_until<=$2) AND q.attempts<q.max_attempts)
                        AND ($4::text IS NULL OR j.reviewer = $4)
                        AND NOT (j.id = ANY($5::uuid[]))
+                       AND ($6::uuid IS NULL OR (j.created_at, j.id) > (SELECT c.created_at, c.id FROM review_jobs c WHERE c.scope_id = axl_current_scope() AND c.id = $6))
                        AND (j.exclude_agent IS NULL OR (
                             ($3::uuid IS NULL OR ($3 <> j.exclude_agent AND $3 <> COALESCE(
                                 (SELECT a.merged_into FROM agents a WHERE a.id = j.exclude_agent),
@@ -203,6 +204,7 @@ impl PostgresStore {
         .bind(claimer.agent.map(|a| a.as_uuid()))
         .bind(claimer.reviewer.map(|r| r.as_str()))
         .bind(claimer.skip)
+        .bind(claimer.after)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(id) = id else {

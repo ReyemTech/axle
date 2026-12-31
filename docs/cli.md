@@ -1670,7 +1670,8 @@ for another worker. A review that fails, times out, gives a reply it does not re
 loses its lease (a push moved the PR on) gets no receipt; its lease lapses after 10 minutes,
 and the failed attempt counts towards the job's limit. Either way this worker does not try
 that job again: its claims leave out every job it already tried in the last 24 hours (at
-most 256, the oldest dropped first). A job no worker claims within 24 hours of being queued
+most 256, the oldest dropped first; once full, it claims only jobs after the last one it
+took, starting from the head again when it reaches the end). A job no worker claims within 24 hours of being queued
 fails at the next claim, and its queue row is dead-lettered with reason `unclaimed`. With no job, or after a
 job it could not review, it waits 15 seconds, doubling to 5 minutes, before the next claim.
 

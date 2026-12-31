@@ -380,19 +380,28 @@ impl Api {
     }
 
     /// `POST /v1/review-jobs/claim`: the oldest review job this token may run (asking for
-    /// `reviewer` when given, none of `skip`), leased to it, or `None` when there is none.
+    /// `reviewer` when given, none of `skip`, only ones after `after`), leased to it, or
+    /// `None` when there is none.
     pub async fn review_job_claim(
         &self,
         token: &str,
         reviewer: Option<&str>,
         skip: &[uuid::Uuid],
+        after: Option<uuid::Uuid>,
     ) -> Result<Option<ReviewJob>, ClientError> {
         let res = self
             .send(
                 self.client
                     .post(self.url("/v1/review-jobs/claim"))
                     .bearer_auth(token)
-                    .json(&json!({"reviewer": reviewer, "skip": skip})),
+                    .json(&{
+                        // `after` only when set: an older server's body has no such field.
+                        let mut body = json!({"reviewer": reviewer, "skip": skip});
+                        if let Some(after) = after {
+                            body["after"] = json!(after);
+                        }
+                        body
+                    }),
             )
             .await?;
         let body = ok_body(res).await?;

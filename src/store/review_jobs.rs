@@ -173,6 +173,9 @@ pub struct ReviewClaimer<'a> {
     /// Jobs never to hand out (ones this worker already tried), so a job it cannot run
     /// does not come back to it ahead of the rest of the queue.
     pub skip: &'a [Uuid],
+    /// Only jobs after this one in claim order (`created_at`, then id): a worker whose skip
+    /// list is full moves on past the jobs it already tried instead of cycling back.
+    pub after: Option<Uuid>,
 }
 
 /// A receipt to record (`Store::insert_review_receipt`). Head, base, task, reviewer and

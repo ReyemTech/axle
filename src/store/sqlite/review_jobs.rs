@@ -170,6 +170,7 @@ impl SqliteStore {
                 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)
                 AND (?5 IS NULL OR j.reviewer = ?5)
                 AND j.id NOT IN (SELECT value FROM json_each(?6))
+                AND (?7 IS NULL OR (j.created_at, j.id) > (SELECT c.created_at, c.id FROM review_jobs c WHERE c.scope_id = ?1 AND c.id = ?7))
                 AND (j.state IN ('queued', 'leased') OR (j.state = 'failed' AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=j.scope_id AND q.id=j.id AND q.kind='review_job' AND q.state='pending' AND q.attempts=0)))
                 AND (j.exclude_agent IS NULL OR (
                      (?4 IS NULL OR (?4 <> j.exclude_agent AND ?4 <> COALESCE(
@@ -193,6 +194,7 @@ impl SqliteStore {
         .bind(claimer.agent.map(|a| a.to_string()))
         .bind(claimer.reviewer.map(|r| r.as_str()))
         .bind(serde_json::to_string(claimer.skip).map_err(|e| StoreError::Corrupt(e.to_string()))?)
+        .bind(claimer.after.map(|a| a.to_string()))
         .fetch_optional(&mut *tx)
         .await?;
         let Some(id) = id else {

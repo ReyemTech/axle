@@ -121,6 +121,7 @@ async fn worker(store: &dyn Store) -> ReviewClaimer<'static> {
         agent: None,
         reviewer: None,
         skip: &[],
+        after: None,
     }
 }
 
@@ -227,6 +228,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(author.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -241,6 +243,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(author.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -256,6 +259,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: None,
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -272,6 +276,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(neighbour.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     assert!(
         store
@@ -292,6 +297,7 @@ store_matrix!(claim_never_hands_a_job_to_its_author, |store: Arc<
         agent: Some(reviewer.agent.id),
         reviewer: None,
         skip: &[],
+        after: None,
     };
     let got = store
         .claim_review_job(other, T0, LEASE)
@@ -349,6 +355,7 @@ store_matrix!(
                     agent: None,
                     reviewer: Some(ReviewerKind::Claude),
                     skip: &[],
+                    after: None,
                 },
                 T0,
                 LEASE,
@@ -364,6 +371,7 @@ store_matrix!(
             agent: None,
             reviewer: None,
             skip: &[codex.id],
+            after: None,
         };
         assert!(
             store
@@ -380,6 +388,7 @@ store_matrix!(
                     agent: None,
                     reviewer: None,
                     skip: &[],
+                    after: None,
                 },
                 T0,
                 LEASE,
@@ -906,6 +915,39 @@ store_matrix!(
     }
 );
 
+// `after` hands out only jobs later in claim order than the named one.
+store_matrix!(claim_after_moves_past_the_cursor, |store: Arc<
+    dyn Store,
+>| async move {
+    let env = Env::new(store.clone());
+    let author = env.session("laptop", "claude-code", None).await;
+    let task = env.claimed(&author).await;
+    let w = worker(&*store).await;
+    let a = env.enqueue(&task, 1, "a", T0).await;
+    let b = env.enqueue(&task, 2, "b", T0 + Duration::seconds(1)).await;
+    let t1 = T0 + Duration::seconds(1);
+    let past = |id| ReviewClaimer {
+        after: Some(id),
+        ..w
+    };
+    let got = store
+        .claim_review_job(past(a.id), t1, LEASE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.id, b.id, "the older job is behind the cursor");
+    assert!(
+        store
+            .claim_review_job(past(b.id), t1, LEASE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // Without it, the claim starts from the head again.
+    let head = store.claim_review_job(w, t1, LEASE).await.unwrap().unwrap();
+    assert_eq!(head.id, a.id);
+});
+
 // A queued job no worker takes within REVIEW_JOB_MAX_AGE fails at the next claim, its queue
 // row dead as `unclaimed`; a younger job and one under a live lease are left alone.
 store_matrix!(unclaimed_job_fails_after_max_age, |store: Arc<
@@ -935,6 +977,7 @@ store_matrix!(unclaimed_job_fails_after_max_age, |store: Arc<
         .claim_review_job(
             ReviewClaimer {
                 skip: &skip_old,
+                after: None,
                 ..w
             },
             t1,
@@ -955,6 +998,7 @@ store_matrix!(unclaimed_job_fails_after_max_age, |store: Arc<
             .claim_review_job(
                 ReviewClaimer {
                     skip: &skip_young,
+                    after: None,
                     ..w
                 },
                 at,
