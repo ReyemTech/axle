@@ -1,0 +1,33 @@
+# .axle/specs/axl-630826c3.toml: Named accounts for headless, fleet and wake launches
+
+# Given a node whose machine default Claude account is the named account `work`
+# When the node runs a fleet run
+# Then the harness starts with CLAUDE_CONFIG_DIR on that account's dir and AXL_ACCOUNT=work
+[[spec]]
+name = "node-run-uses-default-account"
+run = "cargo nextest run -E 'test(/node_run_uses_default_account/)'"
+expect = "fail"
+
+# Given auto-switch on and the default account at its limit, another signed in with room
+# When the node runs a fleet run
+# Then the run starts on the account with room and the run log says so
+[[spec]]
+name = "node-run-auto-switches-off-a-limited-account"
+run = "cargo nextest run -E 'test(/node_run_auto_switches/)'"
+expect = "fail"
+
+# Given a run backed by a vault API key on a machine with a named default account
+# When the run's environment is built
+# Then no account env is applied, so ANTHROPIC_API_KEY stays
+[[spec]]
+name = "vault-run-keeps-its-api-key"
+run = "cargo nextest run -E 'test(/vault_run_keeps_its_api_key/)'"
+expect = "fail"
+
+# Given a node on a machine with no named accounts
+# When it runs fleet runs
+# Then every existing node run behaves as before
+[[spec]]
+name = "node-without-accounts-is-unchanged"
+run = "cargo nextest run -E 'test(/^node_exec::/)'"
+expect = "fail"
