@@ -1,0 +1,27 @@
+# given: a blocking finding whose thread has a trusted verdict marker (Axle's or the PR author's reply)
+# when: the PR author or someone else replies after the marker
+# then: the finding stays rejected and its round does not block
+[[spec]]
+name = "verdict-survives-later-reply"
+run = "cargo nextest run -E 'test(/verdict_survives_later_reply/)'"
+
+# given: a blocking finding whose thread has a trusted verdict marker
+# when: the reviewer replies after the marker
+# then: the finding blocks its round again
+[[spec]]
+name = "reviewer-reply-after-verdict-blocks-again"
+run = "cargo nextest run -E 'test(/reviewer_reply_after_verdict_blocks_again/)'"
+
+# given: a task PR's review record
+# when: a review is recorded without and then with the engine's next_counted flag, or only the flag changes
+# then: the stored flag reads back as None and then the written value, on both backends
+[[spec]]
+name = "record-review-keeps-next-counted"
+run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/record_review_keeps_next_counted/)'"
+
+# given: a PR at review.max_rounds whose last round's findings were all rejected
+# when: the Needs-you view renders
+# then: it does not show "Review cap reached"
+[[spec]]
+name = "rejected-round-at-cap-is-no-review-cap"
+run = "cargo nextest run -E 'test(/a_rejected_round_at_the_cap_is_no_review_cap/)'"

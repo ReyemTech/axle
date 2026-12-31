@@ -366,6 +366,11 @@ pub struct Thread {
     /// reply is new feedback, which `findings_note` keys on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Comment>,
+    /// The thread's latest replies (up to 20, oldest first, the first comment left out):
+    /// where `review::blocking_rounds` looks for a verdict marker. Empty in an older
+    /// snapshot, which then has only `last`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replies: Vec<Comment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1407,6 +1412,7 @@ mod tests {
                     line: Some(12),
                     first: Some(comment("t1")),
                     last: None,
+                    replies: Vec::new(),
                 }],
                 complete: true,
             },
@@ -1797,6 +1803,7 @@ mod tests {
             number: None,
             repliers: Vec::new(),
             last: None,
+            replies: Vec::new(),
         }
     }
 

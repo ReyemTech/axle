@@ -1552,6 +1552,9 @@ pub struct ReviewMarks {
     /// carried forward to after a rebase-only push.
     pub diff_head: Option<String>,
     pub diff_hash: Option<String>,
+    /// Whether the engine's last read counts the next round toward `review.max_rounds`
+    /// (`None`: never recorded).
+    pub next_counted: Option<bool>,
 }
 
 impl ReviewMarks {
@@ -1571,14 +1574,15 @@ impl ReviewMarks {
         max > 0 && self.codex_commits.len() as i64 >= review_ceiling(max)
     }
 
-    /// Whether the next round would count toward `review.max_rounds`, as far as the stored
-    /// marks tell: not after a clean round (the newest reviewed commit is clean). The engine
-    /// also skips counting after findings below the cutoff or all rejected, which the marks
-    /// do not keep.
+    /// Whether the next round would count toward `review.max_rounds`: what the engine last
+    /// recorded (it also skips counting after findings below the cutoff or all rejected),
+    /// else not after a clean round (the newest reviewed commit is clean).
     pub fn next_counted(&self) -> bool {
-        self.codex_commits
-            .last()
-            .is_none_or(|last| !self.codex_clean(last))
+        self.next_counted.unwrap_or_else(|| {
+            self.codex_commits
+                .last()
+                .is_none_or(|last| !self.codex_clean(last))
+        })
     }
 
     /// `review_capped` for a PR with `rounds` counted rounds and these marks.

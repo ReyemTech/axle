@@ -759,10 +759,12 @@ impl SqliteStore {
                 SET review_state = ?2,
                     review_comment_cursor = MAX(review_comment_cursor, ?3),
                     review_cursor = MAX(review_cursor, ?4),
-                    review_rounds = MAX(review_rounds, ?5)
+                    review_rounds = MAX(review_rounds, ?5),
+                    review_next_counted = COALESCE(?13, review_next_counted)
               WHERE scope_id = ?1 AND task_id = ?6 AND number = ?7 AND repo = ?12
                 AND (review_state <> ?8 OR review_comment_cursor < ?9 OR review_cursor < ?10
-                     OR review_rounds < ?11)",
+                     OR review_rounds < ?11
+                     OR (?13 IS NOT NULL AND review_next_counted IS NOT ?13))",
         )
         .bind(in_scope)
         .bind(w.review_state.as_str())
@@ -776,6 +778,7 @@ impl SqliteStore {
         .bind(w.review_cursor)
         .bind(rounds)
         .bind(&w.repo)
+        .bind(w.next_counted)
         .execute(&mut *tx)
         .await?
         .rows_affected();

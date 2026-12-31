@@ -229,6 +229,7 @@ async fn review_cap_and_round_cards_are_hidden_when_requests_are_off() {
                 comment_cursor: 0,
                 review_cursor: 0,
                 rounds: Some(rounds),
+                next_counted: None,
                 repo: "acme/web-app".into(),
                 codex_commits: Vec::new(),
                 codex_clean_commits: vec![],

@@ -678,6 +678,7 @@ impl DeliveryService {
             && rounds <= pr.review_rounds
             && findings.is_empty()
             && settled.is_empty()
+            && pr.review_marks.next_counted == Some(facts.next_counted)
         {
             return Ok(false);
         }
@@ -690,6 +691,7 @@ impl DeliveryService {
                 comment_cursor: pr.review_comment_cursor,
                 review_cursor: pr.review_cursor,
                 rounds: Some(rounds),
+                next_counted: Some(facts.next_counted),
                 repo: pr.repo.clone(),
                 codex_commits: facts.codex_commits,
                 codex_clean_commits: facts.codex_clean_commits,

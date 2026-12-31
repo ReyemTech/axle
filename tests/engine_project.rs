@@ -384,6 +384,10 @@ store_matrix!(stored_rounds_skip_rechecks, |store| async move {
     let pr = f.pr().await;
     assert_eq!(pr.review_marks.codex_commits.len(), 3);
     assert_eq!(pr.review_rounds, 2);
+    // Round 3's only finding is below the cutoff: the next round is a re-check, which the
+    // PR keeps although round 3 was not clean.
+    assert_eq!(pr.review_marks.next_counted, Some(false));
+    assert!(!pr.review_marks.next_counted());
 });
 
 store_matrix!(

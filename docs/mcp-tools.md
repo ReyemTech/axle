@@ -1114,8 +1114,9 @@ With `verdict`, the reply carries a hidden marker, `<!-- axl:verdict=invalid -->
 the App cannot write) you post the reply yourself: end it with that marker, which the
 `fallback` text repeats; post it as the PR's author, or Axle ignores it. A round whose blocking findings were all rejected this way does not
 make the next round count toward `review.max_rounds`; it is a
-[re-check](delivery.md#review-rounds-and-findings). The marker is read from the thread's last
-reply, so a later reply without it (from the reviewer or anyone) undoes it.
+[re-check](delivery.md#review-rounds-and-findings). The marker is read from the thread's latest
+20 replies: later replies from you or anyone else keep it, and only a reply from the reviewer
+after it undoes it (reject it again with a new reply carrying the marker).
 
 ### `task_update`
 

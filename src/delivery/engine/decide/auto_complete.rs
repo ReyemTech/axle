@@ -1483,6 +1483,7 @@ mod tests {
         let mut threads = clean();
         threads.threads.items.push(Thread {
             last: None,
+            replies: Vec::new(),
             number: None,
             repliers: Vec::new(),
             resolved: false,
@@ -1663,6 +1664,7 @@ mod tests {
         c.created_at = datetime!(2026-12-09 11:00 UTC);
         s.threads.items.push(Thread {
             last: None,
+            replies: Vec::new(),
             number: None,
             repliers: Vec::new(),
             resolved: false,
@@ -1707,6 +1709,7 @@ mod tests {
         ));
         Thread {
             last: None,
+            replies: Vec::new(),
             number: None,
             repliers: Vec::new(),
             resolved: false,

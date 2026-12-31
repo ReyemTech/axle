@@ -1431,6 +1431,7 @@ pub(crate) mod tests {
             number: None,
             repliers: Vec::new(),
             last: None,
+            replies: Vec::new(),
         });
         let mut conflict = snapshot("aaaaaaaa1");
         conflict.change.merge_state = MergeState::Conflict;
@@ -1828,6 +1829,7 @@ pub(crate) mod tests {
             number: None,
             repliers: Vec::new(),
             last: None,
+            replies: Vec::new(),
         };
         match f {
             SnapField::State => {

@@ -695,10 +695,12 @@ impl PostgresStore {
                 SET review_state = $1,
                     review_comment_cursor = GREATEST(review_comment_cursor, $2),
                     review_cursor = GREATEST(review_cursor, $3),
-                    review_rounds = GREATEST(review_rounds, $6)
+                    review_rounds = GREATEST(review_rounds, $6),
+                    review_next_counted = COALESCE($8::boolean, review_next_counted)
               WHERE task_id = $4 AND number = $5 AND repo = $7
                 AND (review_state <> $1 OR review_comment_cursor < $2 OR review_cursor < $3
-                     OR review_rounds < $6)",
+                     OR review_rounds < $6
+                     OR ($8::boolean IS NOT NULL AND review_next_counted IS DISTINCT FROM $8))",
         )
         .bind(w.review_state.as_str())
         .bind(w.comment_cursor)
@@ -707,6 +709,7 @@ impl PostgresStore {
         .bind(w.number)
         .bind(w.rounds.unwrap_or(0))
         .bind(&w.repo)
+        .bind(w.next_counted)
         .execute(&mut *tx)
         .await?
         .rows_affected();

@@ -1412,7 +1412,8 @@ macro_rules! pr_cols {
          linked_at, stacked_on_task, stacked_on_number, restack_sha, default_branch,
          ci_failing_since, closed_at, codex_commits, review_requested_head, review_wanted_head,
          review_cap_reached, review_cap_noted, review_diff_head, review_diff_hash,
-         merge_queue_state, merge_queue_position, merge_queue_head, codex_clean_commits"
+         merge_queue_state, merge_queue_position, merge_queue_head, codex_clean_commits,
+         review_next_counted"
     };
 }
 
@@ -1453,6 +1454,7 @@ pub(super) fn pr_from(row: &PgRow) -> StoreResult<TaskPr> {
             cap_noted: row.try_get::<bool, _>("review_cap_noted")?,
             diff_head: row.try_get("review_diff_head")?,
             diff_hash: row.try_get("review_diff_hash")?,
+            next_counted: row.try_get("review_next_counted")?,
         },
         linked_at: row.try_get("linked_at")?,
         position: 1,

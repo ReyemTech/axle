@@ -1180,6 +1180,7 @@ async fn complete_then_reopen_on(
         let mut s = clean_snapshot();
         s.threads.items.push(Thread {
             last: None,
+            replies: Vec::new(),
             resolved: false,
             outdated: false,
             side: None,

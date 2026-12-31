@@ -2917,6 +2917,7 @@ mod tests {
             number: None,
             repliers: Vec::new(),
             last: None,
+            replies: Vec::new(),
         }
     }
 

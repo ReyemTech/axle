@@ -200,6 +200,9 @@ pub struct ReviewWrite {
     /// The review rounds counted on the PR (`None`: not read this time). The stored count
     /// never goes down.
     pub rounds: Option<i64>,
+    /// Whether the engine counts the PR's next round toward `review.max_rounds`
+    /// (`ReviewMarks::next_counted`; `None`: not read this time, the stored value stays).
+    pub next_counted: Option<bool>,
     /// The PR's `owner/name`, which findings are recorded under.
     pub repo: String,
     /// Commits this read says Codex reviewed (a review's commit, a receipt in the

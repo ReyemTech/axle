@@ -1282,13 +1282,15 @@ effect while requests are off; its saved value is retained for when requests are
 - **Re-checks.** Only rounds that follow real findings count toward `review.max_rounds`.
   A round counts when it is the first, or when the round before it found valid blocking
   findings: it was not clean, and a thread the reviewer opened in that round has a finding at or above `review.blocking_severity`
-  that was not rejected. A finding is rejected when its thread's last reply carries a verdict
-  from [`pr_thread_reply`](mcp-tools.md#pr_thread_reply) (`invalid` or `stale`) and was posted
-  by Axle (with its attribution line) or by the PR's author; a marker copied by anyone else
-  is ignored. Every other round, for example the review after a CI fix pushed on a
+  that was not rejected. A finding is rejected when a reply in its thread carries a verdict
+  from [`pr_thread_reply`](mcp-tools.md#pr_thread_reply) (`invalid` or `stale`) posted by
+  Axle (with its attribution line) or by the PR's author, and the reviewer has not replied
+  after the latest such reply; a marker copied by anyone else is ignored, and replies by
+  anyone but the reviewer leave the rejection standing. Only the thread's latest 20 replies
+  are read: a marker older than those no longer counts. Every other round, for example the review after a CI fix pushed on a
   clean-reviewed head, is a re-check: it is requested as usual, its comment says
   `re-check (not counted; 2 of 5 rounds used)` instead of `round 3 of 5`, and it does not
-  count. A re-check is still requested at the cap, so a PR at the cap whose last round was clean is not shown as "Review cap reached". Each finding thread belongs to one round: the newest review at most two minutes before it (GitHub can stamp inline comments a second after their review), else the next review after it. When a round's time or threads are unknown, it counts. Re-checks are bounded too:
+  count. A re-check is still requested at the cap, so a PR at the cap whose last round was clean, or whose findings were all rejected or below the cutoff, is not shown as "Review cap reached" (Axle stores the engine's decision on the PR). Each finding thread belongs to one round: the newest review at most two minutes before it (GitHub can stamp inline comments a second after their review), else the next review after it. When a round's time or threads are unknown, it counts. Re-checks are bounded too:
   once the reviewer reviewed twice `review.max_rounds` commits (counted rounds and re-checks
   together), Axle stops as at the cap and says "Review re-check ceiling reached (10 reviews, 2
   of 5 counted rounds)". PRs already open when this shipped keep their earlier, higher count. When an open PR's rounds reach its project's `review.max_rounds`, the task
