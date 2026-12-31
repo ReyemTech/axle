@@ -655,6 +655,9 @@ fn in_source_path(path: &str, root: &str) -> bool {
     root.is_empty() || path == root || path.starts_with(&format!("{}/", root.trim_end_matches('/')))
 }
 
+/// `request_install_approval`'s `NotFound`: the official source no longer serves the commit.
+const SOURCE_MOVED: &str = "official source at the card's commit";
+
 /// Add the one-time owner decision to the same pending-change queue used by config approvals.
 pub async fn request_install_approval(
     store: &dyn Store,
@@ -664,9 +667,11 @@ pub async fn request_install_approval(
     now: OffsetDateTime,
 ) -> StoreResult<PendingChange> {
     let subject = format!("{} @ {}", source.repo, commit);
+    // A superseded card is no answer: the source moved away and back, so ask again.
     if let Some(existing) = store
         .find_pending_change("source_install", &subject)
         .await?
+        .filter(|c| c.state != "superseded")
     {
         return Ok(existing);
     }
@@ -698,32 +703,46 @@ pub async fn request_install_approval(
             source.repo
         )
     };
-    store
-        .create_pending_change(&PendingChangeWrite {
-            id: Uuid::now_v7(),
-            kind: "source_install".into(),
-            subject,
-            from_value: None,
-            to_value: Some(serde_json::json!({
-                "repo": &source.repo,
-                "commit": commit,
-                "trust": if official { "official" } else { "untrusted" },
-                "warning": warning,
-                "skills": &contents.contents.skills,
-                "external": &contents.external,
-                "dropped": &contents.contents.dropped,
-                "inventory": &contents.inventory,
-                "plugins": &contents.plugins,
-                "versions": &contents.versions,
-                "commits": &contents.commits,
-                "packages": &contents.packages,
-                "marketplace": &contents.marketplace,
-                "changes": changes,
-            })),
-            snapshot_id: None,
-            created_at: now,
-        })
-        .await
+    let change = PendingChangeWrite {
+        id: Uuid::now_v7(),
+        kind: "source_install".into(),
+        subject,
+        from_value: None,
+        to_value: Some(serde_json::json!({
+            "repo": &source.repo,
+            "commit": commit,
+            "trust": if official { "official" } else { "untrusted" },
+            "warning": warning,
+            "skills": &contents.contents.skills,
+            "external": &contents.external,
+            "dropped": &contents.contents.dropped,
+            "inventory": &contents.inventory,
+            "plugins": &contents.plugins,
+            "versions": &contents.versions,
+            "commits": &contents.commits,
+            "packages": &contents.packages,
+            "marketplace": &contents.marketplace,
+            "changes": changes,
+        })),
+        snapshot_id: None,
+        created_at: now,
+    };
+    // The official marketplace has one pinned commit to decide: a card for a commit it moved
+    // away from is closed, not left open beside the new one. Only while the source still
+    // serves `commit`: a reader that saw an older subscription writes nothing.
+    if source.origin.as_deref() == Some(ORIGIN_OFFICIAL) {
+        let replace = crate::store::PendingChangeReplace {
+            prefix: format!("{} @ ", source.repo),
+            source_id: source.id,
+            expect_rev: commit.into(),
+        };
+        store
+            .replace_pending_change(&change, &replace)
+            .await?
+            .ok_or(StoreError::NotFound(SOURCE_MOVED))
+    } else {
+        store.create_pending_change(&change).await
+    }
 }
 
 /// Reconciles the official marketplace (at startup and with each hourly poll): subscribes
@@ -743,20 +762,23 @@ pub async fn bootstrap_builtin_sources(
         return Ok(());
     };
     let subject = format!("{} @ {}", source.repo, source.revision);
-    // Approved (live), or already asked (open or decided): nothing to read.
+    // Approved (live), or already asked (open or decided, not superseded): nothing to read.
     if source.live_commit.is_some()
         || store
             .find_pending_change("source_install", &subject)
             .await?
-            .is_some()
+            .is_some_and(|c| c.state != "superseded")
     {
         return Ok(());
     }
     let contents = fetch_source_layout(transport, &source)
         .await
         .map_err(|error| StoreError::Invalid(error.to_string()))?;
-    request_install_approval(store, &source, &source.revision, &contents, now).await?;
-    Ok(())
+    match request_install_approval(store, &source, &source.revision, &contents, now).await {
+        // The source moved while its layout was read: the next reconcile asks for its commit.
+        Err(StoreError::NotFound(SOURCE_MOVED)) => Ok(()),
+        other => other.map(drop),
+    }
 }
 
 /// Decides an open `source_install` card. Approving the official marketplace's card also

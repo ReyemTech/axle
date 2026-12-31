@@ -1,0 +1,11 @@
+[[spec]]
+name = "old-official-card-superseded"
+run = "cargo nextest run -E 'test(/the_official_marketplace_moved/)'"
+
+[[spec]]
+name = "supersede-is-scoped"
+run = "cargo nextest run -E 'test(/replace_pending_change/)'"
+
+[[spec]]
+name = "no-stale-card-in-needs-you"
+run = "cargo nextest run -E 'test(/^needs::.*superseded/)'"

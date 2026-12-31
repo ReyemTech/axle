@@ -3614,6 +3614,13 @@ impl Store for PostgresStore {
     async fn create_pending_change(&self, x: &PendingChangeWrite) -> StoreResult<PendingChange> {
         PostgresStore::create_pending_change(self, x).await
     }
+    async fn replace_pending_change(
+        &self,
+        x: &PendingChangeWrite,
+        replace: &crate::store::PendingChangeReplace,
+    ) -> StoreResult<Option<PendingChange>> {
+        PostgresStore::replace_pending_change(self, x, replace).await
+    }
     async fn find_pending_change(
         &self,
         kind: &str,

@@ -113,6 +113,15 @@ pub struct PendingChangeWrite {
     pub created_at: OffsetDateTime,
 }
 
+/// What `Store::replace_pending_change` supersedes, and the source it holds for: the source
+/// `source_id` must still exist at `expect_rev`, or nothing is written.
+#[derive(Debug, Clone)]
+pub struct PendingChangeReplace {
+    pub prefix: String,
+    pub source_id: Uuid,
+    pub expect_rev: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingChange {
     pub id: Uuid,
