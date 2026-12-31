@@ -113,7 +113,7 @@ fn code_text(code: &str) -> &'static str {
         "no_paths" => "The task declares no paths.",
         "tiers_broken" => "The risk tiers cannot be read.",
         "path_high" => "A declared path may touch high-risk files.",
-        "path_not_low" => "A declared path has no explicit low-risk rule.",
+        "path_not_low" => "A declared path is not low risk.",
         "migration" => "The plan may include a migration, contract or rebuild step.",
         "setting" => "The plan may add a setting.",
         "mode_changed" => "The automatic approval setting changed since the plan was submitted.",

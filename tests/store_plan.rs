@@ -1740,7 +1740,7 @@ store_matrix!(plan_auto_gates_each_failure_stays_manual, |store: Arc<
         PLAN,
         REASON,
         false,
-        "no explicit low-risk rule",
+        "default tier is high",
     )
     .await;
     check(
@@ -1790,22 +1790,17 @@ store_matrix!(plan_auto_gates_each_failure_stays_manual, |store: Arc<
     )
     .await;
 
-    // A project whose merge default is low still admits no unmatched path.
+    // A project whose merge default is low admits an unmatched path.
     env.set(
         "delivery.auto_merge_tiers",
         serde_json::json!({"high": [], "low": [], "default": "low"}),
     )
     .await;
-    check(
-        &["src/lib.rs"],
-        TaskSize::S,
-        false,
-        PLAN,
-        REASON,
-        false,
-        "no explicit low-risk rule",
-    )
-    .await;
+    let task = env
+        .small_as(&lead, Caller::Human, TaskSize::S, &["src/lib.rs"])
+        .await;
+    let (_, _, state) = env.submit(&lead, &task, PLAN, Some(REASON)).await;
+    assert!(matches!(state, PlanAutoState::Pending { .. }), "{state:?}");
     // An explicit low tier rule counts; XS too.
     env.set(
         "delivery.auto_merge_tiers",

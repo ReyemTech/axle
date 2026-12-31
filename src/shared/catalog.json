@@ -1573,7 +1573,7 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
         "auto_ok": {
-          "description": "Deprecated and ignored: when the owner turned on `work.plan_auto_approve`, Axle checks\nevery submitted plan itself (XS or S task filed by the owner or by an agent in its own\nproject, no options or open owner question, every declared path explicitly low risk,\nno migration or new setting).",
+          "description": "Deprecated and ignored: when the owner turned on `work.plan_auto_approve`, Axle checks\nevery submitted plan itself (XS or S task filed by the owner or by an agent in its own\nproject, no options or open owner question, every declared path low risk (a low rule, or the tiers' default when it is low),\nno migration or new setting).",
           "type": [
             "boolean",
             "null"

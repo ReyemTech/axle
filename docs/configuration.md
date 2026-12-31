@@ -280,7 +280,7 @@ low-risk plan go ahead without your **Approve**. Axle checks every submitted pla
 task you created, or one an agent in the task's own project created (a peer request from
 another project, a task another project's agent filed and an import still need you), sized
 XS or S, with no options and no open question to
-you, at least one declared path and every declared path explicitly low risk, and no
+you, at least one declared path and every declared path low risk, and no
 migration, contract, rebuild or new-setting step. With `5m`, `15m` or `1h` the plan waits
 that long with a countdown and a **Stop** button on the board, the task page and Needs you;
 `immediate` approves it right after it is saved, so there is no veto window. Since agents
@@ -296,7 +296,7 @@ another server picks up a job whose worker died. The approval records an ordinar
 planner and queues the builder's wake as a pending wake, which the wake service retries under
 the usual pauses and limits. `work.plan_low` (per project, a list of globs, empty by default,
 at most 200) adds paths that count as low risk for this only; it never changes how a pull
-request is tiered. A path matching only the tiers' default never counts, a possible `high`
+request is tiered. A path matching no glob counts when the tiers' default is `low` (the `high` list is then the only fence), a possible `high`
 match always wins, and paths under `migrations/` or `src/settings.rs` never qualify. Both keys
 are gated in config files.
 

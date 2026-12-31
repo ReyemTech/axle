@@ -656,7 +656,7 @@ pub struct TaskProposePlanParams {
     pub specs: Option<Vec<crate::service::specs::Spec>>,
     /// Deprecated and ignored: when the owner turned on `work.plan_auto_approve`, Axle checks
     /// every submitted plan itself (XS or S task filed by the owner or by an agent in its own
-    /// project, no options or open owner question, every declared path explicitly low risk,
+    /// project, no options or open owner question, every declared path low risk (a low rule, or the tiers' default when it is low),
     /// no migration or new setting).
     pub auto_ok: Option<bool>,
     /// Optional: one line (at most 240 characters) saying why the plan is low risk, shown to

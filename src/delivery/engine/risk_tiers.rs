@@ -84,6 +84,11 @@ impl RiskTiers {
         }
     }
 
+    /// The tier of a path matching neither list.
+    pub fn default_tier(&self) -> Tier {
+        self.default
+    }
+
     /// The tiers from the setting's value. A value the registry does not accept (never the
     /// case for an effective setting) makes every path high risk.
     pub fn from_setting(v: &Value) -> Self {
