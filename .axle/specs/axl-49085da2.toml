@@ -6,7 +6,6 @@
 [[spec]]
 name = "recheck-card-label"
 run = "cargo nextest run -E 'test(/a_recheck_round_without_a_write_token_says_not_counted/)'"
-expect = "fail"
 
 # given a counted round without a write token
 # when the card renders
@@ -14,7 +13,6 @@ expect = "fail"
 [[spec]]
 name = "counted-card-unchanged"
 run = "cargo nextest run -E 'test(/a_review_round_without_a_write_token_shows_in_needs_you/)'"
-expect = "fail"
 
 # given the install instructions and the claude-code fixtures
 # when rendered
@@ -22,4 +20,3 @@ expect = "fail"
 [[spec]]
 name = "instructions-verdict-and-fixtures"
 run = "cargo nextest run -E 'test(/instructions_mention_reply_verdict|rules_stay_under_their_byte_cap/) | test(/^install_claude_code::/)'"
-expect = "fail"

@@ -498,6 +498,55 @@ async fn a_clean_round_at_the_cap_is_no_review_cap() {
 }
 
 #[tokio::test]
+async fn a_recheck_round_without_a_write_token_says_not_counted() {
+    use axle::store::{ReviewMark, ReviewMarkWrite, ReviewWrite};
+    let app = with_token().await;
+    let cookie = app.login().await;
+    let (_agent, task) = linked(&app).await;
+    read_by_github(&app, &task, "change", CiState::Passing).await;
+    assert!(
+        app.state
+            .store
+            .record_review(&ReviewWrite {
+                task: task.id,
+                number: 12,
+                review_state: axle::domain::ReviewState::Commented,
+                comment_cursor: 0,
+                review_cursor: 0,
+                rounds: Some(1),
+                repo: "acme/web".into(),
+                codex_commits: vec!["aaaaaaa1".into()],
+                codex_clean_commits: vec!["aaaaaaa1".into()],
+                findings: Vec::new(),
+                settled: Vec::new(),
+                note: None,
+                now: app.clock.now(),
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        app.state
+            .store
+            .mark_review(&ReviewMarkWrite {
+                at: time::OffsetDateTime::now_utc(),
+                task: task.id,
+                repo: "acme/web".into(),
+                number: 12,
+                mark: ReviewMark::Wanted { head: "aa1".into() },
+                note: None,
+            })
+            .await
+            .unwrap()
+    );
+    let board = app.get("/ui/needs", Some(&cookie)).await;
+    let cards = texts(&board, "article[data-need=review-round]");
+    assert_eq!(cards.len(), 1, "{}", board.body);
+    assert!(cards[0].contains("re-check (not counted; 1 of 5 rounds used)"));
+    assert!(!cards[0].contains("round 2 of 5"));
+}
+
+#[tokio::test]
 async fn a_review_round_without_a_write_token_shows_in_needs_you() {
     use axle::store::{ReviewMark, ReviewMarkWrite};
     let app = with_token().await;
