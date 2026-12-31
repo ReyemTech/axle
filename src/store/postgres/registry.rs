@@ -335,6 +335,10 @@ impl PostgresStore {
     ) -> StoreResult<PendingChange> {
         let mut tx = self.db.write().await?;
         if let Some(prefix) = prefix {
+            // Serialized per prefix: a concurrent replacement's new card is committed (and seen
+            // by the UPDATE's fresh snapshot) before this one runs, so only one stays open.
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id') || '/pending/' || $2 || '/' || $3))")
+                .bind(REGISTRY_LOCK_CLASS).bind(&x.kind).bind(prefix).execute(&mut *tx).await?;
             // starts_with, not LIKE: repository names contain `_`.
             sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=$1 WHERE scope_id=axl_current_scope() AND kind=$2 AND state='open' AND subject<>$3 AND starts_with(subject,$4)")
                 .bind(x.created_at).bind(&x.kind).bind(&x.subject).bind(prefix).execute(&mut *tx).await?;
