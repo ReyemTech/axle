@@ -4,7 +4,6 @@
 [[spec]]
 name = "different-prs-do-not-serialize"
 run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/round_cap_lock_is_per_pr/)'"
-expect = "fail"
 
 # given one PR with a round cap of 1 and two rules racing for the last round
 # when both write a capped round mark
@@ -12,7 +11,6 @@ expect = "fail"
 [[spec]]
 name = "same-pr-still-caps"
 run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/round_cap_lock_is_per_pr/)'"
-expect = "fail"
 
 # given a stalled reservation holder whose slot was reclaimed
 # when it resumes and tries to open a round

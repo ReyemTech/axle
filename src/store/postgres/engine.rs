@@ -21,7 +21,7 @@ use super::common::{begin, parse_text, scope_lock};
 
 /// Serializes `mark_pr_gone` with `clear_found_prs` within a scope.
 const PR_GONE_LOCK: i32 = 0x6178_6c67; // "axlg"
-/// Serializes `put_engine_mark_capped`'s count and insert within a scope.
+/// Serializes `put_engine_mark_capped`'s count and insert within a PR.
 const ROUND_CAP_LOCK: i32 = 0x6178_6c62; // "axlb"
 
 macro_rules! work_cols {
@@ -1238,7 +1238,18 @@ impl PostgresStore {
         let mut tx = begin(&self.db).await?;
         // Without the lock two READ COMMITTED inserts of different rules both count below
         // the cap; under it each statement's snapshot sees the other's committed round.
-        scope_lock(&mut tx, ROUND_CAP_LOCK).await?;
+        // Per PR: the count is per PR, so other PRs need not wait.
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock($1, hashtext(current_setting('axl.scope_id')
+                 || '/' || $2 || '/' || $3 || '/' || $4 || '/' || $5::text))",
+        )
+        .bind(ROUND_CAP_LOCK)
+        .bind(&m.key.forge)
+        .bind(&m.key.host)
+        .bind(&m.key.repo_path)
+        .bind(m.key.number)
+        .execute(&mut *tx)
+        .await?;
         let n = sqlx::query(
             "INSERT INTO engine_marks
                  (id, forge, host, repo_path, number, head_sha, rule, detail, created_at)
