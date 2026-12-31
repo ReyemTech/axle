@@ -4,11 +4,9 @@
 [[spec]]
 name = "unclaimable-review-job-fails"
 run = "cargo nextest run --features pg-tests -E 'test(/^store_review_jobs::unclaimed_job_fails_after_max_age/)'"
-expect = "fail"
 
 # Given a long-running reviewer worker, when its tried list grows, then entries older than
 # REVIEW_JOB_MAX_AGE are dropped and past 256 entries the oldest go first.
 [[spec]]
 name = "reviewer-skip-list-bounded"
 run = "cargo nextest run -E 'test(/reviewer::tests::tried_list_is_bounded/)'"
-expect = "fail"

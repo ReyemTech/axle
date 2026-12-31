@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::domain::{AgentId, TaskId};
 use crate::store::{
-    NewReviewJob, NewReviewReceipt, ReviewClaimer, ReviewJob, ReviewJobEnd, ReviewReceipt,
-    StoreError, StoreResult,
+    NewReviewJob, NewReviewReceipt, REVIEW_JOB_MAX_AGE, ReviewClaimer, ReviewJob, ReviewJobEnd,
+    ReviewReceipt, StoreError, StoreResult,
 };
 
 use super::SqliteStore;
@@ -155,6 +155,13 @@ impl SqliteStore {
             .bind(in_scope).bind(ts::enc(now)).execute(&mut *tx).await?;
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='review_job' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
             .bind(in_scope).bind(ts::enc(now)).execute(&mut *tx).await?;
+        // A queued job no worker took within the age limit fails (queue row first: the job's
+        // `queued` state is what picks it).
+        let cutoff = ts::enc(now - REVIEW_JOB_MAX_AGE);
+        sqlx::query("UPDATE effects_queue SET state='dead',last_error_class='unclaimed',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='review_job' AND state='pending' AND id IN (SELECT id FROM review_jobs WHERE scope_id=?1 AND state='queued' AND created_at<=?3)")
+            .bind(in_scope).bind(ts::enc(now)).bind(&cutoff).execute(&mut *tx).await?;
+        sqlx::query("UPDATE review_jobs SET state='failed',updated_at=?2 WHERE scope_id=?1 AND state='queued' AND created_at<=?3 AND id IN (SELECT id FROM effects_queue WHERE scope_id=?1 AND kind='review_job' AND state='dead' AND last_error_class='unclaimed')")
+            .bind(in_scope).bind(ts::enc(now)).bind(&cutoff).execute(&mut *tx).await?;
         // The oldest job this claimer may review whose queue row is due and unleased (or its
         // lease lapsed); the write lock is held, so nothing claims it in between.
         let id: Option<String> = sqlx::query_scalar(

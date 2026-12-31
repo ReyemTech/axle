@@ -811,7 +811,7 @@ async fn push_intent(
         || req.intents.iter().any(|intent| {
             intent.branch.is_empty()
                 || intent.branch.len() > 200
-                || intent.head.len() != 40
+                || !matches!(intent.head.len(), 40 | 64)
                 || !intent.head.bytes().all(|b| b.is_ascii_hexdigit())
         })
     {
