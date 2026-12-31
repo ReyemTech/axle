@@ -201,14 +201,24 @@ fn dir_meets_high(p: &str, h: &str) -> bool {
         return crate::store::globs_overlap(p, h)
             || crate::store::globs_overlap(&format!("{p}/**"), h);
     }
-    let name = TierGlob::new(h.strip_suffix("/**").unwrap_or(h));
+    let name = h.strip_suffix("/**").unwrap_or(h);
+    let glob = TierGlob::new(name);
     let mut ancestor = String::new();
     p.split('/').any(|seg| {
         if !ancestor.is_empty() {
             ancestor.push('/');
         }
         ancestor.push_str(seg);
-        name.is_match(&ancestor)
+        // A `**` segment names only what lies below, the part the auto-merge gate checks;
+        // another wildcard segment (`[a]uth`, `*.md`) may name a matching name itself, so
+        // compare it as a pattern, failing closed when the overlap check is unsure.
+        if seg == "**" {
+            false
+        } else if has_wild(seg) {
+            crate::store::globs_overlap(&ancestor, name)
+        } else {
+            glob.is_match(&ancestor)
+        }
     })
 }
 
@@ -489,6 +499,13 @@ mod tests {
         let tiers = RiskTiers::new(&["**/*secret*"], &["tests/**"], Tier::High);
         let v = verdict_for(&tiers, &["tests/node_exec/**"]);
         assert!(v.eligible(), "{:?}", v.failures);
+        // A wildcard segment is compared as a pattern; `node_*` cannot be proved apart from
+        // `*secret*` (`node_secret` matches both), so it fails closed.
+        let v = verdict_for(&tiers, &["tests/node_*/**"]);
+        assert!(v.failures.iter().any(|f| f.code == "path_high"), "{v:?}");
+        let tiers = RiskTiers::new(&["**/*.pem"], &["tests/**"], Tier::High);
+        let v = verdict_for(&tiers, &["tests/*.rs"]);
+        assert!(v.eligible(), "{:?}", v.failures);
         let tiers = RiskTiers::new(
             &["src/http/**", "**/auth*/**", "**/.env*", "**/*secret*"],
             &["src/**", "config/**"],
@@ -497,6 +514,9 @@ mod tests {
         for p in [
             "src/**",
             "src/auth/**",
+            "src/[a]uth/**",
+            "src/**/auth/**",
+            "src/au*/**",
             "config/.env.d/**",
             "src/secret_store.rs",
         ] {
@@ -609,12 +629,13 @@ mod tests {
             "{:?}",
             v.failures
         );
-        // A basename-only glob does not count against a directory or wildcard; the
-        // auto-merge gate classifies each real changed file.
-        for p in ["src", "docs/*.md"] {
+        // A basename-only glob does not count against a directory; the auto-merge gate
+        // classifies each real changed file. A wildcard segment may itself name a match.
+        for (p, high) in [("src", false), ("tests/**", false), ("docs/*.md", true)] {
             let v = check(p);
-            assert!(
-                !v.failures.iter().any(|f| f.code == "path_high"),
+            assert_eq!(
+                v.failures.iter().any(|f| f.code == "path_high"),
+                high,
                 "{p}: {:?}",
                 v.failures
             );

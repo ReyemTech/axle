@@ -299,7 +299,8 @@ at most 200) adds paths that count as low risk for this only; it never changes h
 request is tiered. A path matching no glob counts when the tiers' default is `low` (the `high` list is then the only fence), and a `high`
 match always wins: a file name must match the glob, while a directory or wildcard path loses
 to a glob with a fixed prefix it may overlap (`src/http/**` beats `src/**`) or whose name one
-of its own segments matches (`**/auth*/**` beats `src/auth/**`). A name-only glob such as
+of its own segments matches (`**/auth*/**` beats `src/auth/**`; a wildcard segment such as
+`*.md` is compared as a pattern, so `**/*secret*` beats `docs/*.md`). A name-only glob such as
 `**/*secret*` does not refuse `tests/node_exec/**`: auto-merge still checks each changed file
 of the pull request. Paths under `migrations/` or `src/settings.rs` never qualify. Both keys
 are gated in config files.
