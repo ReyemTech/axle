@@ -1,9 +1,7 @@
 [[spec]]
 name = "machine-never-does-not-quiet-project-list"
 run = "cargo nextest run -E 'test(/a_machine_never_does_not_quiet_a_project_list_source/)'"
-expect = "fail"
 
 [[spec]]
 name = "either-command-source-shape-is-refused"
 run = "cargo nextest run -E 'test(/either_command_source_shape_is_refused/)'"
-expect = "fail"

@@ -958,3 +958,88 @@ store_matrix!(
         assert!(list(store.clone(), None).await.is_empty());
     }
 );
+
+store_matrix!(
+    a_machine_never_does_not_quiet_a_project_list_source,
+    |store: Arc<dyn Store>| async move {
+        use axle::service::plugin_asks::for_session;
+        let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let web = store
+            .upsert_project("github.com/acme/web", "web", now)
+            .await
+            .unwrap();
+        let market = store
+            .put_source(&source("acme/market", "install", json!("all")))
+            .await
+            .unwrap();
+        store
+            .put_source(&source("acme/helper", "install", json!("all")))
+            .await
+            .unwrap();
+        approve(&*store, "acme/market", &["tool"], json!([])).await;
+        approve(&*store, "acme/helper", &["aid"], json!([])).await;
+        record(&*store, "mac", "claude-code", Some(&web), &[], now)
+            .await
+            .unwrap();
+        let never = |repo: &str, plugin: &str, project_id| axle::store::PluginAnswer {
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            project_id,
+            repo: repo.into(),
+            plugin: plugin.into(),
+            answer: "never".into(),
+            approved_commit: LIVE.into(),
+            version: None,
+            answered_at: now,
+        };
+        let asks = || async {
+            for_session(&*store, "mac", "claude-code", Some(&web), None, now)
+                .await
+                .unwrap()
+                .asks
+                .into_iter()
+                .map(|a| (a.plugin, a.scope, a.options[0]))
+                .collect::<Vec<_>>()
+        };
+        let machine = "Install for all your projects on this machine";
+        let project = "Install for this project";
+        let web_id = Some(web.id.as_uuid());
+
+        // A project Never does not quiet the machine-wide question.
+        store
+            .put_plugin_answer(&never("acme/helper", "aid", web_id))
+            .await
+            .unwrap();
+        // A Never for all projects quiets it.
+        store
+            .put_plugin_answer(&never("acme/market", "tool", None))
+            .await
+            .unwrap();
+        assert_eq!(asks().await, [("aid".to_string(), "machine", machine)]);
+
+        // Narrowed to a project list (a re-put keeps "all", so remove and add it again):
+        // the machine-wide Never does not cover it, so the project asks once.
+        store.remove_source(market.id).await.unwrap();
+        store
+            .put_source(&source(
+                "acme/market",
+                "install",
+                json!([web.id.to_string()]),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            asks().await,
+            [
+                ("aid".to_string(), "machine", machine),
+                ("tool".to_string(), "project", project)
+            ]
+        );
+        // Until the project answers Never itself.
+        store
+            .put_plugin_answer(&never("acme/market", "tool", web_id))
+            .await
+            .unwrap();
+        assert_eq!(asks().await, [("aid".to_string(), "machine", machine)]);
+    }
+);

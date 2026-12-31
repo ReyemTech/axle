@@ -118,7 +118,9 @@ until the source's next approved commit. After the install the agent tells the u
 and the question's `id` (`<plugin>@<owner/repo>`):
 `installed`, `later` (asked again after 7 days or at a newly approved commit) or `never`. An
 answer to an `all` question is stored per host and harness; a project question's per host,
-harness and project.
+harness and project. So a Never to an `all` question does not cover the source once it is
+narrowed to a project list: each listed project asks once, and a project's own Never quiets
+it there.
 
 **Codex and OpenCode** install plugins for the whole machine, so their question's first
 option is **Install on this machine (all projects)**, for a source set for all projects or
