@@ -1192,7 +1192,7 @@ store_matrix!(
             .await
             .unwrap()
             .expect("the source serves B");
-        assert_eq!(new.state, "open");
+        assert_eq!(new.id, same.id, "an open card for B is kept, not doubled");
         let open: std::collections::HashSet<_> = store
             .open_pending_changes()
             .await
@@ -1200,8 +1200,7 @@ store_matrix!(
             .into_iter()
             .map(|c| c.id)
             .collect();
-        let want: std::collections::HashSet<_> =
-            [same.id, other_repo.id, other_kind.id, new.id].into();
+        let want: std::collections::HashSet<_> = [same.id, other_repo.id, other_kind.id].into();
         assert_eq!(open, want);
         let find = |commit: &'static str| {
             let store = store.clone();

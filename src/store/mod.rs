@@ -3360,8 +3360,9 @@ pub trait Store: Send + Sync {
     /// In one transaction, only while the source `replace.source_id` still exists at
     /// `replace.expect_rev`: supersedes (by `axle`, at `change.created_at`) every open change
     /// of `change.kind` whose subject starts with `replace.prefix` and is not
-    /// `change.subject`, then creates `change`. `None`: the source moved or is gone and
-    /// nothing was written.
+    /// `change.subject`, then creates `change` unless an open change of that kind and subject
+    /// exists (that one is returned). `None`: the source moved or is gone and nothing was
+    /// written.
     async fn replace_pending_change(
         &self,
         change: &PendingChangeWrite,

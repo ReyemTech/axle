@@ -401,9 +401,27 @@ impl SqliteStore {
             sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=?2 WHERE scope_id=?1 AND kind=?3 AND state='open' AND subject<>?4 AND substr(subject,1,length(?5))=?5")
                 .bind(self.db.scope()).bind(ts::enc(x.created_at)).bind(&x.kind).bind(&x.subject).bind(&r.prefix).execute(&mut *tx).await?;
         }
-        sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8)")
-            .bind(self.db.scope()).bind(x.id.to_string()).bind(&x.kind).bind(&x.subject).bind(x.from_value.as_ref().map(serde_json::Value::to_string)).bind(x.to_value.as_ref().map(|v|v.to_string())).bind(x.snapshot_id.map(|v| v.to_string())).bind(ts::enc(x.created_at)).execute(&mut *tx).await?;
+        // A replacement asks once: an open card for the same subject is kept, not doubled.
+        let insert = if replace.is_some() {
+            "INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) SELECT ?1,?2,?3,?4,?5,?6,?7,'open',?8 WHERE NOT EXISTS (SELECT 1 FROM pending_changes WHERE scope_id=?1 AND kind=?3 AND subject=?4 AND state='open')"
+        } else {
+            "INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'open',?8)"
+        };
+        let inserted = sqlx::query(insert)
+            .bind(self.db.scope())
+            .bind(x.id.to_string())
+            .bind(&x.kind)
+            .bind(&x.subject)
+            .bind(x.from_value.as_ref().map(serde_json::Value::to_string))
+            .bind(x.to_value.as_ref().map(|v| v.to_string()))
+            .bind(x.snapshot_id.map(|v| v.to_string()))
+            .bind(ts::enc(x.created_at))
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
+        if inserted.rows_affected() == 0 {
+            return self.find_pending_change(&x.kind, &x.subject).await;
+        }
         Ok(Some(PendingChange {
             id: x.id,
             kind: x.kind.clone(),

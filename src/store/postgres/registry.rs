@@ -353,8 +353,26 @@ impl PostgresStore {
             sqlx::query("UPDATE pending_changes SET state='superseded',decided_by='axle',decided_at=$1 WHERE scope_id=axl_current_scope() AND kind=$2 AND state='open' AND subject<>$3 AND starts_with(subject,$4)")
                 .bind(x.created_at).bind(&x.kind).bind(&x.subject).bind(&r.prefix).execute(&mut *tx).await?;
         }
-        sqlx::query("INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7)").bind(x.id).bind(&x.kind).bind(&x.subject).bind(&x.from_value).bind(&x.to_value).bind(x.snapshot_id).bind(x.created_at).execute(&mut *tx).await?;
+        // A replacement asks once: an open card for the same subject is kept, not doubled.
+        let insert = if replace.is_some() {
+            "INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) SELECT axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7 WHERE NOT EXISTS (SELECT 1 FROM pending_changes WHERE scope_id=axl_current_scope() AND kind=$2 AND subject=$3 AND state='open')"
+        } else {
+            "INSERT INTO pending_changes(scope_id,id,kind,subject,from_value,to_value,snapshot_id,state,created_at) VALUES(axl_current_scope(),$1,$2,$3,$4,$5,$6,'open',$7)"
+        };
+        let inserted = sqlx::query(insert)
+            .bind(x.id)
+            .bind(&x.kind)
+            .bind(&x.subject)
+            .bind(&x.from_value)
+            .bind(&x.to_value)
+            .bind(x.snapshot_id)
+            .bind(x.created_at)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
+        if inserted.rows_affected() == 0 {
+            return self.find_pending_change(&x.kind, &x.subject).await;
+        }
         Ok(Some(PendingChange {
             id: x.id,
             kind: x.kind.clone(),
