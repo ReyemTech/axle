@@ -5,7 +5,6 @@
 [[spec]]
 name = "manual-send-backfill-fixed"
 run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/manual_send_max_attempts/)'"
-expect = "fail"
 
 # Given a failed manual action whose queue row was migrated with max_attempts 6, when the
 # fix migration has run and the same POST /v1/engine/actions repeats with the same
@@ -13,4 +12,3 @@ expect = "fail"
 [[spec]]
 name = "repeat-manual-post-replays"
 run = "cargo nextest run -E 'test(/repeat_manual_post_replays/)'"
-expect = "fail"
