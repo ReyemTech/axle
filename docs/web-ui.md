@@ -878,7 +878,10 @@ rule; its Project filter shows the current scope and can be overridden in the UR
   multiple selects. **Model** takes a model id and **Task id** a task id (its subtasks are
   included) or `none` for usage on no task. A value that names nothing gives an empty
   table ("No usage matches."); only a malformed date is an error ("Dates are YYYY-MM-DD.").
-- **Group by**: project (the default), task, feature, agent, harness, host, model or day.
+- **Group by**: project (the default), task, feature, agent, harness, host, account, model
+  or day. **Account** is the session's [machine account](cli.md#axl-account) as its latest
+  limit reading named it; sessions on the harness's normal login, or that never sent a
+  reading, are **default login**.
   **Feature** folds each task's row into its root parent task, so a feature's subtasks add
   up to one row (requests count once per subtask).
 
@@ -1639,7 +1642,8 @@ overview update and every 30 seconds).
   its autonomy ("Autonomy: pick up", "Autonomy held · quiet hours", "Autonomy: off") and its
   delivery ("Delivery: ok", the GitHub problem, or "no GitHub source").
 - **Agents**: live agents first; the ones seen in the last 24 hours but not live wait behind
-  **Show N stale**. An agent that enabled [standing jobs](#standing-jobs) pin adds
+  **Show N stale**. A session on a named [account](cli.md#axl-account) shows it after the
+  agent (`claude-code@mac · work`); the normal login shows nothing. An agent that enabled [standing jobs](#standing-jobs) pin adds
   "handles: Issue intake". A session that loaded skills adds "skills served: review
   1a2b3c4d5e6f from acme/skills@b1c2d3e" (name, digest, source and commit; see
   [`skill_get`](mcp-tools.md#skill_get)). With none: **No agents yet. Connect a machine**. Sessions that died empty
@@ -1954,7 +1958,8 @@ is read-only; there is no editor.
   - the mode, with **Change it in Settings** (the project's `work.autonomy` row);
   - **Limits**: one line per harness account the project's live sessions use, such as
     "Claude (mbp) 5h: 62% · week: 81% (resets Tue 09:00) — holding" (a window at the limit
-    names its reset; holding lines are amber);
+    names its reset; holding lines are amber). A named [account](cli.md#axl-account) is
+    named too: "Claude (mbp, work) …" in lines and holds, "Claude (work) 5h 62%" in chips;
   - a hint to run `axl install --statusline` when a subscription session has no limit
     reading (autonomy holds it until one arrives);
   - "API budget: $4.10 of $20.00 used today, $15.90 left", only while an API-key session is

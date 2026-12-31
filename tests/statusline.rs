@@ -94,6 +94,7 @@ fn statusline_writes_limits_file() {
         written,
         json!({
             "account_ref": axle::usage::limits::account_ref(Some("0000-synthetic-account")),
+            "account_name": null,
             "source": "claude_statusline",
             "plan": null,
             "observed_at": "2026-12-01T12:00:00Z",
@@ -126,6 +127,24 @@ fn statusline_writes_limits_file() {
     );
     let written: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(written["account_ref"], "default");
+}
+
+#[test]
+fn statusline_limits_file_carries_account_name() {
+    let home = Home::new();
+    let file = limits_path(home.path(), PID);
+    let written = |name: &str| -> Value {
+        let account = Running::from_vars(axle::accounts::Harness::Claude, &|k| {
+            (k == "AXL_ACCOUNT").then(|| name.to_string())
+        });
+        run(&fixture(), None, home.path(), Some(PID), &account, NOW);
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+    };
+    // AXL_ACCOUNT=work: the name goes with the reading, for the UI.
+    assert_eq!(written("work")["account_name"], "work");
+    // The normal login, and a name the server would refuse, send none.
+    assert!(written("default")["account_name"].is_null());
+    assert!(written("me@example.com")["account_name"].is_null());
 }
 
 #[test]

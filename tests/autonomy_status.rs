@@ -510,6 +510,7 @@ impl Env {
         let now = self.clock.now();
         self.store
             .record_account_limits(&LimitReport {
+                account_name: None,
                 key: AccountKey {
                     host: a.agent.host.clone(),
                     harness: a.agent.harness.clone(),

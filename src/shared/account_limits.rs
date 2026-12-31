@@ -78,6 +78,8 @@ pub struct LimitWindow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LimitReport {
     pub key: AccountKey,
+    /// The machine account's name (`AXL_ACCOUNT`); `None` for the normal login.
+    pub account_name: Option<String>,
     pub source: LimitSource,
     pub plan: Option<String>,
     pub session: SessionId,
@@ -92,6 +94,8 @@ pub struct LimitReport {
 pub struct AccountLimit {
     pub key: AccountKey,
     pub window: LimitWindow,
+    /// The machine account's name of the newest reading; `None` for the normal login.
+    pub account_name: Option<String>,
     pub plan: Option<String>,
     pub source: LimitSource,
     /// The session that reported it last (`None` once that session is gone).

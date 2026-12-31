@@ -263,6 +263,9 @@ pub struct Session {
     pub run_id: Option<String>,
     /// The digest of the agent instructions it last received (`service::context`).
     pub bundle_rev: Option<String>,
+    /// The machine account (`AXL_ACCOUNT`) of its latest limit reading; `None` for the
+    /// harness's normal login or before a reading.
+    pub account_name: Option<String>,
 }
 
 /// A bearer token as listed to the admin (the plaintext is shown once, at creation, and

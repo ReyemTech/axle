@@ -1316,11 +1316,12 @@ async fn report_limit_stop(
         at.format(&time::format_description::well_known::Rfc3339)
             .ok()
     });
+    let account = crate::accounts::Running::from_env(crate::accounts::Harness::Claude);
     let body = json!({
         "session_id": info.session_id,
         "harness": info.harness,
-        "account_ref": crate::accounts::Running::from_env(crate::accounts::Harness::Claude)
-            .account_ref(home, crate::accounts::Harness::Claude, None),
+        "account_ref": account.account_ref(home, crate::accounts::Harness::Claude, None),
+        "account_name": account.shown_name(),
         "source": "claude_sdk",
         "observed_at": push::observed_now(),
         "windows": [],

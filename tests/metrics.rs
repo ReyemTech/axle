@@ -380,6 +380,7 @@ async fn store_gauges_are_read_at_scrape_time_and_cached_for_15s() {
     app.state
         .store
         .record_account_limits(&LimitReport {
+            account_name: None,
             key: AccountKey {
                 host: "mac".into(),
                 harness: "claude-code".into(),

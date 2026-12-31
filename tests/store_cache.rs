@@ -82,6 +82,7 @@ async fn cap(store: &dyn Store, project: Option<ProjectId>) -> usize {
 
 fn report(s: &Resolved, observed: OffsetDateTime, used: f64) -> LimitReport {
     LimitReport {
+        account_name: None,
         key: AccountKey {
             host: s.agent.host.clone(),
             harness: s.agent.harness.clone(),

@@ -231,6 +231,33 @@ async fn home_agents_put_live_first_and_stale_behind_a_toggle() {
 }
 
 #[tokio::test]
+async fn home_agent_rows_show_the_account_label() {
+    let app = app().await;
+    let work = app.agent(INFRA, "mac", "claude-code").await;
+    let _plain = app.agent(INFRA, "mini", "codex").await;
+    let limits: axle::usage::limits::WireLimits = serde_json::from_value(serde_json::json!({
+        "session_id": work.session.id, "harness": "claude-code", "account_ref": "default",
+        "account_name": "work", "source": "claude_statusline",
+        "observed_at": "2026-11-27T09:00:00Z",
+        "windows": [{"minutes": 300, "used_percent": 10.0}]
+    }))
+    .unwrap();
+    app.state.usage.ingest_limits(&work, &limits).await.unwrap();
+    let cookie = app.login().await;
+    let page = app.get("/ui/", Some(&cookie)).await;
+    let ids = select_texts(&page, ".home-agents .agent .agent-id");
+    // The machine account in words, after harness@host; the normal login shows none.
+    assert!(
+        ids.contains(&"claude-code@mac · account work".to_string()),
+        "{ids:?}"
+    );
+    assert!(ids.contains(&"codex@mini".to_string()), "{ids:?}");
+    assert_eq!(select_texts(&page, ".agent-account").len(), 1);
+    // Only the name: no address reaches the page.
+    assert!(!page.text().contains("@example"), "{ids:?}");
+}
+
+#[tokio::test]
 async fn home_recent_lists_the_last_two_hours() {
     let app = app().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;

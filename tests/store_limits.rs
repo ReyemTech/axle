@@ -56,6 +56,7 @@ fn report(
     windows: Vec<LimitWindow>,
 ) -> LimitReport {
     LimitReport {
+        account_name: None,
         key: key(&s.agent.host, &s.agent.harness, account),
         source: LimitSource::CodexAppServer,
         plan: Some("prolite".into()),
@@ -681,3 +682,44 @@ store_matrix!(two_named_accounts_on_one_host_stay_apart, |store: Arc<
         ]
     );
 });
+
+store_matrix!(
+    session_account_name_round_trips,
+    |store: Arc<dyn Store>| async move {
+        let s = session(&store, "mbp", "codex").await;
+        let named = |observed, name: Option<&str>| LimitReport {
+            account_name: name.map(str::to_string),
+            ..report(&s, "default", observed, vec![window(300, 10.0)])
+        };
+        let name_of = || async {
+            let got = store.get_sessions(&[s.session.id]).await.unwrap();
+            got[0].account_name.clone()
+        };
+        let row_name = || async {
+            store.account_limits(Some("mbp")).await.unwrap()[0]
+                .account_name
+                .clone()
+        };
+        assert_eq!(name_of().await, None, "no reading yet");
+        store
+            .record_account_limits(&named(T0, Some("work")))
+            .await
+            .unwrap();
+        assert_eq!(name_of().await.as_deref(), Some("work"));
+        assert_eq!(row_name().await.as_deref(), Some("work"));
+        // An older reading under another name changes neither.
+        store
+            .record_account_limits(&named(T0 - Duration::minutes(5), Some("old")))
+            .await
+            .unwrap();
+        assert_eq!(name_of().await.as_deref(), Some("work"));
+        assert_eq!(row_name().await.as_deref(), Some("work"));
+        // A newer reading of the normal login clears it.
+        store
+            .record_account_limits(&named(T0 + Duration::minutes(5), None))
+            .await
+            .unwrap();
+        assert_eq!(name_of().await, None);
+        assert_eq!(row_name().await, None);
+    }
+);

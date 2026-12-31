@@ -178,6 +178,7 @@ impl UsageService {
                 harness: r.agent.harness.clone(),
                 account_ref: valid.account_ref,
             },
+            account_name: valid.account_name,
             source: valid.source,
             plan: valid.plan,
             session: r.session.id,

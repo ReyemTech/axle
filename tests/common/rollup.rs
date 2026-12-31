@@ -22,13 +22,14 @@ pub const T0: OffsetDateTime = datetime!(2026-11-27 9:00 UTC);
 pub const PROJECT: &str = "github.com/reyemtech/axle";
 pub const OTHER: &str = "github.com/reyemtech/other";
 
-pub const GROUPS: [UsageGroup; 9] = [
+pub const GROUPS: [UsageGroup; 10] = [
     UsageGroup::Total,
     UsageGroup::Project,
     UsageGroup::Task,
     UsageGroup::Agent,
     UsageGroup::Harness,
     UsageGroup::Host,
+    UsageGroup::Account,
     UsageGroup::Model,
     UsageGroup::Day,
     UsageGroup::Hour,

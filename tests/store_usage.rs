@@ -660,6 +660,7 @@ store_matrix!(
             UsageGroup::Agent,
             UsageGroup::Harness,
             UsageGroup::Host,
+            UsageGroup::Account,
             UsageGroup::Model,
             UsageGroup::Day,
             UsageGroup::Hour,
@@ -1088,5 +1089,53 @@ store_matrix!(
                 .unwrap();
             assert_eq!(rows[0].requests, 2, "{filter:?}");
         }
+    }
+);
+
+store_matrix!(
+    usage_groups_by_account,
+    |store: Arc<dyn Store>| async move {
+        let s = seeded(store).await;
+        // `a`'s session reports limits under the machine account `work`; `b` never does.
+        s.env
+            .store
+            .record_account_limits(&axle::store::LimitReport {
+                key: axle::store::AccountKey {
+                    host: "mac".into(),
+                    harness: "claude-code".into(),
+                    account_ref: "default".into(),
+                },
+                account_name: Some("work".into()),
+                source: axle::store::LimitSource::ClaudeStatusline,
+                plan: None,
+                session: s.a.session.id,
+                observed_at: T0,
+                received_at: T0,
+                windows: vec![axle::store::LimitWindow {
+                    minutes: 300,
+                    used_percent: 10.0,
+                    resets_at: None,
+                }],
+            })
+            .await
+            .unwrap();
+        let all = UsageFilter::default();
+        let rows = s
+            .env
+            .store
+            .usage_summary(&all, UsageGroup::Account)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(row(&rows, "work").requests, 3);
+        assert_eq!(rows.iter().find(|r| r.key.is_none()).unwrap().requests, 1);
+        // The rollup and the raw rows agree.
+        let raw = s
+            .env
+            .store
+            .usage_summary_raw(&all, UsageGroup::Account)
+            .await
+            .unwrap();
+        common::rollup::assert_rows_match(rows, raw, "by account");
     }
 );

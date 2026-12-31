@@ -586,6 +586,10 @@ Claude plan. Each named account is a config dir of its own,
 
 - **`list`** also shows each account's last limit reading on this machine and whether
   auto-switch is on.
+- **The name is shown in the UI.** A session's limit readings carry its account's name
+  (never the credentials or the login's address), and the web UI shows it on the agent's
+  row (`claude-code@mac · work`), on Autonomy's limit chips and holds, and as Usage's
+  **Account** group. Pick a name that isn't private.
 
 **Auto-switch (opt-in, off by default).** With `axl account auto-switch on`, a fresh `axl
 claude` or `axl codex` without `--account` whose default account is at a limit starts on

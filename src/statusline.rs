@@ -39,6 +39,9 @@ pub struct Output {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LimitsFile {
     pub account_ref: String,
+    /// `AXL_ACCOUNT`'s name (`Running::shown_name`); absent in files of older wrappers.
+    #[serde(default)]
+    pub account_name: Option<String>,
     pub source: String,
     pub plan: Option<String>,
     pub observed_at: String,
@@ -238,6 +241,7 @@ pub fn reading(
             Harness::Claude,
             claude_account(home, account).as_deref(),
         ),
+        account_name: account.shown_name(),
         source: crate::shared::account_limits::LimitSource::ClaudeStatusline
             .as_str()
             .into(),

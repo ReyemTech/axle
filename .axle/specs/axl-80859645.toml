@@ -6,7 +6,6 @@
 [[spec]]
 name = "store-keeps-session-account-name"
 run = "AXL_TEST_PG_URL=postgres://postgres:x@localhost:55435/postgres cargo nextest run --features pg-tests -E 'test(/session_account_name/)'"
-expect = "fail"
 
 # given: a /v1/limits body whose account_name is an email or 33 characters
 # when: the server validates it
@@ -14,7 +13,6 @@ expect = "fail"
 [[spec]]
 name = "server-refuses-email-account-name"
 run = "cargo nextest run -E 'test(/limits::.*account_name/)'"
-expect = "fail"
 
 # given: a session running under AXL_ACCOUNT=work
 # when: the bridge posts the statusline limits file
@@ -22,7 +20,6 @@ expect = "fail"
 [[spec]]
 name = "bridge-sends-account-name"
 run = "cargo nextest run -E 'test(/limits_file.*account_name|account_name.*limits_file/)'"
-expect = "fail"
 
 # given: one agent session on account "work" and one on the default login
 # when: the home page renders
@@ -30,4 +27,3 @@ expect = "fail"
 [[spec]]
 name = "agent-row-shows-account-label"
 run = "cargo nextest run -E 'test(/account_label/)'"
-expect = "fail"

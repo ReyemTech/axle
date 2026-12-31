@@ -2359,6 +2359,7 @@ async fn limit_reading(env: &Env, s: &Resolved, week: f64) {
     let now = env.now();
     env.store
         .record_account_limits(&LimitReport {
+            account_name: None,
             key: AccountKey {
                 host: s.agent.host.clone(),
                 harness: s.agent.harness.clone(),

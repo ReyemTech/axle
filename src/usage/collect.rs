@@ -196,10 +196,10 @@ async fn run(c: Collect<'_>, cfg: &crate::client::UsageConfig, limits: Limits) -
         })
         .flatten()
         .and_then(|seen| {
-            let account =
-                crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, c.env)
-                    .account_ref(c.home, crate::accounts::Harness::Codex, None);
-            rollout_limits(session_id, &seen, account)
+            let running =
+                crate::accounts::Running::from_vars(crate::accounts::Harness::Codex, c.env);
+            let account = running.account_ref(c.home, crate::accounts::Harness::Codex, None);
+            rollout_limits(session_id, &seen, account, running.shown_name())
         })
         .map(|body| {
             tokio::spawn(send_limits(
@@ -289,6 +289,7 @@ fn rollout_limits(
     session: crate::domain::SessionId,
     seen: &parsers::RateLimitsSeen,
     account_ref: String,
+    account_name: Option<String>,
 ) -> Option<crate::usage::limits::WireLimits> {
     use crate::usage::limits::{self, WireLimits};
     let windows = limits::snapshot_windows(&seen.snapshot);
@@ -301,6 +302,7 @@ fn rollout_limits(
         // A rollout names no account: `default` without named accounts (the server joins it
         // to the one login the app-server named), else the session's own account's ref.
         account_ref,
+        account_name,
         source: crate::shared::account_limits::LimitSource::CodexRollout
             .as_str()
             .to_string(),

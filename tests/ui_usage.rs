@@ -1136,3 +1136,39 @@ async fn heatmap_follows_the_project_filter() {
     .unwrap();
     assert_eq!(html.select(&link).count(), 1);
 }
+
+#[tokio::test]
+async fn group_by_account_names_the_default_login() {
+    let app = app().await;
+    let work = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    let plain = app
+        .agent("github.com/acme/infra", "mac", "claude-code")
+        .await;
+    let at = "2026-11-27T08:00:00Z";
+    app.report(&work, "w1", "claude-opus-5-5", "api", (100, 10), at)
+        .await;
+    app.report(&plain, "p1", "claude-opus-5-5", "api", (100, 10), at)
+        .await;
+    let limits: axle::usage::limits::WireLimits = serde_json::from_value(json!({
+        "session_id": work.session.id, "harness": "claude-code", "account_ref": "default",
+        "account_name": "work", "source": "claude_statusline",
+        "observed_at": "2026-11-27T09:00:00Z",
+        "windows": [{"minutes": 300, "used_percent": 10.0}]
+    }))
+    .unwrap();
+    app.state.usage.ingest_limits(&work, &limits).await.unwrap();
+
+    let page = app.get("/ui/usage?group=account").await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+    let mut names: Vec<String> = page.table().into_iter().map(|r| r[0].clone()).collect();
+    names.sort();
+    assert_eq!(names, ["default login", "work"]);
+    assert!(
+        page.texts("select[name=group] option")
+            .contains(&"Account".to_string()),
+        "{:?}",
+        page.texts("select[name=group] option")
+    );
+}

@@ -184,6 +184,7 @@ mod tests {
         use crate::store::{AccountKey, LimitSource, LimitWindow};
         let now = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1000);
         let row = |minutes, used, resets_at| AccountLimit {
+            account_name: None,
             key: AccountKey {
                 host: "mbp".into(),
                 harness: "claude-code".into(),

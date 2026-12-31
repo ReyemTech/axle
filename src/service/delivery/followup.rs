@@ -1866,6 +1866,7 @@ mod tests {
             last_woken_at: None,
             run_id: None,
             bundle_rev: None,
+            account_name: None,
         }
     }
 

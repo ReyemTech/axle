@@ -1522,6 +1522,7 @@ impl Bridge {
             session_id: c.session_id,
             harness: c.harness.clone(),
             account_ref: file.account_ref,
+            account_name: file.account_name,
             source: file.source,
             plan: file.plan,
             stop: None,

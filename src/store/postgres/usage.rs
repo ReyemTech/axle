@@ -75,6 +75,10 @@ fn usage_summary_sql(group: UsageGroup) -> &'static str {
         ),
         UsageGroup::Harness => usage_sql!("r.harness", " GROUP BY 1"),
         UsageGroup::Host => usage_sql!("g.host", " GROUP BY 1"),
+        UsageGroup::Account => usage_sql!(
+            "(SELECT s.account_name FROM sessions s WHERE s.id = r.session_id)",
+            " GROUP BY 1"
+        ),
         UsageGroup::Model => usage_sql!("r.model", " GROUP BY 1"),
         UsageGroup::Day => usage_sql!(
             "to_char(r.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
