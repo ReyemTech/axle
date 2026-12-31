@@ -332,6 +332,20 @@ pub fn evaluate(i: &Input<'_>) -> Verdict {
         match lows.iter().find(|l| covers(l, p)) {
             Some(l) => v.matched.push((p.clone(), (*l).to_string())),
             None if i.tiers.default_tier() == Tier::Low => {
+                // Nothing proves a dotted name (`vendor.v1`) is a file, so check it as a
+                // directory too, as a wildcard path is (so a `**/x/**` high glob refuses every dotted name).
+                let tree = format!("{p}/**");
+                if let Some(h) = i
+                    .tiers
+                    .high_globs()
+                    .find(|h| crate::store::globs_overlap(&tree, h))
+                {
+                    v.failures.push(fail(
+                        "path_high",
+                        format!("Declared path {p} may touch high-risk files ({h})."),
+                    ));
+                    continue;
+                }
                 v.matched.push((p.clone(), "default tier".to_string()));
             }
             None => v.failures.push(fail(
@@ -435,6 +449,13 @@ mod tests {
                 "{p}: {v:?}"
             );
         }
+    }
+
+    #[test]
+    fn dotted_name_under_default_low_may_be_a_directory() {
+        let tiers = RiskTiers::new(&["**/secrets/**"], &[], Tier::Low);
+        let v = verdict_for(&tiers, &["vendor.v1"]);
+        assert!(v.failures.iter().any(|f| f.code == "path_high"), "{v:?}");
     }
 
     #[test]
