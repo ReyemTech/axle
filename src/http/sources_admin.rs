@@ -5,7 +5,9 @@
 //! - `GET /v1/admin/sources`: the subscribed sources, then the config files' read-only ones
 //!   (`from` names the file);
 //! - `POST /v1/admin/sources` `{"repo": "owner/repo[@ref][:path]", "mode": "auto",
-//!   "applies_to": "all" | ["<project key>", …]}`: subscribe, or move and widen a subscribed one;
+//!   "applies_to": "all" | ["<project key>", …], "replace": false}`: subscribe, or move and
+//!   widen a subscribed one; with `"replace": true`, `applies_to` replaces where it applies
+//!   (narrowing to a list also turns `auto_install` off);
 //! - `POST /v1/admin/sources/refresh|remove` `{"repo": "owner/repo"}`;
 //! - `POST /v1/admin/sources/validate` `{"repo": "owner/repo[@ref][:path]"}`: read the layout
 //!   at the resolved commit and save nothing;
@@ -56,6 +58,9 @@ struct AddBody {
     #[serde(default = "auto_mode")]
     mode: Mode,
     applies_to: Value,
+    /// Replace `applies_to` instead of widening it (`axl sources add --replace`).
+    #[serde(default)]
+    replace: bool,
 }
 
 fn auto_mode() -> Mode {
@@ -318,6 +323,7 @@ async fn add(State(state): State<AppState>, Json(b): Json<AddBody>) -> Response 
         &b.repo,
         b.mode,
         applies_to,
+        b.replace,
         state.clock.now(),
     )
     .await;

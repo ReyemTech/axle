@@ -144,6 +144,18 @@ impl SqliteStore {
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
+    pub(super) async fn set_source_applies_to(
+        &self,
+        id: Uuid,
+        applies_to: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query("UPDATE sources SET applies_to=?3,auto_install=CASE WHEN ?3='\"all\"' THEN auto_install ELSE 0 END WHERE scope_id=?1 AND id=?2")
+            .bind(self.db.scope()).bind(id.to_string()).bind(applies_to.to_string())
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
     pub(super) async fn remove_source(&self, id: Uuid) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query("DELETE FROM sources WHERE scope_id=?1 AND id=?2")

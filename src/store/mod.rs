@@ -3549,6 +3549,13 @@ pub trait Store: Send + Sync {
     /// Sets a source's `auto_install`; only a workspace source (`applies_to = "all"`) takes
     /// it on. `false` when no such source, or the source is not a workspace one.
     async fn set_source_auto_install(&self, id: uuid::Uuid, on: bool) -> StoreResult<bool>;
+    /// Replaces a source's `applies_to` (no merge, unlike `put_source`), and turns
+    /// `auto_install` off unless the new value is `"all"`. `false` when no such source.
+    async fn set_source_applies_to(
+        &self,
+        id: uuid::Uuid,
+        applies_to: &serde_json::Value,
+    ) -> StoreResult<bool>;
     /// Turns `target` (a source's repo or a skill's name, by `kind`) off for `project`
     /// (`disabled`), or back on; either is idempotent.
     async fn set_source_disable(

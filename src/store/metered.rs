@@ -5398,6 +5398,17 @@ impl Store for MeteredStore {
         )
         .await
     }
+    async fn set_source_applies_to(
+        &self,
+        id: uuid::Uuid,
+        applies_to: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        self.timed(
+            "set_source_applies_to",
+            self.inner.set_source_applies_to(id, applies_to),
+        )
+        .await
+    }
     async fn set_source_disable(
         &self,
         project: uuid::Uuid,

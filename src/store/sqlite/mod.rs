@@ -3779,6 +3779,13 @@ impl Store for SqliteStore {
     async fn set_source_auto_install(&self, id: uuid::Uuid, on: bool) -> StoreResult<bool> {
         SqliteStore::set_source_auto_install(self, id, on).await
     }
+    async fn set_source_applies_to(
+        &self,
+        id: uuid::Uuid,
+        applies_to: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        SqliteStore::set_source_applies_to(self, id, applies_to).await
+    }
     async fn set_source_disable(
         &self,
         project: uuid::Uuid,

@@ -864,6 +864,7 @@ store_matrix!(re_adding_an_untrusted_source_opens_a_card, |store: Arc<
         &format!("{repo}@main"),
         axle::service::sources::Mode::Serve,
         json!("all"),
+        false,
         now(),
     )
     .await
@@ -958,6 +959,7 @@ store_matrix!(
             &format!("{repo}@main"),
             axle::service::sources::Mode::Install,
             json!("all"),
+            false,
             now(),
         )
         .await
@@ -971,6 +973,35 @@ store_matrix!(
         let card = open_card(store.open_pending_changes().await.unwrap(), repo);
         assert_eq!(card["kind"], "update");
         assert_eq!(card["reasons"], json!(["install mode is always reviewed"]));
+    }
+);
+
+store_matrix!(
+    re_adding_with_replace_narrows_where_it_applies,
+    |store: Arc<dyn Store>| async move {
+        let repo = "acme/skills";
+        let stub = moved_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        let only = json!([uuid::Uuid::now_v7().to_string()]);
+        let add = |replace| {
+            let (store, stub, only) = (store.clone(), stub.clone(), only.clone());
+            async move {
+                axle::service::sources::add(
+                    &*store,
+                    &transport(&stub),
+                    &format!("{repo}@main"),
+                    axle::service::sources::Mode::Auto,
+                    only,
+                    replace,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            }
+        };
+        assert_eq!(add(false).await.applies_to, json!("all"));
+        assert_eq!(add(true).await.applies_to, only);
+        assert_eq!(source(&*store, repo).await.applies_to, only);
     }
 );
 
@@ -995,6 +1026,7 @@ store_matrix!(
             &format!("{repo}@dev"),
             axle::service::sources::Mode::Serve,
             json!("all"),
+            false,
             now(),
         )
         .await
@@ -1040,6 +1072,7 @@ store_matrix!(
                 &format!("{repo}@dev"),
                 axle::service::sources::Mode::Serve,
                 json!("all"),
+                false,
                 now(),
             )
             .await

@@ -1016,30 +1016,38 @@ async fn save_checked(
 /// `axl sources add`: check the spec, then subscribe at the resolved commit. Adding a
 /// subscribed repo again sets its ref, path and mode and widens where it applies; it keeps its
 /// policy, audience and commit: the ref's head goes through the poll's rules like a refresh
-/// (`resave`), so it lands only with a card or as an `auto` update may.
+/// (`resave`), so it lands only with a card or as an `auto` update may. With `replace`,
+/// `applies_to` replaces where it applies instead (`--replace`), which can narrow it.
+#[allow(clippy::too_many_arguments)]
 pub async fn add(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
     spec: &str,
     mode: Mode,
     applies_to: serde_json::Value,
+    replace: bool,
     now: OffsetDateTime,
 ) -> StoreResult<(AgentSource, Checked)> {
     let checked = check(transport, spec).await?;
     if let Some(s) = find_source(store.list_sources().await?, &checked.repo) {
         let poll = s.policy != "pin";
-        return resave(
+        let (mut source, checked) = resave(
             store,
             transport,
             s,
             &checked.reference,
             &checked.path,
             mode,
-            applies_to,
+            applies_to.clone(),
             poll,
             now,
         )
-        .await;
+        .await?;
+        if replace && store.set_source_applies_to(source.id, &applies_to).await? {
+            source.auto_install &= applies_to == "all";
+            source.applies_to = applies_to;
+        }
+        return Ok((source, checked));
     }
     let source = save_checked(
         store,

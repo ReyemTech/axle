@@ -16,6 +16,8 @@ pub enum SourcesCommand {
         spec: String,
         mode: String,
         projects: Vec<String>,
+        /// Replace where a subscribed source applies instead of widening it.
+        replace: bool,
     },
     List,
     Refresh(String),
@@ -45,6 +47,7 @@ pub async fn run(
             spec,
             mode,
             projects,
+            replace,
         } => {
             // --all and --workspace write the same owner row until workspaces have members.
             let applies_to = if projects.is_empty() {
@@ -55,7 +58,7 @@ pub async fn run(
             client
                 .post(
                     "/v1/admin/sources",
-                    &json!({ "repo": spec, "mode": mode, "applies_to": applies_to }),
+                    &json!({ "repo": spec, "mode": mode, "applies_to": applies_to, "replace": replace }),
                 )
                 .await?
         }

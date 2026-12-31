@@ -4460,6 +4460,14 @@ impl Store for PausingStore {
         self.before("set_source_auto_install").await;
         self.inner.set_source_auto_install(id, on).await
     }
+    async fn set_source_applies_to(
+        &self,
+        id: uuid::Uuid,
+        applies_to: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        self.before("set_source_applies_to").await;
+        self.inner.set_source_applies_to(id, applies_to).await
+    }
     async fn set_source_disable(
         &self,
         project: uuid::Uuid,
