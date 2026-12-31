@@ -321,6 +321,7 @@ async fn push_matches_current_holder(
     }
     // The regular push report can land before the webhook is worked: the receipt counts for
     // the PR's linked task and its open follow-ups, while the pushing session holds the lease.
+    // `unpushed` (a dirty worktree) says nothing about who pushed, so it is not checked.
     let mut task_ids: Vec<TaskId> = open_rounds(marks)
         .into_iter()
         .filter_map(|round| round.task)
@@ -345,7 +346,6 @@ async fn push_matches_current_holder(
         if held_live(&task, receipt.session)
             && receipt.branch == push.branch
             && receipt.head == push.after
-            && !receipt.unpushed
         {
             return Ok(true);
         }

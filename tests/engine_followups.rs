@@ -1767,6 +1767,19 @@ store_matrix!(
 );
 
 store_matrix!(
+    holders_push_from_a_dirty_worktree_is_not_an_external_push,
+    |store| async move {
+        let f = fx(store).await;
+        f.project(&snap(HEAD)).await;
+        f.stored(&snap(HEAD)).await;
+        // The push went through; uncommitted files only mark the receipt `unpushed`.
+        f.push(HEAD2, true).await;
+        assert_eq!(f.user_push(HEAD2, f.clock.now()).await, 0);
+        assert!(!f.taken_over().await);
+    }
+);
+
+store_matrix!(
     a_receipt_for_another_head_or_without_a_live_lease_still_pauses,
     |store| async move {
         let f = fx(store).await;
