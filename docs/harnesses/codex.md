@@ -336,6 +336,12 @@ Axle's MCP server and hooks reach it; its `auth.json` and sessions are its own. 
 account through `axl codex`: the managed app-server daemon and the `cx` shell function use
 `~/.codex`. See [`axl account`](../cli.md#axl-account).
 
+To re-authenticate an existing account, run `axl account reauth codex work`. Axle stages the
+login in a private sibling directory and promotes `auth.json` only after the CLI reports
+success and the staged file exists. The credential file itself is never opened by Axle.
+Codex's current noninteractive login status output does not provide a stable account identity,
+so duplicate Codex accounts are not grouped.
+
 ## Fleet runs
 
 On a [fleet node](../fleets.md) whose `permission_profile` is `full`, `axl node` starts Codex

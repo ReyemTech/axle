@@ -561,6 +561,7 @@ Every other argument goes to `claude` unchanged. Exits with Claude Code's exit c
 ```sh
 axl account add <claude|codex> <name> [-- <login args…>]
 axl account list
+axl account reauth <claude|codex> <name> [-- <login args…>]
 axl account default <claude|codex> <name|default>
 axl account auto-switch on|off
 axl account remove <claude|codex> <name> --yes
@@ -574,6 +575,12 @@ Claude plan. Each named account is a config dir of its own,
 - **`add`** creates the dir and runs the harness's own sign-in inside it: `claude auth login
   --claudeai` or `codex login`. Arguments after `--` go to that login (`-- --device-auth` for
   Codex on a headless host). Running `add` again on an existing account signs it in again.
+- **`reauth`** signs an existing named account in through a temporary 0700 sibling directory,
+  then promotes verified file-backed credential files. A failed or unverifiable login leaves
+  the live credential files untouched. Claude on macOS is refused before login because its
+  Keychain credential is not scoped to the staging path; use `claude auth login` in that
+  account's normal config dir. Codex's current noninteractive status output has no stable
+  identity, so Codex accounts are not duplicate-matched.
 - **Shared config.** The dir links the non-credential config of the harness's normal dir, so
   what `axl install` set up there (Axle's plugin or MCP server, hooks, statusline) reaches
   every account: for Claude Code `settings.json`, `CLAUDE.md`, `skills`, `commands`,
@@ -593,7 +600,8 @@ Claude plan. Each named account is a config dir of its own,
   then deletes its dir; the links go, the shared files they point to stay.
 
 - **`list`** also shows each account's last limit reading on this machine and whether
-  auto-switch is on.
+  auto-switch is on. It warns when two Claude account names have the same stable login UUID;
+  it does not print or save the UUID. Unknown identities are left ungrouped.
 - **The name is shown in the UI.** A session's limit readings carry its account's name
   (never the credentials or the login's address), and the web UI shows it on the agent's
   row (`claude-code@mac · work`), on Autonomy's limit chips and holds, and as Usage's
