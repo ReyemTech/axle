@@ -4802,7 +4802,12 @@ async fn ready_to_merge(boosted: bool) {
             .send(boosted_post(serde_urlencoded::to_string(&stale).unwrap()))
             .await;
         assert_eq!(refused.status, StatusCode::OK, "{}", refused.body);
-        assert_eq!(refused.attrs("main#main", "id").len(), 1, "{}", refused.body);
+        assert_eq!(
+            refused.attrs("main#main", "id").len(),
+            1,
+            "{}",
+            refused.body
+        );
         assert!(refused.text().contains("changed since"), "{}", refused.body);
 
         let done = app
@@ -4822,7 +4827,12 @@ async fn ready_to_merge(boosted: bool) {
             )
             .await;
         assert_eq!(back.status, StatusCode::OK, "{}", back.body);
-        assert_eq!(back.attrs("main#main #needs-you", "id").len(), 1, "{}", back.body);
+        assert_eq!(
+            back.attrs("main#main #needs-you", "id").len(),
+            1,
+            "{}",
+            back.body
+        );
     } else {
         let done = app
             .send(
