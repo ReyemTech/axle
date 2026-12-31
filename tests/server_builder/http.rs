@@ -832,3 +832,50 @@ async fn with_forge_scopes_app_installs_bind_only_through_a_signed_state() {
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(!body.contains("no signed state"), "{body}");
 }
+
+// A delivery the server counted before shutdown is in the store once `serve` returns.
+#[tokio::test]
+async fn serve_writes_buffered_webhook_health_at_shutdown() {
+    let store = store().await;
+    let config = config_with(&[
+        ("AXL_GITHUB_WEBHOOK_SECRET", "whsec_test"),
+        (
+            "AXL_SECRET_KEY",
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+        ),
+    ]);
+    let server = ServerBuilder::new(config, store.clone()).build().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/forge/github/webhook",
+        listener.local_addr().unwrap()
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve(listener, async {
+        let _ = stopped.await;
+    }));
+    let mut status = None;
+    for _ in 0..100 {
+        if let Ok(res) = reqwest::Client::new()
+            .post(&url)
+            .header("x-github-event", "ping")
+            .body("{}")
+            .send()
+            .await
+        {
+            status = Some(res.status());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(status, Some(reqwest::StatusCode::UNAUTHORIZED));
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    let day = axle::store::webhook_day(time::OffsetDateTime::now_utc());
+    let rows = store.webhook_health("github", day).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.bad_signature).sum::<i64>(),
+        1,
+        "{rows:?}"
+    );
+}

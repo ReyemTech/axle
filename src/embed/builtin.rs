@@ -174,9 +174,7 @@ impl Job for WebhookHealthFlush {
                     crate::service::forge_webhooks::WEBHOOK_HEALTH_FLUSH_EVERY,
                 ) => false,
             };
-            if let Err(e) = s.webhook_health.flush(&*s.store).await {
-                eprintln!("axl: webhook health: {e}");
-            }
+            s.flush_webhook_health().await;
             if stopping {
                 return Ok(());
             }

@@ -182,10 +182,7 @@ impl Server {
         // Requests still draining after the flush job's last write counted their deliveries
         // into the buffers: write those once more, now that the requests have finished.
         for scope in self.context().scopes() {
-            let s = &scope.state;
-            if let Err(e) = s.webhook_health.flush(&*s.store).await {
-                eprintln!("axl: webhook health: {e}");
-            }
+            scope.state.flush_webhook_health().await;
         }
         result
     }
