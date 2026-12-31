@@ -34,7 +34,14 @@ only you can, from the web UI.
 
 On the [Projects page](web-ui.md#projects), open **Delivery** on the project's row,
 tick the stages you want and press **Save stages**. Turning a stage on applies to tasks
-completed from then on; done tasks are not reopened.
+completed from then on; done tasks are not reopened, with one exception: a task an agent
+completed while the project had no stages, whose linked PR is still open, is picked up. On
+its next tick, once a GitHub read shows the PR open, the delivery engine moves it to
+`delivering` at In PR, once, with a `pr_linked` event marked `resumed`. A task you marked
+done, one whose PR already merged, and one completed while In PR was already on (it reached
+its last stage then) stay done. A completion with stages on now records `delivery_on` on its `done`
+event; one recorded before that cannot tell an In PR-only project from one without stages,
+so it is treated as done while delivery was off.
 
 ## Link a task to its pull request
 
@@ -72,7 +79,8 @@ before its project had stages, is recovered by the delivery engine: when a GitHu
 same engine tick shows its late-linked PR still open, the task moves to `delivering` the same
 way, once, with a `pr_linked` event marked `resumed`. A late-linked PR closed without merging is no longer
 followed. The late links alone decide: a PR linked before the task was done (still open when
-it was marked done, say) is not followed and does not hold them back. A task holds a stack of
+it was marked done, say) is not followed and does not hold them back, unless the task was
+completed while its project had no stages ([Turn stages on](#turn-stages-on)). A task holds a stack of
 PRs: each PR reported is added to it, never replacing
 the others, until the task is merged. The stack is ordered by base branches (a PR whose base
 is another PR's head branch follows it), then by when each PR was linked; a closed, unmerged
@@ -332,7 +340,7 @@ its stacked children alone: their restack notes still go to each child's own tas
 
 | Project stages | Task has a linked PR | Result |
 |---|---|---|
-| none enabled | any | `done`, as always |
+| none enabled | any | `done`, as always; turning stages on later picks up its open PR ([Turn stages on](#turn-stages-on)) |
 | some enabled | no | `done` (the task skips the stages) |
 | some enabled | yes | `delivering`, at the furthest stage already reached, at least In PR |
 

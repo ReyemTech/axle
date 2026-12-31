@@ -4541,6 +4541,130 @@ store_matrix!(resume_late_links_moves_old_late_link_once, |store: Arc<
     assert_eq!(merged.task.status, TaskStatus::Done);
 });
 
+// A task completed while its project had no stages, whose PR was linked before it was done
+// and is still open, moves into delivering once stages are turned on; a second pass is a
+// no-op.
+store_matrix!(
+    resume_moves_task_done_before_stages_enabled,
+    |store: Arc<dyn Store>| async move {
+        use DeliveryStage::*;
+        let fx = Fx::new(store.clone()).await;
+        let task = fx.claimed("done while delivery was off", None).await;
+        fx.link(task.id, 7).await;
+        let (done, target) = fx.complete(task.id, T2).await;
+        assert_eq!(done.status, TaskStatus::Done);
+        assert_eq!(target, CompletionTarget::Done);
+        fx.stages(&[InPr, Merged]).await;
+        assert_eq!(
+            fx.get(task.id).await.status,
+            TaskStatus::Done,
+            "saving stages alone does not move it"
+        );
+        observed(&*store, 7, "open", T3).await;
+
+        let moved = store.resume_late_links("github.com", T3, T3).await.unwrap();
+        assert_eq!(
+            moved.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![task.id]
+        );
+        let now = fx.get(task.id).await;
+        assert_eq!(now.status, TaskStatus::Delivering);
+        assert_eq!(now.done_at, None);
+        assert_eq!(now.delivery_stage, Some(InPr));
+        assert!(
+            store
+                .delivery_in_flight()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.task.id == task.id && f.pr.number == Some(7))
+        );
+        let events = store.task_events(task.id).await.unwrap();
+        assert_eq!(resumed_events(&events), 1);
+
+        assert!(
+            store
+                .resume_late_links("github.com", T3, T3)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let events = store.task_events(task.id).await.unwrap();
+        assert_eq!(resumed_events(&events), 1, "a second pass is a no-op");
+        assert_eq!(fx.get(task.id).await.status, TaskStatus::Delivering);
+    }
+);
+
+// A task the human marked done with its PR still open stays done, and so does a task done
+// while delivery was off whose PR the snapshot shows merged.
+store_matrix!(resume_skips_marked_done_and_merged, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store.clone()).await;
+    let merged = fx.claimed("merged while delivery was off", None).await;
+    fx.link(merged.id, 8).await;
+    fx.complete(merged.id, T2).await;
+    fx.stages(&[InPr, Merged]).await;
+    let marked = fx.delivering("marked done", None, 9).await;
+    assert_eq!(fx.deliver(marked.id, T2).await.status, TaskStatus::Done);
+    observed(&*store, 8, "merged", T3).await;
+    observed(&*store, 9, "open", T3).await;
+
+    assert!(
+        store
+            .resume_late_links("github.com", T3, T3)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for id in [merged.id, marked.id] {
+        assert_eq!(fx.get(id).await.status, TaskStatus::Done);
+        let events = store.task_events(id).await.unwrap();
+        assert_eq!(resumed_events(&events), 0);
+    }
+});
+
+// A task completed in an In PR-only project (delivery on, the PR at the last stage) stays done
+// when Merged is turned on, and so does one the human marked done while delivery was off.
+store_matrix!(resume_skips_done_with_delivery_on, |store: Arc<
+    dyn Store,
+>| async move {
+    use DeliveryStage::*;
+    let fx = Fx::new(store.clone()).await;
+    let human = fx.claimed("marked done while delivery was off", None).await;
+    // Linked at T0, the service clock's time, so not after the human's done.
+    store
+        .link_pr(&LinkPrRequest {
+            now: T0,
+            ..fx.link_req(human.id, 10)
+        })
+        .await
+        .unwrap();
+    fx.svc
+        .mark_done_by_human(human.id, None, axle::service::tasks::DoneScope::Only)
+        .await
+        .unwrap();
+    fx.stages(&[InPr]).await;
+    let in_pr = fx.claimed("done at In PR", None).await;
+    fx.link(in_pr.id, 11).await;
+    let (done, target) = fx.complete(in_pr.id, T2).await;
+    assert_eq!(done.status, TaskStatus::Done);
+    assert_eq!(target, CompletionTarget::Done);
+    fx.stages(&[InPr, Merged]).await;
+    observed(&*store, 10, "open", T3).await;
+    observed(&*store, 11, "open", T3).await;
+
+    let moved = store.resume_late_links("github.com", T3, T3).await.unwrap();
+    assert_eq!(
+        moved.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+        Vec::<&str>::new()
+    );
+    for id in [human.id, in_pr.id] {
+        assert_eq!(fx.get(id).await.status, TaskStatus::Done);
+    }
+});
+
 // A late link whose PR merged or closed stays as it is.
 store_matrix_raw!(
     resume_late_links_skips_ended_prs,
@@ -4580,20 +4704,14 @@ store_matrix_raw!(
     }
 );
 
-// Normal delivery, a PR linked before completion, and a done task without a PR are not
-// late links: nothing moves.
+// Normal delivery and a done task without a PR are not late links: nothing moves. (A PR
+// linked before a completion made while delivery was off is picked up:
+// `resume_moves_task_done_before_stages_enabled`.)
 store_matrix!(resume_late_links_leaves_other_done_tasks, |store: Arc<
     dyn Store,
 >| async move {
     use DeliveryStage::*;
     let fx = Fx::new(store.clone()).await;
-    // Linked at T1 while claimed, done at T2, its PR still open.
-    let early = fx.claimed("linked before done", None).await;
-    assert!(matches!(
-        fx.link(early.id, 11).await,
-        LinkOutcome::Linked { .. }
-    ));
-    fx.complete(early.id, T2).await;
     // Done by hand without any PR.
     let bare = fx.claimed("no PR", None).await;
     fx.complete(bare.id, T0).await;
@@ -4613,9 +4731,7 @@ store_matrix!(resume_late_links_leaves_other_done_tasks, |store: Arc<
             .delivered
     );
 
-    for n in [11, 12] {
-        observed(&*store, n, "open", T3).await;
-    }
+    observed(&*store, 12, "open", T3).await;
     assert!(
         store
             .resume_late_links("github.com", T3, T3)
@@ -4623,7 +4739,7 @@ store_matrix!(resume_late_links_leaves_other_done_tasks, |store: Arc<
             .unwrap()
             .is_empty()
     );
-    for id in [early.id, bare.id, delivered.id] {
+    for id in [bare.id, delivered.id] {
         assert_eq!(fx.get(id).await.status, TaskStatus::Done);
     }
 });

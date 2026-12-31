@@ -351,11 +351,22 @@ pub(crate) fn pr_linked_event(
     }
 }
 
-/// The `pr_linked` event of a late link `resume_late_links` moved into `delivering`: a link
-/// made while the task was done, before links started delivery themselves.
-pub(crate) fn late_link_resumed_event(task: TaskId, url: &str, at: OffsetDateTime) -> TaskEvent {
+/// The `pr_linked` event of a link `resume_late_links` moved into `delivering`: a late link
+/// (`late`: made while the task was done, before links started delivery themselves), or an
+/// open PR of a task completed while delivery was off.
+pub(crate) fn late_link_resumed_event(
+    task: TaskId,
+    url: &str,
+    late: bool,
+    at: OffsetDateTime,
+) -> TaskEvent {
+    let note = if late {
+        "Delivery resumed: this PR was linked after the task was done"
+    } else {
+        "Delivery resumed: the task was done while delivery was off and this PR is still open"
+    };
     TaskEvent {
-        note: Some("Delivery resumed: this PR was linked after the task was done".into()),
+        note: Some(note.into()),
         payload: Some(serde_json::json!({ "url": url, "resumed": true })),
         ..pr_linked_event(task, url, Actor::Human, at)
     }
@@ -385,17 +396,27 @@ pub(crate) fn same_pr(existing: &TaskPr, new: &NewTaskPr) -> bool {
         || (new.number.is_some() && existing.repo == new.repo && existing.number == new.number)
 }
 
-/// The completion's `done` event; completing into `delivering` adds `"delivering"` to it.
-pub(crate) fn completion_event(event: &TaskEvent, target: CompletionTarget) -> TaskEvent {
+/// The completion's `done` event; completing into `delivering` adds `"delivering"` to it, and
+/// completing straight to `done` in a project with stages adds `"delivery_on": true`, so
+/// `resume_late_links` leaves the task alone once more stages are turned on. A completion
+/// without stages is written as before.
+pub(crate) fn completion_event(
+    event: &TaskEvent,
+    target: CompletionTarget,
+    stages: &[DeliveryStage],
+) -> TaskEvent {
+    let (key, value): (&str, serde_json::Value) = match target {
+        CompletionTarget::Delivering(stage) => ("delivering", stage.as_str().into()),
+        CompletionTarget::Done if !stages.is_empty() => ("delivery_on", true.into()),
+        CompletionTarget::Done => return event.clone(),
+    };
     let mut event = event.clone();
-    if let CompletionTarget::Delivering(stage) = target {
-        let mut payload = match event.payload.take() {
-            Some(serde_json::Value::Object(map)) => map,
-            _ => serde_json::Map::new(),
-        };
-        payload.insert("delivering".into(), stage.as_str().into());
-        event.payload = Some(payload.into());
-    }
+    let mut payload = match event.payload.take() {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    payload.insert(key.into(), value);
+    event.payload = Some(payload.into());
     event
 }
 

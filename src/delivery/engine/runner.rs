@@ -384,14 +384,15 @@ impl Engine {
         report.finished = finished;
         report.failed = failed;
         // A done task whose PR was linked late, before links started delivery themselves,
-        // goes back to delivering, so this pass's rules act on its PR. Only on a snapshot
+        // or that was completed while delivery was off and whose PR is still open, goes
+        // back to delivering, so this pass's rules act on its PR. Only on a snapshot
         // this tick took (since `now`): an older one may miss a merge or close.
         // Boxed: the leader loop's stack is tight.
         match Box::pin(self.delivery.resume_late_links(now)).await {
             Ok(moved) => {
                 for t in moved {
                     (self.log)(format!(
-                        "engine: delivery resumed for {}: a PR linked after it was done",
+                        "engine: delivery resumed for {}: an open PR linked late or while delivery was off",
                         t.id
                     ));
                 }
