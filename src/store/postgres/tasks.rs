@@ -133,11 +133,26 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let url: String = r.try_get("canonical_url")?;
         let metadata: serde_json::Value = r.try_get("metadata_json")?;
         let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "reason": reason.clone(), "metadata": metadata});
-        sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,$5,$6,0,$7,$8) ON CONFLICT (scope_id,effect_key) DO NOTHING")
-            .bind(Uuid::new_v4()).bind(&host).bind(&external_id)
-            .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
+        let (id, effect_key) = (
+            Uuid::new_v4(),
+            format!("task:{}:{key}:{host}:{external_id}", task.id),
+        );
+        let n = sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,available_at,created_at) VALUES ($1,'github',$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (scope_id,effect_key) DO NOTHING")
+            .bind(id).bind(&host).bind(&external_id)
+            .bind(&effect_key)
             .bind(kind).bind(payload).bind(now).bind(now)
-            .execute(&mut *tx).await?;
+            .execute(&mut *tx).await?.rows_affected();
+        if n == 1 {
+            super::task_sources::enqueue_task_source_queue(
+                &mut *tx,
+                id,
+                kind,
+                &effect_key,
+                now,
+                now,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -800,10 +815,22 @@ impl PostgresStore {
             }
             if r.source == "github" {
                 let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": r.canonical_url, "metadata": serde_json::from_str::<serde_json::Value>(&r.metadata_json).unwrap_or_default()});
-                sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'comment_accepted',$5,0,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")
-                    .bind(Uuid::new_v4()).bind(&r.host).bind(&r.external_id)
-                    .bind(format!("task:{}:accepted", task.id)).bind(payload).bind(r.created_at)
-                    .execute(&mut *tx).await?;
+                let (id, effect_key) = (Uuid::new_v4(), format!("task:{}:accepted", task.id));
+                let n = sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'comment_accepted',$5,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")
+                    .bind(id).bind(&r.host).bind(&r.external_id)
+                    .bind(&effect_key).bind(payload).bind(r.created_at)
+                    .execute(&mut *tx).await?.rows_affected();
+                if n == 1 {
+                    super::task_sources::enqueue_task_source_queue(
+                        &mut tx,
+                        id,
+                        "comment_accepted",
+                        &effect_key,
+                        r.created_at,
+                        r.created_at,
+                    )
+                    .await?;
+                }
             }
         }
         tx.commit().await?;

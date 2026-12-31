@@ -1537,3 +1537,146 @@ store_matrix!(
         );
     }
 );
+
+/// A linked task with one queued task-source effect (`effect-legacy`), for the queue-fence
+/// tests below.
+async fn one_queued_effect(store: &Arc<dyn Store>) -> uuid::Uuid {
+    let (project_id, task_id) = linked_task(store).await;
+    assert!(
+        store
+            .insert_external_ref(&ExternalRef {
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "effect-legacy".into(),
+                task_id,
+                project_id,
+                canonical_url: "https://github.com/owner/repo/issues/9".into(),
+                metadata_json: "{}".into(),
+                created_at: NOW,
+                updated_at: NOW,
+            })
+            .await
+            .unwrap()
+    );
+    let id = uuid::Uuid::now_v7();
+    assert!(
+        store
+            .enqueue_task_source_effect(&NewTaskSourceEffect {
+                id,
+                source: "github".into(),
+                host: "github.com".into(),
+                external_id: "effect-legacy".into(),
+                effect_key: "legacy:task".into(),
+                kind: "comment".into(),
+                payload_json: "{}".into(),
+                available_at: NOW,
+                created_at: NOW,
+            })
+            .await
+            .unwrap()
+    );
+    id
+}
+
+// The legacy `task_source_effects` lease columns are a mirror older pods write: a claim and
+// its completion follow the effects queue whatever they hold.
+store_matrix_raw!(
+    task_source_legacy_columns_are_not_fences,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let id = one_queued_effect(&store).await;
+        let stale = format!(
+            "UPDATE task_source_effects SET attempts = 99, claimed_at = '2099-01-01T00:00:00Z', \
+             lease_until = '2099-01-01T00:00:00Z', available_at = '2099-01-01T00:00:00Z' \
+             WHERE id = '{id}'"
+        );
+        raw.execute(&stale).await;
+        let claim = |now| TaskSourceEffectClaim {
+            now,
+            lease: Duration::minutes(1),
+            limit: 10,
+        };
+        let claimed = store.claim_task_source_effects(claim(NOW)).await.unwrap();
+        assert_eq!(
+            claimed.len(),
+            1,
+            "the queue says due; the mirror is ignored"
+        );
+        let effect = &claimed[0];
+        assert_eq!((effect.id, effect.attempts), (id, 1));
+        assert_eq!(effect.lease_until, Some(NOW + Duration::minutes(1)));
+        // The mirror now says unleased and lapsed: the queue's live lease still holds.
+        raw.execute(&format!(
+            "UPDATE task_source_effects SET attempts = 0, claimed_at = NULL, \
+             lease_until = '2000-01-01T00:00:00Z' WHERE id = '{id}'"
+        ))
+        .await;
+        assert!(
+            store
+                .claim_task_source_effects(claim(NOW + Duration::seconds(30)))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let at = NOW + Duration::seconds(30);
+        assert!(
+            !store
+                .complete_task_source_effect(id, 1, uuid::Uuid::now_v7(), at)
+                .await
+                .unwrap(),
+            "a stale token is refused"
+        );
+        assert!(
+            !store
+                .complete_task_source_effect(id, 2, effect.lease_token, at)
+                .await
+                .unwrap(),
+            "another attempt is refused"
+        );
+        assert!(
+            store
+                .complete_task_source_effect(id, 1, effect.lease_token, at)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .complete_task_source_effect(id, 1, effect.lease_token, at)
+                .await
+                .unwrap(),
+            "it settles once"
+        );
+    }
+);
+
+// Without the legacy mirror trigger (dropped by the contract step), every task-source
+// effect insert still schedules its effect.
+store_matrix_raw!(
+    task_source_explicit_enqueue_without_trigger,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let drop = if raw.is_sqlite() {
+            "DROP TRIGGER task_source_effects_queue_insert"
+        } else {
+            "DROP TRIGGER task_source_effects_queue_insert ON task_source_effects"
+        };
+        raw.execute_raw(drop).await.unwrap();
+        let id = one_queued_effect(&store).await;
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM effects_queue WHERE id = '{id}' \
+                 AND kind = 'task_source.comment' AND state = 'pending'"
+            ))
+            .await,
+            1
+        );
+        let claimed = store
+            .claim_task_source_effects(TaskSourceEffectClaim {
+                now: NOW,
+                lease: Duration::minutes(1),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, id);
+    }
+);

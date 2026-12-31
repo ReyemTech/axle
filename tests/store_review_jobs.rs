@@ -967,3 +967,109 @@ store_matrix!(
         );
     }
 );
+
+// The legacy `review_jobs` lease columns are a mirror older pods write: a claim, a renewal,
+// a receipt and a finish follow the effects queue whatever they hold.
+store_matrix_raw!(
+    review_job_legacy_columns_are_not_fences,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let env = Env::new(store.clone());
+        let author = env.session("laptop", "claude-code", None).await;
+        let task = env.claimed(&author).await;
+        let queued = env.enqueue(&task, 7, "legacy", T0).await;
+        let stale = Uuid::now_v7();
+        raw.execute(&format!(
+            "UPDATE review_jobs SET lease_token = '{stale}', lease_until = '2099-01-01T00:00:00Z', \
+             attempts = 50 WHERE id = '{}'",
+            queued.id
+        ))
+        .await;
+        let w = worker(&*store).await;
+        let got = store.claim_review_job(w, T0, LEASE).await.unwrap().unwrap();
+        assert_eq!((got.id, got.attempts), (queued.id, 1));
+        assert_eq!(got.lease_until, Some(T0 + LEASE));
+        let token = got.lease_token.unwrap();
+        assert_ne!(token, stale);
+        // The mirror now names the stale token and a lapsed lease: neither moves the job.
+        raw.execute(&format!(
+            "UPDATE review_jobs SET lease_token = '{stale}', lease_until = '2000-01-01T00:00:00Z' \
+             WHERE id = '{}'",
+            queued.id
+        ))
+        .await;
+        let t1 = T0 + Duration::minutes(1);
+        assert!(
+            store
+                .claim_review_job(w, t1, LEASE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .renew_review_job(queued.id, stale, t1, LEASE)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .insert_review_receipt(&receipt(&got, stale, "[]", t1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !store
+                .finish_review_job(queued.id, stale, ReviewJobEnd::Done, t1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_review_job(queued.id, token, ReviewJobEnd::Done, t1)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .finish_review_job(queued.id, token, ReviewJobEnd::Done, t1)
+                .await
+                .unwrap(),
+            "it settles once"
+        );
+        assert_eq!(
+            store.review_job(queued.id).await.unwrap().unwrap().state,
+            ReviewJobState::Done
+        );
+    }
+);
+
+// Without the legacy mirror trigger (dropped by the contract step), a queued review job
+// still schedules its effect.
+store_matrix_raw!(
+    review_job_explicit_enqueue_without_trigger,
+    |store: Arc<dyn Store>, raw: common::RawDb| async move {
+        let drop = if raw.is_sqlite() {
+            "DROP TRIGGER review_jobs_effect_insert"
+        } else {
+            "DROP TRIGGER review_jobs_effect_insert ON review_jobs"
+        };
+        raw.execute_raw(drop).await.unwrap();
+        let env = Env::new(store.clone());
+        let author = env.session("laptop", "claude-code", None).await;
+        let task = env.claimed(&author).await;
+        let queued = env.enqueue(&task, 7, "no-trigger", T0).await;
+        assert_eq!(
+            raw.count(&format!(
+                "SELECT COUNT(*) FROM effects_queue WHERE id = '{}' AND kind = 'review_job' \
+                 AND state = 'pending'",
+                queued.id
+            ))
+            .await,
+            1
+        );
+        let w = worker(&*store).await;
+        let got = store.claim_review_job(w, T0, LEASE).await.unwrap().unwrap();
+        assert_eq!(got.id, queued.id);
+    }
+);

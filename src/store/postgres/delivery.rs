@@ -653,10 +653,28 @@ impl PostgresStore {
                 continue;
             }
             let payload = serde_json::json!({"repository":repo,"issue_number":issue,"issue_url":url,"pr_repository":req.pr.repo,"pr_number":number});
-            sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'update_pr_related',$5,0,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")
-                .bind(Uuid::new_v4()).bind(host).bind(external_id)
-                .bind(format!("task:{}:pr:{}:{}:related:{}",req.task,req.pr.repo,number,issue)).bind(payload).bind(req.now)
-                .execute(&mut **tx).await?;
+            let (id, effect_key) = (
+                Uuid::new_v4(),
+                format!(
+                    "task:{}:pr:{}:{}:related:{}",
+                    req.task, req.pr.repo, number, issue
+                ),
+            );
+            let n = sqlx::query("INSERT INTO task_source_effects (id,source,host,external_id,effect_key,kind,payload_json,available_at,created_at) VALUES ($1,'github',$2,$3,$4,'update_pr_related',$5,$6,$6) ON CONFLICT (scope_id,effect_key) DO NOTHING")
+                .bind(id).bind(host).bind(external_id)
+                .bind(&effect_key).bind(payload).bind(req.now)
+                .execute(&mut **tx).await?.rows_affected();
+            if n == 1 {
+                super::task_sources::enqueue_task_source_queue(
+                    tx,
+                    id,
+                    "update_pr_related",
+                    &effect_key,
+                    req.now,
+                    req.now,
+                )
+                .await?;
+            }
         }
         Ok(())
     }

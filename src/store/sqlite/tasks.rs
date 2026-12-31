@@ -158,11 +158,28 @@ pub(super) async fn enqueue_source_lifecycle_in(
         let url: String = r.try_get("canonical_url")?;
         let metadata: String = r.try_get("metadata_json")?;
         let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": url, "reason": reason.clone(), "metadata": serde_json::from_str::<serde_json::Value>(&metadata).unwrap_or_default()}).to_string();
-        sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,?6,?7,0,?8,?8)")
-            .bind(in_scope).bind(uuid::Uuid::new_v4().to_string()).bind(&host).bind(&external_id)
-            .bind(format!("task:{}:{key}:{host}:{external_id}", task.id))
-            .bind(kind).bind(payload).bind(ts::enc(now))
-            .execute(&mut *tx).await?;
+        let (id, effect_key, at) = (
+            uuid::Uuid::new_v4().to_string(),
+            format!("task:{}:{key}:{host}:{external_id}", task.id),
+            ts::enc(now),
+        );
+        let n = sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,?6,?7,?8,?8)")
+            .bind(in_scope).bind(&id).bind(&host).bind(&external_id)
+            .bind(&effect_key)
+            .bind(kind).bind(payload).bind(&at)
+            .execute(&mut *tx).await?.rows_affected();
+        if n == 1 {
+            super::task_sources::enqueue_task_source_queue(
+                &mut *tx,
+                in_scope,
+                &id,
+                kind,
+                &effect_key,
+                &at,
+                &at,
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -976,10 +993,27 @@ impl SqliteStore {
             }
             if r.source == "github" {
                 let payload = serde_json::json!({"task_id": task.id, "task_title": task.title, "url": r.canonical_url, "metadata": serde_json::from_str::<serde_json::Value>(&r.metadata_json).unwrap_or_default()}).to_string();
-                sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,attempts,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,'comment_accepted',?6,0,?7,?7)")
-                    .bind(in_scope).bind(uuid::Uuid::new_v4().to_string()).bind(&r.host).bind(&r.external_id)
-                    .bind(format!("task:{}:accepted", task.id)).bind(payload).bind(ts::enc(event.at))
-                    .execute(&mut *tx).await?;
+                let (id, effect_key, at) = (
+                    uuid::Uuid::new_v4().to_string(),
+                    format!("task:{}:accepted", task.id),
+                    ts::enc(event.at),
+                );
+                let n = sqlx::query("INSERT OR IGNORE INTO task_source_effects (scope_id,id,source,host,external_id,effect_key,kind,payload_json,available_at,created_at) VALUES (?1,?2,'github',?3,?4,?5,'comment_accepted',?6,?7,?7)")
+                    .bind(in_scope).bind(&id).bind(&r.host).bind(&r.external_id)
+                    .bind(&effect_key).bind(payload).bind(&at)
+                    .execute(&mut *tx).await?.rows_affected();
+                if n == 1 {
+                    super::task_sources::enqueue_task_source_queue(
+                        &mut tx,
+                        in_scope,
+                        &id,
+                        "comment_accepted",
+                        &effect_key,
+                        &at,
+                        &at,
+                    )
+                    .await?;
+                }
             }
         }
         tx.commit().await?;

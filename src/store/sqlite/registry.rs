@@ -4,6 +4,16 @@ use crate::store::*;
 use sqlx::Row;
 use uuid::Uuid;
 
+// A sink's failures, retry time and lease are the effects queue's: a claim counts one
+// attempt ahead of the failures it carries, and a dead sink keeps the attempts it died with.
+macro_rules! sink_queue_cols {
+    () => {
+        "COALESCE(CASE WHEN q.state='leased' THEN MAX(q.attempts-1,0) ELSE q.attempts END,0) AS failures,\
+         CASE WHEN q.state IN ('pending','leased') AND q.attempts>CASE WHEN q.state='leased' THEN 1 ELSE 0 END THEN q.next_attempt_at END AS next_attempt_at,\
+         q.lease_token,q.lease_until"
+    };
+}
+
 impl SqliteStore {
     pub(super) async fn set_source_disable(
         &self,
@@ -218,10 +228,10 @@ impl SqliteStore {
                     .bind(self.db.scope()).bind(PROJECT_CONFIG_SYNC).bind(p.to_string()).bind(token)
                     .fetch_optional(&mut *tx).await?,
                 None => sqlx::query_scalar(
-                    "SELECT 1 FROM config_bindings WHERE scope_id = ?1 AND sync_lease = ?2",
+                    "SELECT 1 FROM config_bindings b JOIN effects_queue q ON q.scope_id = ?1 AND q.scope_id = b.scope_id AND q.kind = 'config_sync' AND q.effect_key = 'binding' WHERE b.scope_id = ?1 AND q.state = 'leased' AND q.lease_token = ?2",
                 )
                 .bind(self.db.scope())
-                .bind(token)
+                .bind(crate::store::config_sync_lease_token(token).to_string())
                 .fetch_optional(&mut *tx)
                 .await?,
             };
@@ -821,7 +831,7 @@ impl SqliteStore {
     ) -> StoreResult<ConfigBinding> {
         let mut tx = self.db.write().await?;
         // Another repo or branch starts afresh; the same one keeps its sync state.
-        let row = sqlx::query("INSERT INTO config_bindings(scope_id,repo_id,repo,branch,trust_merges,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(scope_id) DO UPDATE SET pending_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.pending_commit END,synced_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_commit END,last_error=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.last_error END,synced_at=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_at END,repo_id=excluded.repo_id,repo=excluded.repo,branch=excluded.branch,trust_merges=excluded.trust_merges,updated_at=excluded.updated_at,sync_lease=NULL,sync_lease_until=NULL RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease")
+        let row = sqlx::query("INSERT INTO config_bindings(scope_id,repo_id,repo,branch,trust_merges,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6) ON CONFLICT(scope_id) DO UPDATE SET pending_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.pending_commit END,synced_commit=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_commit END,last_error=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.last_error END,synced_at=CASE WHEN config_bindings.repo_id <> excluded.repo_id OR config_bindings.branch <> excluded.branch THEN NULL ELSE config_bindings.synced_at END,repo_id=excluded.repo_id,repo=excluded.repo,branch=excluded.branch,trust_merges=excluded.trust_merges,updated_at=excluded.updated_at RETURNING repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,NULL AS sync_lease")
             .bind(self.db.scope()).bind(x.repo_id).bind(&x.repo).bind(&x.branch).bind(x.trust_merges).bind(ts::enc(x.now))
             .fetch_one(&mut *tx).await?;
         sqlx::query("INSERT INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) VALUES(?1,?2,'config_sync','binding','config_binding',10,?3,?3,?3) ON CONFLICT(scope_id,kind,effect_key) DO UPDATE SET state='pending',attempts=0,next_attempt_at=excluded.next_attempt_at,lease_token=NULL,lease_until=NULL,last_error_class=NULL,updated_at=excluded.updated_at")
@@ -831,7 +841,7 @@ impl SqliteStore {
         binding_of(&row)
     }
     pub(super) async fn get_config_binding(&self) -> StoreResult<Option<ConfigBinding>> {
-        sqlx::query("SELECT repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease FROM config_bindings WHERE scope_id = ?1")
+        sqlx::query("SELECT repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,NULL AS sync_lease FROM config_bindings WHERE scope_id = ?1")
         .bind(self.db.scope())
         .fetch_optional(&mut *self.db.read().await?)
         .await?
@@ -864,24 +874,16 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<Option<ConfigBinding>> {
         let mut tx = self.db.write().await?;
-        let qtoken = uuid::Uuid::new_v4().to_string();
-        sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?2,updated_at=?2 WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state='done' AND EXISTS (SELECT 1 FROM config_bindings b WHERE b.scope_id=?1 AND (b.sync_lease_until IS NULL OR b.sync_lease_until<=?2))")
+        sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?2,updated_at=?2 WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state='done' AND EXISTS (SELECT 1 FROM config_bindings b WHERE b.scope_id=?1)")
             .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
         sqlx::query("UPDATE effects_queue SET state='dead',lease_token=NULL,lease_until=NULL,updated_at=?2 WHERE scope_id=?1 AND kind='config_sync' AND state='leased' AND lease_until<=?2 AND attempts>=max_attempts")
             .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
-        sqlx::query("UPDATE config_bindings SET sync_lease=NULL,sync_lease_until=NULL WHERE scope_id=?1 AND sync_lease_until<=?2 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state='dead')")
-            .bind(self.db.scope()).bind(ts::enc(now)).execute(&mut *tx).await?;
-        let row = sqlx::query("UPDATE config_bindings SET sync_lease=?4,sync_lease_until=?2 WHERE scope_id = ?1 AND (sync_lease_until IS NULL OR sync_lease_until <= ?3) AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=config_bindings.scope_id AND q.kind='config_sync' AND q.effect_key='binding' AND q.state IN ('pending','leased') AND q.next_attempt_at<=?3 AND (q.lease_until IS NULL OR q.lease_until<=?3) AND q.attempts<q.max_attempts)")
-            .bind(self.db.scope()).bind(ts::enc(until)).bind(ts::enc(now)).bind(token)
-            .execute(&mut *tx).await?;
-        let row = if row.rows_affected() > 0 {
-            let claimed = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?2,lease_until=?3,updated_at=?4 WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND (lease_until IS NULL OR lease_until<=?4) AND attempts<max_attempts")
-                .bind(self.db.scope()).bind(qtoken).bind(ts::enc(until)).bind(ts::enc(now)).execute(&mut *tx).await?;
-            if claimed.rows_affected() == 0 {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-            sqlx::query("SELECT repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,sync_lease FROM config_bindings WHERE scope_id=?1 AND sync_lease=?2")
+        // The queue row is the lease: its token is derived from the caller's.
+        let claimed = sqlx::query("UPDATE effects_queue SET state='leased',attempts=attempts+1,lease_token=?2,lease_until=?3,updated_at=?4 WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state IN ('pending','leased') AND next_attempt_at<=?4 AND (lease_until IS NULL OR lease_until<=?4) AND attempts<max_attempts AND EXISTS (SELECT 1 FROM config_bindings b WHERE b.scope_id=?1)")
+            .bind(self.db.scope()).bind(crate::store::config_sync_lease_token(token).to_string()).bind(ts::enc(until)).bind(ts::enc(now))
+            .execute(&mut *tx).await?.rows_affected();
+        let row = if claimed > 0 {
+            sqlx::query("SELECT repo_id,repo,branch,trust_merges,pending_commit,synced_commit,last_error,synced_at,created_at,updated_at,?2 AS sync_lease FROM config_bindings WHERE scope_id=?1")
                 .bind(self.db.scope()).bind(token).fetch_optional(&mut *tx).await?
         } else {
             None
@@ -898,45 +900,47 @@ impl SqliteStore {
         now: time::OffsetDateTime,
     ) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
-        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?3 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?4,synced_commit),last_error=?5,synced_at=CASE WHEN ?4 IS NULL THEN synced_at ELSE ?6 END,sync_lease=NULL,sync_lease_until=NULL WHERE scope_id = ?1 AND sync_lease = ?2")
-            .bind(self.db.scope()).bind(token).bind(seen).bind(synced).bind(error).bind(ts::enc(now))
+        let queue = sqlx::query("SELECT id,attempts,max_attempts FROM effects_queue WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state='leased' AND lease_token=?2")
+            .bind(self.db.scope()).bind(crate::store::config_sync_lease_token(token).to_string()).fetch_optional(&mut *tx).await?;
+        let Some(queue) = queue else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let n = sqlx::query("UPDATE config_bindings SET pending_commit=CASE WHEN pending_commit IS ?2 THEN NULL ELSE pending_commit END,synced_commit=COALESCE(?3,synced_commit),last_error=?4,synced_at=CASE WHEN ?3 IS NULL THEN synced_at ELSE ?5 END WHERE scope_id = ?1")
+            .bind(self.db.scope()).bind(seen).bind(synced).bind(error).bind(ts::enc(now))
             .execute(&mut *tx).await?.rows_affected();
-        if n > 0 {
-            let queue = sqlx::query("SELECT id,attempts,max_attempts FROM effects_queue WHERE scope_id=?1 AND kind='config_sync' AND effect_key='binding' AND state='leased'")
-                .bind(self.db.scope()).fetch_optional(&mut *tx).await?;
-            if let Some(queue) = queue {
-                let id: String = queue.try_get("id")?;
-                let attempts: i64 = queue.try_get("attempts")?;
-                let max_attempts: i64 = queue.try_get("max_attempts")?;
-                let latest: Option<String> = sqlx::query_scalar(
-                    "SELECT pending_commit FROM config_bindings WHERE scope_id=?1",
-                )
+        if n == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let id: String = queue.try_get("id")?;
+        let attempts: i64 = queue.try_get("attempts")?;
+        let max_attempts: i64 = queue.try_get("max_attempts")?;
+        let latest: Option<String> =
+            sqlx::query_scalar("SELECT pending_commit FROM config_bindings WHERE scope_id=?1")
                 .bind(self.db.scope())
                 .fetch_one(&mut *tx)
                 .await?;
-                let newer_push = latest.is_some() && latest.as_deref() != seen;
-                let dead = error.is_some() && attempts >= max_attempts && !newer_push;
-                let next = if newer_push || error.is_none() || dead {
-                    now
-                } else {
-                    now + crate::service::effects::EffectsService::backoff(attempts)
-                };
-                let state = if dead {
-                    "dead"
-                } else if error.is_some() || newer_push {
-                    "pending"
-                } else {
-                    "done"
-                };
-                let reset_attempts = newer_push;
-                sqlx::query("UPDATE effects_queue SET state=?3,lease_token=NULL,lease_until=NULL,next_attempt_at=?4,attempts=CASE WHEN ?5 THEN 0 ELSE attempts END,last_error_class=?6,updated_at=?7 WHERE scope_id=?1 AND id=?2 AND state='leased'")
-                    .bind(self.db.scope()).bind(id).bind(state)
-                    .bind(ts::enc(next)).bind(reset_attempts).bind(error.map(|_| "config_sync")).bind(ts::enc(now))
-                    .execute(&mut *tx).await?;
-            }
-        }
+        let newer_push = latest.is_some() && latest.as_deref() != seen;
+        let dead = error.is_some() && attempts >= max_attempts && !newer_push;
+        let next = if newer_push || error.is_none() || dead {
+            now
+        } else {
+            now + crate::service::effects::EffectsService::backoff(attempts)
+        };
+        let state = if dead {
+            "dead"
+        } else if error.is_some() || newer_push {
+            "pending"
+        } else {
+            "done"
+        };
+        sqlx::query("UPDATE effects_queue SET state=?3,lease_token=NULL,lease_until=NULL,next_attempt_at=?4,attempts=CASE WHEN ?5 THEN 0 ELSE attempts END,last_error_class=?6,updated_at=?7 WHERE scope_id=?1 AND id=?2 AND state='leased'")
+            .bind(self.db.scope()).bind(id).bind(state)
+            .bind(ts::enc(next)).bind(newer_push).bind(error.map(|_| "config_sync")).bind(ts::enc(now))
+            .execute(&mut *tx).await?;
         tx.commit().await?;
-        Ok(n > 0)
+        Ok(true)
     }
     pub(super) async fn put_extension_approval(
         &self,
@@ -963,7 +967,7 @@ impl SqliteStore {
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(approval_of).collect()
     }
     pub(super) async fn event_sinks(&self) -> StoreResult<Vec<EventSink>> {
-        sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e LEFT JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=e.project_id || ':' || e.registry_id || ':' || e.name WHERE e.scope_id=?1 ORDER BY e.project_id,e.registry_id,e.name")
+        sqlx::query(concat!("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,", sink_queue_cols!(), ",e.last_error,e.last_delivered_at,NULL AS lease_holder,e.start_after,e.created_at,e.updated_at FROM event_sinks e LEFT JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=e.project_id || ':' || e.registry_id || ':' || e.name WHERE e.scope_id=?1 ORDER BY e.project_id,e.registry_id,e.name"))
             .bind(self.db.scope())
             .fetch_all(&mut *self.db.read().await?).await?.iter().map(sink_of).collect()
     }
@@ -977,21 +981,19 @@ impl SqliteStore {
         sqlx::query("INSERT INTO event_sinks(scope_id,project_id,registry_id,name,cursor_seq,start_after,created_at,updated_at) VALUES(?1,?2,?3,?4,COALESCE((SELECT MIN(seq) FROM outbox WHERE scope_id = ?1 AND created_at >= ?5) - 1,(SELECT COALESCE(MAX(seq),0) FROM outbox WHERE scope_id = ?1)),?5,?6,?6) ON CONFLICT(scope_id,project_id,registry_id,name) DO NOTHING")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(ts::enc(x.start_after)).bind(&now)
             .execute(&mut *tx).await?;
-        sqlx::query("INSERT OR IGNORE INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,created_at,updated_at) SELECT scope_id,?5,'event_sink',?6,'event_sink:' || ?6,'pending',failures,10,COALESCE(next_attempt_at,?7),created_at,?7 FROM event_sinks WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?4")
+        sqlx::query("INSERT OR IGNORE INTO effects_queue(scope_id,id,kind,effect_key,payload_ref,state,attempts,max_attempts,next_attempt_at,created_at,updated_at) SELECT scope_id,?5,'event_sink',?6,'event_sink:' || ?6,'pending',0,10,?7,created_at,?7 FROM event_sinks WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?4")
             .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(uuid::Uuid::now_v7().to_string()).bind(&effect_key).bind(&now).execute(&mut *tx).await?;
         // Keep the last claim time in updated_at as the approval freshness boundary. An
         // explicit approval written while the lease was active must still reopen this row.
         sqlx::query("UPDATE effects_queue SET state='dead',attempts=max_attempts,lease_token=NULL,lease_until=NULL,last_error_class=COALESCE(last_error_class,'lease_expired') WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='leased' AND lease_until<=?3 AND attempts>=max_attempts")
             .bind(self.db.scope()).bind(&effect_key).bind(&now).execute(&mut *tx).await?;
-        sqlx::query("UPDATE event_sinks SET lease_holder=NULL,lease_until=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5 AND EXISTS (SELECT 1 FROM effects_queue q WHERE q.scope_id=?1 AND q.scope_id=event_sinks.scope_id AND q.kind='event_sink' AND q.effect_key=?6 AND q.state='dead')")
-            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&now).bind(&x.name).bind(&effect_key).execute(&mut *tx).await?;
         // Reapproval is the only path that calls this for a stopped sink; it reopens the
         // shared dead letter at the same event cursor. Polling an enabled sink cannot bypass
         // the attempt cap after a worker crash because its approval predates the dead row.
         let reopened = sqlx::query("UPDATE effects_queue SET state='pending',attempts=0,next_attempt_at=?3,last_error_class=NULL,updated_at=?3 WHERE scope_id=?1 AND kind='event_sink' AND effect_key=?2 AND state='dead' AND EXISTS (SELECT 1 FROM event_sinks e JOIN extension_approvals a ON a.scope_id=?1 AND a.scope_id=e.scope_id AND a.project_id=e.project_id AND a.registry_id=e.registry_id AND a.name=e.name WHERE e.scope_id=?1 AND e.project_id=?4 AND e.registry_id=?5 AND e.name=?6 AND a.state='enabled' AND a.updated_at>effects_queue.updated_at)")
             .bind(self.db.scope()).bind(&effect_key).bind(&now).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).execute(&mut *tx).await?.rows_affected();
         if reopened > 0 {
-            sqlx::query("UPDATE event_sinks SET failures=0,next_attempt_at=NULL,last_error=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5")
+            sqlx::query("UPDATE event_sinks SET last_error=NULL,updated_at=?4 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?5")
                 .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&now).bind(&x.name).execute(&mut *tx).await?;
         }
         let token = uuid::Uuid::now_v7();
@@ -1001,18 +1003,16 @@ impl SqliteStore {
             tx.commit().await?;
             return Ok(None);
         }
-        let n = sqlx::query("UPDATE event_sinks SET lease_holder=?5,lease_until=?6 WHERE scope_id=?1 AND project_id=?2 AND registry_id=?3 AND name=?4")
-            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.holder).bind(ts::enc(x.until)).execute(&mut *tx).await?.rows_affected();
-        if n != 1 {
+        let row = sqlx::query(concat!("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,", sink_queue_cols!(), ",e.last_error,e.last_delivered_at,?6 AS lease_holder,e.start_after,e.created_at,e.updated_at FROM event_sinks e JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=?5 WHERE e.scope_id=?1 AND e.project_id=?2 AND e.registry_id=?3 AND e.name=?4"))
+            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&effect_key).bind(&x.holder).fetch_optional(&mut *tx).await?;
+        let Some(row) = row else {
             tx.rollback().await?;
             return Err(StoreError::Corrupt(
                 "claimed event sink has no cursor row".into(),
             ));
-        }
-        let row = sqlx::query("SELECT e.project_id,e.registry_id,e.name,e.cursor_seq,e.failures,e.next_attempt_at,e.last_error,e.last_delivered_at,e.lease_holder,q.lease_token,e.lease_until,e.start_after,e.created_at,e.updated_at FROM event_sinks e JOIN effects_queue q ON q.scope_id=?1 AND q.scope_id=e.scope_id AND q.kind='event_sink' AND q.effect_key=?5 WHERE e.scope_id=?1 AND e.project_id=?2 AND e.registry_id=?3 AND e.name=?4")
-            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&effect_key).fetch_optional(&mut *tx).await?;
+        };
         tx.commit().await?;
-        row.map(|r| sink_of(&r)).transpose()
+        sink_of(&row).map(Some)
     }
     pub(super) async fn settle_event_sink(&self, x: &EventSinkSettle) -> StoreResult<bool> {
         let mut tx = self.db.write().await?;
@@ -1029,9 +1029,10 @@ impl SqliteStore {
             tx.rollback().await?;
             return Ok(false);
         }
-        let n = sqlx::query("UPDATE event_sinks SET cursor_seq=?6,failures=?7,next_attempt_at=?8,last_error=?9,last_delivered_at=COALESCE(?10,last_delivered_at),lease_holder=NULL,lease_until=NULL,updated_at=?11 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4 AND lease_holder=?5")
-            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name).bind(&x.holder)
-            .bind(x.cursor_seq).bind(x.failures).bind(x.next_attempt_at.map(ts::enc)).bind(&x.last_error).bind(x.delivered_at.map(ts::enc)).bind(&now)
+        // The queue row above fenced the lease; the sink row keeps the cursor.
+        let n = sqlx::query("UPDATE event_sinks SET cursor_seq=?5,last_error=?6,last_delivered_at=COALESCE(?7,last_delivered_at),updated_at=?8 WHERE scope_id = ?1 AND project_id=?2 AND registry_id=?3 AND name=?4")
+            .bind(self.db.scope()).bind(x.project_id.to_string()).bind(x.registry_id.to_string()).bind(&x.name)
+            .bind(x.cursor_seq).bind(&x.last_error).bind(x.delivered_at.map(ts::enc)).bind(&now)
             .execute(&mut *tx).await?.rows_affected();
         if n == 0 {
             tx.rollback().await?;

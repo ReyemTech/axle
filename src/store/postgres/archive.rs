@@ -647,6 +647,7 @@ impl PostgresStore {
         while let Some((table, mut row)) = source.next_row().await? {
             let (pos, name, spec) = check_order(&table, position)?;
             position = Some(pos);
+            adjust_on_import(name, &mut row);
             if let Some(extra) = row
                 .keys()
                 .find(|k| !spec.columns.iter().any(|(c, _)| c == k))
@@ -655,7 +656,6 @@ impl PostgresStore {
                     ArchiveFault::Invalid(format!("{name}: unknown column {extra:?}")).into(),
                 );
             }
-            adjust_on_import(name, &mut row);
             if plain_shift != SeqShift::default() {
                 plain_shift.apply(name, &mut row)?;
             }
@@ -691,6 +691,10 @@ impl PostgresStore {
             // Imported agents the target knows under its machine's current name take that name.
             m.settle_hosts(&mut MergeConn(&mut tx)).await?;
         }
+        // Imported task-source effects are enqueued here, not by the legacy mirror trigger.
+        sqlx::query("INSERT INTO effects_queue (scope_id,id,kind,effect_key,payload_ref,max_attempts,next_attempt_at,created_at,updated_at) SELECT e.scope_id,e.id,'task_source.' || e.kind,e.effect_key,'task_source_effect:' || e.id::text,8,e.available_at,e.created_at,e.created_at FROM task_source_effects e WHERE e.scope_id = axl_current_scope() AND e.completed_at IS NULL ON CONFLICT DO NOTHING")
+            .execute(&mut *tx)
+            .await?;
         // `effects_queue` is local operational state and is deliberately not archived.
         // Recreate the scheduling rows for imported deferred wakes and reconnect the
         // domain rows before committing, so imported wakes remain dispatchable.
