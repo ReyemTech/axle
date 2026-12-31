@@ -176,6 +176,23 @@ pub async fn probe(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<Harne
     })
 }
 
+/// Offers declared for a recipe's remote environment. `None` means no declaration was made,
+/// so the daemon should keep probing the local host. An empty declaration means offer none.
+pub fn recipe_offers(
+    cfg: &NodeConfig,
+    declared: &[super::config::RecipeHarness],
+) -> Vec<HarnessOffer> {
+    declared
+        .iter()
+        .filter(|h| h.name != "codex" || cfg.full())
+        .map(|h| HarnessOffer {
+            name: h.name.clone(),
+            version: h.version.clone(),
+            login: h.login.clone(),
+        })
+        .collect()
+}
+
 /// A harness launch: the program, its arguments, and files to write first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {

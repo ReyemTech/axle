@@ -188,6 +188,34 @@ pub struct RecipeConfig {
     /// The node stops a run this long after it started; none by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_session_minutes: Option<u64>,
+    /// Harnesses installed in the recipe's remote environment. When omitted, the node probes
+    /// its own host as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harnesses: Option<Vec<RecipeHarness>>,
+    /// Provider capabilities. These are reported only; axl does not invoke lifecycle hooks.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub idle_stop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub persist_on_stop: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub memory_pause: bool,
+    /// Paired provider hooks advertised as capabilities; they are not executed by axl.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+}
+
+/// A remote harness installed by the recipe provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeHarness {
+    pub name: String,
+    pub version: String,
+    pub login: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn default_script_timeout() -> u64 {
@@ -272,6 +300,15 @@ impl NodeConfig {
     /// Refuses an executor that names nothing, an empty `start`, a zero timeout, and a Docker
     /// value that `docker run` would read as an option.
     fn check_executor(&self) -> Result<(), String> {
+        for (name, recipe) in &self.recipe {
+            if recipe.start.trim().is_empty() {
+                return Err(format!("[recipe.{name}] start is empty"));
+            }
+            if recipe.create_timeout_secs == 0 || recipe.destroy_timeout_secs == 0 {
+                return Err(format!("[recipe.{name}] timeouts must be above 0"));
+            }
+            recipe.check_declarations(name)?;
+        }
         match self.executor() {
             LOCAL => {}
             DOCKER => {
@@ -298,15 +335,9 @@ impl NodeConfig {
             }
             K8S => self.check_k8s()?,
             name => {
-                let r = self.recipe.get(name).ok_or_else(|| {
+                self.recipe.get(name).ok_or_else(|| {
                     format!("executor `{name}` is not local, docker, k8s or a [recipe.{name}]")
                 })?;
-                if r.start.trim().is_empty() {
-                    return Err(format!("[recipe.{name}] start is empty"));
-                }
-                if r.create_timeout_secs == 0 || r.destroy_timeout_secs == 0 {
-                    return Err(format!("[recipe.{name}] timeouts must be above 0"));
-                }
             }
         }
         Ok(())
@@ -430,6 +461,50 @@ impl NodeConfig {
         self.harness(harness)
             .bin
             .unwrap_or_else(|| default_bin(harness))
+    }
+}
+
+impl RecipeConfig {
+    fn check_declarations(&self, name: &str) -> Result<(), String> {
+        let mut harnesses = std::collections::HashSet::new();
+        for h in self.harnesses.iter().flatten() {
+            if !crate::shared::fleet::HARNESSES.contains(&h.name.as_str()) {
+                return Err(format!("[recipe.{name}] unsupported harness `{}`", h.name));
+            }
+            if !harnesses.insert(h.name.as_str()) {
+                return Err(format!("[recipe.{name}] duplicate harness `{}`", h.name));
+            }
+            if !crate::shared::fleet::version_accepted(&h.name, &h.version) {
+                return Err(format!(
+                    "[recipe.{name}] unsupported version `{}` for `{}`",
+                    h.version, h.name
+                ));
+            }
+            if !matches!(h.login.as_str(), "ok" | "needs_login") {
+                return Err(format!(
+                    "[recipe.{name}] login must be `ok` or `needs_login`, not `{}`",
+                    h.login
+                ));
+            }
+        }
+        match (&self.suspend, &self.resume) {
+            (None, None) => {}
+            (Some(suspend), Some(resume))
+                if !suspend.trim().is_empty() && !resume.trim().is_empty() => {}
+            (Some(suspend), Some(resume))
+                if suspend.trim().is_empty() || resume.trim().is_empty() =>
+            {
+                return Err(format!(
+                    "[recipe.{name}] suspend and resume scripts must not be empty"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "[recipe.{name}] suspend and resume must be configured together"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -634,6 +709,63 @@ mod tests {
         let cfg = NodeConfig::load(&home).unwrap();
         assert_eq!(cfg.recipe().unwrap().1.create_timeout_secs, 600);
         assert_eq!(cfg.reported_labels(), ["arm64", "executor:vm"]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn recipe_harness_declarations_and_capabilities_validate_and_round_trip() {
+        let home = tempfile_home();
+        let base = |recipe: &str| {
+            format!(
+                "server_url = \"x\"\nname = \"n\"\nexecutor = \"vm\"\n[recipe.vm]\nstart = \"x\"\n{recipe}"
+            )
+        };
+        let valid = base(
+            "idle_stop = true\npersist_on_stop = true\nmemory_pause = false\nsuspend = \"vm pause $AXL_RECIPE_TARGET\"\nresume = \"vm resume $AXL_RECIPE_TARGET\"\n[[recipe.vm.harnesses]]\nname = \"codex\"\nversion = \"codex-cli 0.179.0\"\nlogin = \"needs_login\"\n",
+        );
+        std::fs::write(NodeConfig::path(&home), &valid).unwrap();
+        let cfg = NodeConfig::load(&home).unwrap();
+        let recipe = cfg.recipe().unwrap().1;
+        assert_eq!(recipe.harnesses.as_ref().unwrap()[0].name, "codex");
+        assert!(recipe.idle_stop && recipe.persist_on_stop && !recipe.memory_pause);
+        assert_eq!(
+            recipe.suspend.as_deref(),
+            Some("vm pause $AXL_RECIPE_TARGET")
+        );
+        assert_eq!(
+            recipe.resume.as_deref(),
+            Some("vm resume $AXL_RECIPE_TARGET")
+        );
+        cfg.save(&home).unwrap();
+        assert_eq!(NodeConfig::load(&home).unwrap(), cfg);
+
+        for (recipe, expected) in [
+            (
+                "[[recipe.vm.harnesses]]\nname = \"opencode\"\nversion = \"1.0.0\"\nlogin = \"ok\"\n",
+                "unsupported harness",
+            ),
+            (
+                "[[recipe.vm.harnesses]]\nname = \"codex\"\nversion = \"codex-cli 0.1.0\"\nlogin = \"ok\"\n",
+                "unsupported version",
+            ),
+            (
+                "[[recipe.vm.harnesses]]\nname = \"codex\"\nversion = \"codex-cli 0.179.0\"\nlogin = \"unknown\"\n",
+                "login must be",
+            ),
+            (
+                "[[recipe.vm.harnesses]]\nname = \"codex\"\nversion = \"codex-cli 0.179.0\"\nlogin = \"ok\"\n[[recipe.vm.harnesses]]\nname = \"codex\"\nversion = \"codex-cli 0.179.0\"\nlogin = \"ok\"\n",
+                "duplicate harness",
+            ),
+            ("suspend = \"vm pause\"\n", "must be configured together"),
+            (
+                "suspend = \"  \"\nresume = \"vm resume\"\n",
+                "must not be empty",
+            ),
+        ] {
+            std::fs::write(NodeConfig::path(&home), base(recipe)).unwrap();
+            let err = NodeConfig::load(&home).unwrap_err();
+            assert!(err.contains(expected), "{recipe}: {err}");
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

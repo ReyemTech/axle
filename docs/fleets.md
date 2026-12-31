@@ -454,6 +454,16 @@ destroy = 'my-vm delete "$AXL_RECIPE_TARGET"'
 create_timeout_secs = 600                            # default 600
 destroy_timeout_secs = 600                           # default 600
 max_session_minutes = 480                            # optional: the node stops a run after this
+idle_stop = false                                    # provider capability, reported only
+persist_on_stop = false                              # provider capability, reported only
+memory_pause = false                                 # provider capability, reported only
+suspend = 'my-vm pause "$AXL_RECIPE_TARGET"'         # optional; paired with resume
+resume = 'my-vm resume "$AXL_RECIPE_TARGET"'
+
+[[recipe.vm.harnesses]]
+name = "claude-code"
+version = "2.1.351"
+login = "ok"                                         # or "needs_login"
 ```
 
 Each script runs with `sh -c` as the node's user, with `AXL_FLEET_RUN`, `AXL_RUN_DIR`,
@@ -468,8 +478,11 @@ axl never splices a value into the script text. Only `start` is required.
    killed and the run fails with the reason.
 3. `start` gets the claim, with the run's token, on its standard input: pass it through to
    `axl node exec-run` in the environment (`ssh` does), never into a file or argv. The
-   environment needs `axl`, `git` and the harness, signed in. A recipe node offers the
-   harnesses installed on the node itself, so install the same ones in the environment.
+   environment needs `axl`, `git` and the harness. If `harnesses` is declared, Axle offers
+   exactly those remote harnesses and uses their declared version and login state; keep them
+   accurate so server-side minimum-version, sign-in and vault checks stay effective. Names are
+   `claude-code` or `codex`, versions must meet Axle's minimum, and login is `ok` or
+   `needs_login`. Without a declaration, the node probes harnesses installed on its own host.
    `start` must exit with `exec-run`'s status (`exec` and `ssh` do): `exec-run` exits 0
    only once it reported how the run ended, and 3 when it could not, in which case the
    node reports the run as crashed.
@@ -477,8 +490,14 @@ axl never splices a value into the script text. Only `start` is required.
    the run limit, and the daemon stopping. If the node itself died, the next start stops
    the leftover process groups (a running `create` gets `SIGTERM`, then `SIGKILL` after
    10 seconds) and runs `destroy` with the journaled target. A failed
-   `destroy` keeps the journal entry (`axl node status` lists it) and is tried again at the
-   next start; make `destroy` safe to run twice.
+   `destroy` keeps the journal entry and retries in the background after 5, 10, 20 seconds and
+   so on, capped at five minutes. Retry count and next due time survive restarts; `axl node
+   status` shows them. Make `destroy` idempotent because a timeout or crash can leave its result
+   unknown.
+
+`idle_stop`, `persist_on_stop` and `memory_pause` describe what the provider supports. Paired
+nonblank `suspend` and `resume` scripts advertise those hooks as available. Axle reports these
+capabilities in `axl node status` but does not invoke the hooks or infer idleness.
 
 ## Run a task on the fleet
 

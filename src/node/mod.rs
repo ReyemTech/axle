@@ -111,6 +111,10 @@ struct Daemon {
     exe: PathBuf,
     work_root: PathBuf,
     children: HashMap<Uuid, Child>,
+    /// Cleanup processes currently retrying a recipe's journaled destroy.
+    cleanup_tasks: HashMap<Uuid, tokio::task::JoinHandle<Option<u64>>>,
+    /// Keeps failed retries throttled even when the journal could not be written.
+    cleanup_retry_at: HashMap<Uuid, Instant>,
     offers: Vec<HarnessOffer>,
     /// Harnesses a run found signed out: not offered until a probe passes again.
     needs_login: HashMap<String, Instant>,
@@ -124,7 +128,57 @@ struct Daemon {
     last_error: Option<String>,
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 impl Daemon {
+    async fn retry_recipe_cleanup(&mut self) {
+        let finished: Vec<Uuid> = self
+            .cleanup_tasks
+            .iter()
+            .filter_map(|(run, task)| task.is_finished().then_some(*run))
+            .collect();
+        for run in finished {
+            if let Some(task) = self.cleanup_tasks.remove(&run) {
+                match task.await {
+                    Ok(Some(at)) => {
+                        let seconds = at.saturating_sub(unix_now());
+                        if seconds > 0 {
+                            self.cleanup_retry_at
+                                .insert(run, Instant::now() + Duration::from_secs(seconds));
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        self.cleanup_retry_at.remove(&run);
+                    }
+                }
+            }
+        }
+        for entry in recipe::due(&self.cfg, &self.work_root) {
+            if self.children.contains_key(&entry.run)
+                || self.cleanup_tasks.contains_key(&entry.run)
+                || self
+                    .cleanup_retry_at
+                    .get(&entry.run)
+                    .is_some_and(|at| *at > Instant::now())
+            {
+                continue;
+            }
+            let run = entry.run;
+            self.cleanup_retry_at.remove(&run);
+            let cfg = self.cfg.clone();
+            let work_root = self.work_root.clone();
+            self.cleanup_tasks.insert(
+                run,
+                tokio::spawn(recipe::destroy_orphan(cfg, work_root, entry)),
+            );
+        }
+    }
+
     fn free(&self) -> u32 {
         self.cfg.capacity.saturating_sub(self.children.len() as u32)
     }
@@ -148,10 +202,18 @@ impl Daemon {
 
     async fn probe(&mut self) {
         let mut offers = Vec::new();
+        let declared_recipe = self
+            .cfg
+            .recipe()
+            .is_some_and(|(_, recipe)| recipe.harnesses.is_some());
         if let (config::DOCKER, Some(d)) = (self.cfg.executor(), &self.cfg.docker) {
             offers = docker::probe(&self.cfg, d, &self.home).await;
         } else if let (config::K8S, Some(k)) = (self.cfg.executor(), &self.cfg.k8s) {
             offers = k8s::probe(&self.cfg, k).await;
+        } else if let Some((_, recipe)) = self.cfg.recipe()
+            && let Some(declared) = &recipe.harnesses
+        {
+            offers = harness::recipe_offers(&self.cfg, declared);
         } else {
             for h in wire::HARNESSES {
                 if let Some(o) = harness::probe(&self.home, &self.cfg, h).await {
@@ -160,7 +222,7 @@ impl Daemon {
             }
         }
         for o in &offers {
-            if o.signed_in() {
+            if o.signed_in() && !declared_recipe {
                 self.needs_login.remove(&o.name);
             }
         }
@@ -472,14 +534,6 @@ impl Daemon {
                 // A remote API call: never block the loop on it.
                 tokio::spawn(k8s::remove(k.clone(), run));
             }
-            // `exec-recipe` died before its `destroy` finished.
-            if let Some(entry) = recipe::Journal::load(&self.work_root, run) {
-                tokio::spawn(recipe::destroy_orphan(
-                    self.cfg.clone(),
-                    self.work_root.clone(),
-                    entry,
-                ));
-            }
             if !finished && (c.stopping.is_none() || c.limit_hit) {
                 let code = status.code().unwrap_or(-1);
                 let error = if c.limit_hit {
@@ -632,7 +686,7 @@ pub async fn run(home: &Path) -> i32 {
     if let (config::K8S, Some(k)) = (cfg.executor(), &cfg.k8s) {
         k8s::sweep(&cfg, k).await;
     }
-    recipe::sweep(&cfg, &work_root).await;
+    let startup_retries = recipe::sweep(&cfg, &work_root).await;
     let api = NodeApi::new(&cfg.server_url);
     eprintln!(
         "axl node {}: {} on {} ({}, {} executor, capacity {})",
@@ -650,6 +704,8 @@ pub async fn run(home: &Path) -> i32 {
         exe,
         work_root,
         children: HashMap::new(),
+        cleanup_tasks: HashMap::new(),
+        cleanup_retry_at: HashMap::new(),
         offers: Vec::new(),
         needs_login: HashMap::new(),
         probed_at: Instant::now(),
@@ -659,6 +715,13 @@ pub async fn run(home: &Path) -> i32 {
         last_error: None,
         cfg,
     };
+    for (run, at) in startup_retries {
+        let seconds = at.saturating_sub(unix_now());
+        if seconds > 0 {
+            d.cleanup_retry_at
+                .insert(run, Instant::now() + Duration::from_secs(seconds));
+        }
+    }
     d.probe().await;
     let (tx, mut hints) = mpsc::unbounded_channel();
     let stream = tokio::spawn(stream_hints(api, token, tx));
@@ -712,6 +775,7 @@ pub async fn run(home: &Path) -> i32 {
                     d.heartbeat().await;
                     d.claim().await;
                 }
+                d.retry_recipe_cleanup().await;
             }
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
@@ -848,13 +912,39 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<(), String> {
     );
     let _ = writeln!(out, "executor:    {}", cfg.executor());
     let _ = writeln!(out, "work root:   {}", cfg.work_root(home).display());
+    if let Some((_, recipe)) = cfg.recipe() {
+        let hooks = recipe.suspend.is_some() && recipe.resume.is_some();
+        let _ = writeln!(
+            out,
+            "recipe capabilities: idle_stop={}, persist_on_stop={}, memory_pause={}, suspend/resume={}",
+            enabled(recipe.idle_stop),
+            enabled(recipe.persist_on_stop),
+            enabled(recipe.memory_pause),
+            if hooks { "available" } else { "unavailable" }
+        );
+    }
     if let Ok(entries) = std::fs::read_dir(recipe::Journal::dir(&cfg.work_root(home))) {
         for e in entries.flatten() {
-            let _ = writeln!(
-                out,
-                "journal:     {} (a recipe run not yet destroyed)",
-                e.path().display()
-            );
+            let Ok(bytes) = std::fs::read(e.path()) else {
+                continue;
+            };
+            let Ok(entry) = serde_json::from_slice::<recipe::Journal>(&bytes) else {
+                continue;
+            };
+            if entry.destroy_attempts == 0 {
+                let _ = writeln!(
+                    out,
+                    "journal:     {} (a recipe run not yet destroyed)",
+                    e.path().display()
+                );
+            } else {
+                let wait = entry.retry_in_seconds().unwrap_or_default();
+                let _ = writeln!(
+                    out,
+                    "destroy retry: run {} (attempt {}, next in {}s)",
+                    entry.run, entry.destroy_attempts, wait
+                );
+            }
         }
     }
     let Some(state) = NodeState::load(home) else {
@@ -899,6 +989,10 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<(), String> {
         let _ = writeln!(out, "run:         {} (epoch {})", r.run, r.epoch);
     }
     Ok(())
+}
+
+fn enabled(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 /// `axl uninstall`'s node part: drain, wait for the active runs (unless `force`), remove the

@@ -1632,7 +1632,7 @@ login.
 |---|---|
 | `enroll` | Redeem a node code from the Fleet page's **Connect a node**. Writes `~/.axl/node.toml` (settings) and `~/.axl/node-token` (mode 0600). `--name` defaults to the host name; `--server` to `AXL_SERVER_URL`, else this machine's current server. Enrolling again keeps the other settings. |
 | `run` | The node daemon, in the foreground: what `axl service install --node` runs. It heartbeats every 30 seconds, claims runs on a hint or every 30 seconds, and starts each in its own process group. Stops on `SIGTERM` or Ctrl-C, stopping its runs. One daemon per work root: a second exits with an error while the first holds `<work root>/.node.lock`. |
-| `status` | The node's settings and what the daemon last reported: harnesses and their sign-in, runs at work, draining. |
+| `status` | The node's settings and what the daemon last reported: harnesses and their sign-in, recipe capabilities and pending destroy retries, runs at work, draining. |
 | `drain`, `undrain` | Stop taking new runs (running ones finish), or take them again. The same as **Drain** and **Undrain** on the Fleet page. |
 
 The daemon runs hidden subcommands of its own: `axl node exec-run --run R` (one run; the
@@ -1640,7 +1640,8 @@ claim, with the run's token, arrives on its standard input; inside a container o
 environment the node settings come with it), `axl node exec-recipe --run R` (one run with
 the node's recipe: create, start, destroy) and `axl node git-credential` (the run's git
 credential helper, and `--print-token` for its `gh` wrapper). `status` also shows the
-node's executor and any recipe run whose `destroy` has not succeeded yet. See
+node's executor and any recipe run whose `destroy` has not succeeded yet, including its
+persisted retry count and next due time. See
 [Fleets](fleets.md) for `node.toml`, the [executors](fleets.md#executors-local-docker-kubernetes-or-a-recipe)
 (a Docker node needs `claude setup-token` run once before its first run), the permission
 profiles and what a run does.

@@ -75,7 +75,12 @@ Fleet nodes (`axl node`) run tasks headless with the node machine's own harness 
 - **Executors.** Only `node.toml` defines a Docker image or a recipe; a server, a claim or
   a repository file can only select a node. Recipe scripts run as the node's user, outside
   any sandbox, and the Fleet page says so; the run token reaches `start` on stdin only and
-  the journal holds no token or script text. A Docker run is `--init`, runs as the node's
+  the journal holds no token or script text. Only the node owner can declare a recipe's
+  remote harness versions and login states; Axle validates supported names, minimum versions,
+  sign-in values and the existing vault checks. Recipe `suspend`/`resume` hooks are only
+  reported as capabilities and are not run by the node daemon. A failed `destroy` remains in
+  the private journal and retries on persisted backoff; make cleanup idempotent because a
+  timeout can leave its result unknown. A Docker run is `--init`, runs as the node's
   uid with `--cap-drop ALL`, `no-new-privileges` and a pid limit, never `--privileged` or
   the Docker socket; it mounts the run directory and two single login files read-only
   (`claude setup-token`'s token, Codex's `auth.json`), which axl never opens. The Claude
