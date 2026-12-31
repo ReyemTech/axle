@@ -107,6 +107,34 @@ pub fn run_account(
     Ok((accounts::launch_env(home, h, account.as_deref()), note))
 }
 
+/// The limits reference (`accounts::Running::account_ref`) of the account a local run of
+/// `harness` would launch on now, as [`run_account`] picks it. Opaque: a hash, never the
+/// account's name or identity. `None` without named accounts, where readings keep their
+/// legacy refs, for a harness without accounts, or when the pin is unknown. Only a `local`
+/// executor runs on this machine's accounts: a recipe's `exec-run` picks its account on the
+/// target, and Docker and Kubernetes runs have none, so their offers name no account.
+pub fn selected_account_ref(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<String> {
+    if cfg.executor() != super::config::LOCAL {
+        return None;
+    }
+    let h = match harness {
+        "claude-code" => accounts::Harness::Claude,
+        "codex" => accounts::Harness::Codex,
+        _ => return None,
+    };
+    if accounts::list(home, h).is_empty() {
+        return None;
+    }
+    let pin = cfg.harness(harness).account;
+    let now = time::OffsetDateTime::now_utc();
+    let (name, _) = accounts::choose_launch(home, h, pin.as_deref(), false, now).ok()?;
+    let running = accounts::Running {
+        name,
+        config_dir: None,
+    };
+    Some(running.account_ref(home, h, None))
+}
+
 /// A variable as `env` leaves it: its change if it has one, else this process's value.
 pub fn account_var(env: &[(String, Option<OsString>)], key: &str) -> Option<String> {
     match env.iter().find(|(k, _)| k == key) {
@@ -144,6 +172,7 @@ pub async fn probe(home: &Path, cfg: &NodeConfig, harness: &str) -> Option<Harne
         name: harness.to_string(),
         version,
         login: login.to_string(),
+        account_ref: selected_account_ref(home, cfg, harness),
     })
 }
 
@@ -407,6 +436,120 @@ mod tests {
         );
         let err = run_account(h, &cfg, "claude-code", false, now).unwrap_err();
         assert!(err.contains("no claude account `gone`"), "{err}");
+    }
+
+    #[test]
+    fn offer_account_ref_follows_the_launch_choice() {
+        use crate::accounts::{self as acc, Harness::Claude};
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let mut cfg = NodeConfig::new("https://axle.example", "mini");
+        let now = time::OffsetDateTime::now_utc();
+        // The ref of the account `run_account` launches on, from the env it sets.
+        let launched = |cfg: &NodeConfig| {
+            let (env, _) = run_account(h, cfg, "claude-code", false, now).unwrap();
+            let name = env
+                .iter()
+                .find(|(k, _)| k == acc::ACCOUNT_ENV)
+                .and_then(|(_, v)| v.as_ref())
+                .map(|v| v.to_string_lossy().into_owned());
+            acc::Running {
+                name,
+                config_dir: None,
+            }
+            .account_ref(h, Claude, None)
+        };
+        let named =
+            |n: &str| crate::usage::limits::account_ref(Some(&format!("axl-account:claude:{n}")));
+        let check = |cfg: &NodeConfig, want: &str| {
+            let got = selected_account_ref(h, cfg, "claude-code");
+            assert_eq!(
+                got.as_deref(),
+                Some(named(want).as_str()),
+                "selected {want}"
+            );
+            assert_eq!(
+                got.as_deref(),
+                Some(launched(cfg).as_str()),
+                "matches the launch"
+            );
+            let got = got.unwrap();
+            assert!(got.len() == 16 && !got.contains(want), "opaque: {got}");
+        };
+        let reading = |account: Option<&str>, used: f64| {
+            let resets = (now + time::Duration::hours(1))
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            acc::record_reading(
+                h,
+                Claude,
+                account,
+                &[crate::usage::limits::WireWindow {
+                    minutes: 300,
+                    used_percent: used,
+                    resets_at: Some(resets),
+                }],
+            );
+        };
+        // Without named accounts the offer keeps its legacy shape.
+        std::fs::write(h.join(".claude.json"), r#"{"oauthAccount":{}}"#).unwrap();
+        assert_eq!(selected_account_ref(h, &cfg, "claude-code"), None);
+        assert_eq!(selected_account_ref(h, &cfg, "gemini"), None);
+        for account in ["work", "other"] {
+            let dir = acc::create(h, Claude, account).unwrap();
+            std::fs::write(dir.join(".claude.json"), r#"{"oauthAccount":{}}"#).unwrap();
+        }
+        // The normal login once there are named accounts.
+        check(&cfg, "default");
+        // The node's pin.
+        cfg.harness.insert(
+            "claude-code".into(),
+            super::super::config::HarnessConfig {
+                account: Some("other".into()),
+                ..Default::default()
+            },
+        );
+        check(&cfg, "other");
+        // An unknown pin fails the run, so it offers no account.
+        cfg.harness.get_mut("claude-code").unwrap().account = Some("gone".into());
+        assert_eq!(selected_account_ref(h, &cfg, "claude-code"), None);
+        cfg.harness.get_mut("claude-code").unwrap().account = None;
+        // The machine's default account.
+        let mut settings = acc::Settings::default();
+        settings.default.insert("claude".into(), "work".into());
+        acc::save(h, &settings).unwrap();
+        check(&cfg, "work");
+        // Auto-switch keeps the default below its limit...
+        settings.auto_switch = true;
+        acc::save(h, &settings).unwrap();
+        reading(Some("work"), 50.0);
+        check(&cfg, "work");
+        // ...and at it moves to the first signed-in account with known room: the normal
+        // login has no reading, so `other`.
+        reading(Some("work"), 100.0);
+        reading(Some("other"), 10.0);
+        check(&cfg, "other");
+        // The selection changes between probes as readings arrive: with no room left
+        // anywhere the default stays, and room on the normal login moves there.
+        reading(Some("other"), 100.0);
+        check(&cfg, "work");
+        reading(None, 20.0);
+        check(&cfg, "default");
+        // A pin is never switched.
+        cfg.harness.get_mut("claude-code").unwrap().account = Some("work".into());
+        check(&cfg, "work");
+        // A recipe runs on the target's accounts, not this machine's: no account, even
+        // with a local default.
+        cfg.harness.get_mut("claude-code").unwrap().account = None;
+        cfg.recipe.insert(
+            "ssh".into(),
+            super::super::config::RecipeConfig {
+                start: "x".into(),
+                ..Default::default()
+            },
+        );
+        cfg.executor = Some("ssh".into());
+        assert_eq!(selected_account_ref(h, &cfg, "claude-code"), None);
     }
 
     fn claim(harness: &str) -> wire::ClaimedRun {

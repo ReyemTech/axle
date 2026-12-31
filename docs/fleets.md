@@ -95,6 +95,23 @@ fails the run. The node's sign-in check, and so `needs_login`, is the one of the
 next run uses. A run on a vault API key keeps the key and uses no account. Docker and
 Kubernetes runs have no accounts.
 
+With named accounts, a `local` node's heartbeat and claims name the account the next run
+would start on, as an opaque reference (a hash, never the account's name or login). The
+subscription gate (below) then judges that account's own readings: a newer reading of
+another account on the node neither holds nor releases it, and no fresh reading of it does
+not hold. When the selection changes (a pin, a new default, auto-switch moving off a spent
+account) the next heartbeat carries it. A node without named accounts, or one running an
+older `axl`, or any recipe, Docker or Kubernetes node, names no account: its harness readings gate it while only one account has a
+fresh reading, and with several it is not held. A run on a vault API key is never held by
+subscription readings, and **Run on fleet** runs are never held.
+
+A recipe whose target is another machine runs the harness there, so that machine needs its
+own sign-in for the harness, or a vault API key bound for the run. Accounts and their
+sign-ins live on the node's own machine and do not travel with the run: an `account` pin
+names an account the target does not have, and the run fails. Leave the harness unpinned on
+such a node. Its offer names no account, since the target picks one: the target's readings
+gate the node while they come from one account.
+
 ## What a run does on the node
 
 When the node claims a run it starts `axl node exec-run` as a child in its own session. The
@@ -515,9 +532,10 @@ carries it as its node selector). Otherwise the task is not queued.
 - An API budget hold on the project (`work.autonomy_daily_budget`, the owner-wide budget,
   unpriced API usage) queues nothing.
 - A node must be active, online, match the project's `fleet.node` and `fleet.labels` (the run
-  carries that selector) and offer the harness signed in or on a bound vault API key. Its account readings (host =
-  the node's name, or `<node>.f<slot>` as its runs report them) go through the same subscription gate as sessions: a reading at or above
-  `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
+  carries that selector) and offer the harness signed in or on a bound vault API key. Its
+  account readings (host = the node's name, or `<node>.f<slot>` as its runs report them) go
+  through the same subscription gate as sessions, for the account the node names ([Accounts](#accounts)): a reading at or
+  above `work.autonomy_limit_percent` holds it; no reading does not. A node is checked again when
   it claims: a node held for a harness takes no autonomous run on it (the owner-level
   `work.autonomy_limit_percent` applies there), while your own **Run on fleet** runs still go.
   A harness signed out on the node runs only on a vault API key, which the node's

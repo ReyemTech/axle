@@ -138,6 +138,9 @@ impl Daemon {
                 if self.needs_login.contains_key(&o.name) {
                     o.login = "needs_login".into();
                 }
+                // The account a local run picks can change between probes (settings,
+                // auto-switch), so every heartbeat and claim reads it again.
+                o.account_ref = harness::selected_account_ref(&self.home, &self.cfg, &o.name);
                 o
             })
             .collect()

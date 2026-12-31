@@ -667,12 +667,16 @@ impl FleetService {
                 {
                     return false;
                 }
-                let rows: Vec<_> = readings
+                // Judged on the account the node's next run launches with (its claim offer).
+                let account_ref = req
+                    .harnesses
                     .iter()
-                    .filter(|l| &l.key.harness == *h)
-                    .cloned()
-                    .collect();
-                capacity::over_limit(capacity::headroom_of(&rows, now), limit_percent)
+                    .find(|o| &o.name == *h)
+                    .and_then(|o| o.account_ref.as_deref());
+                capacity::over_limit(
+                    capacity::offer_headroom(&readings, h, account_ref, now),
+                    limit_percent,
+                )
             })
             .cloned()
             .collect();

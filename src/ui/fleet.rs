@@ -1207,6 +1207,7 @@ mod tests {
                 name: "codex".into(),
                 version: "0.180.0".into(),
                 login: login.into(),
+                account_ref: None,
             }],
             permission_profile: "sandboxed".into(),
             os: None,

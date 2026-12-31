@@ -93,13 +93,16 @@ impl AutonomyService {
                         .harnesses
                         .iter()
                         .any(|h| h.name == harness && on_api_key(n.id, h, &vault));
-                    let rows: Vec<_> = rows
+                    // The account its last heartbeat says the next run launches with.
+                    let account_ref = n
+                        .harnesses
                         .iter()
-                        .filter(|l| !keyed && l.key.harness == harness)
-                        .cloned()
-                        .collect();
+                        .find(|h| h.name == harness)
+                        .and_then(|h| h.account_ref.as_deref());
                     Candidate {
-                        headroom: capacity::headroom_of(&rows, now),
+                        headroom: (!keyed)
+                            .then(|| capacity::offer_headroom(rows, &harness, account_ref, now))
+                            .flatten(),
                         item: n.capacity,
                     }
                 })

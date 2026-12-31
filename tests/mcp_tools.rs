@@ -6165,6 +6165,7 @@ store_matrix!(run_context_returns_a_runs_framed_record, |store: Arc<
                 name: "claude-code".into(),
                 version: "9.9.9".into(),
                 login: "ok".into(),
+                account_ref: None,
             }],
             capacity: 1,
             labels: Vec::new(),

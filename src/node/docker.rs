@@ -186,6 +186,7 @@ pub async fn probe(cfg: &NodeConfig, d: &DockerConfig, home: &Path) -> Vec<Harne
                 "needs_login"
             }
             .into(),
+            account_ref: None,
         });
     }
     offers

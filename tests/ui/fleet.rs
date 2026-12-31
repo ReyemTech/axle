@@ -38,6 +38,7 @@ async fn labelled_node(app: &App, name: &str, login: &str, labels: &[&str]) -> F
                     name: "claude-code".into(),
                     version: "2.1.351 (Claude Code)".into(),
                     login: login.into(),
+                    account_ref: None,
                 }],
                 capacity: 2,
                 labels: labels.iter().map(|l| l.to_string()).collect(),
