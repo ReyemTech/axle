@@ -962,6 +962,10 @@ impl Store for PostgresStore {
         PostgresStore::fallback_candidates(self, repo).await
     }
 
+    async fn linked_pr_numbers(&self, repo: &str, numbers: &[i64]) -> StoreResult<Vec<i64>> {
+        PostgresStore::linked_pr_numbers(self, repo, numbers).await
+    }
+
     async fn update_pr_snapshot(
         &self,
         s: &PrSnapshot,
@@ -3446,6 +3450,16 @@ impl Store for PostgresStore {
         keys: &[super::PrKey],
     ) -> StoreResult<Vec<super::EngineMark>> {
         PostgresStore::engine_marks_of_rule(self, rule, keys).await
+    }
+
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<super::EngineMark>> {
+        PostgresStore::live_task_marks(self, rule, forge, host, repo_path).await
     }
 
     async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, super::PrKey)>> {

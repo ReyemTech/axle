@@ -527,6 +527,28 @@ impl SqliteStore {
         .collect()
     }
 
+    pub(super) async fn linked_pr_numbers(
+        &self,
+        repo: &str,
+        numbers: &[i64],
+    ) -> StoreResult<Vec<i64>> {
+        if numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let in_scope = self.db.scope();
+        let listed = serde_json::to_string(numbers).expect("numbers serialize");
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT number FROM task_prs
+              WHERE scope_id = ?1 AND repo = ?2
+                AND number IN (SELECT value FROM json_each(?3))",
+        )
+        .bind(in_scope)
+        .bind(repo)
+        .bind(listed)
+        .fetch_all(&mut *self.db.read().await?)
+        .await?)
+    }
+
     pub(super) async fn update_pr_snapshot(
         &self,
         s: &PrSnapshot,

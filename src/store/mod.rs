@@ -898,6 +898,9 @@ pub trait Store: Send + Sync {
     /// `cancelled`, with or without PRs (a branch match adds to a task's stack), in projects
     /// mapped to `repo` with enabled stages and `github_enabled`. Oldest first.
     async fn fallback_candidates(&self, repo: &str) -> StoreResult<Vec<Task>>;
+    /// Which of `numbers` are linked to some task in `repo` (`owner/name`), in any state:
+    /// the PRs the unlinked-PR triage leaves alone. Unordered, each number once.
+    async fn linked_pr_numbers(&self, repo: &str, numbers: &[i64]) -> StoreResult<Vec<i64>>;
     /// Writes what GitHub says of a PR onto the row linking it (`(repo, number)`): head and
     /// base, title (capped at 200 characters), state, merge time and commit, `mergeable`
     /// (kept when `s.mergeable` is `None`) and `checked_at = now`. A new head SHA starts with
@@ -3162,6 +3165,16 @@ pub trait Store: Send + Sync {
         &self,
         rule: &str,
         keys: &[PrKey],
+    ) -> StoreResult<Vec<EngineMark>>;
+    /// The marks of rule `rule` on any PR of one repo whose `detail.task` names a task that
+    /// is not `done` or `cancelled`, oldest first: the live tasks those marks track (the
+    /// unlinked-PR triage), wherever the PR is and whatever the task was renamed or moved to.
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
     ) -> StoreResult<Vec<EngineMark>>;
     /// The PRs that still hold an open follow-up round (a `pr_followup:<kind>` mark at head
     /// `round:<n>`, not a `:create` claim, without `closed: true`) although their task's PR

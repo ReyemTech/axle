@@ -1,0 +1,11 @@
+# Given delivery.triage_unlinked_prs on, when two passes see open PR #40 with no linked task,
+# then exactly one open "Triage PR #40" task exists; off, none; at most 3 open per project.
+[[spec]]
+name = "triage-task-for-unlinked-pr"
+run = "cargo nextest run -E 'test(/^engine_project::triage_opens_one_task_per_unlinked_pr/)'"
+
+# Given draft, bot and release-plz PRs, then they get no triage task; when a PR with an open
+# triage task gets linked, then the next pass cancels that task.
+[[spec]]
+name = "triage-skips-and-closes"
+run = "cargo nextest run -E 'test(/^engine_project::triage_closes_when_pr_linked/)'"

@@ -569,6 +569,8 @@ fn recent(number: i64, branch: &str, title: &str, open: bool) -> RecentChange {
         title: title.into(),
         source_branch: branch.into(),
         open,
+        draft: false,
+        author_bot: false,
     }
 }
 
@@ -2696,5 +2698,241 @@ store_matrix!(
             waits().await,
             [broken, (WaitKind::ReadyToMerge, t2, None, None)]
         );
+    }
+);
+
+// ---------------------------------------------------------------- unlinked-PR triage
+
+impl Fx {
+    /// A projector that opens and closes triage tasks.
+    fn triager(&self) -> Projector {
+        let tasks = TaskService::new(
+            self.store.clone(),
+            self.clock.clone(),
+            Duration::minutes(15),
+            Duration::hours(2),
+            Duration::seconds(90),
+        );
+        self.projector().with_tasks(Arc::new(tasks))
+    }
+
+    async fn triage_on(&self) {
+        axle::service::settings::set(
+            &*self.store,
+            self.clock.now(),
+            axle::settings::SettingScope::Project(self.project.id),
+            "delivery.triage_unlinked_prs",
+            &serde_json::json!(true),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// The project's triage tasks: (title, status), oldest first.
+    async fn triage_tasks(&self) -> Vec<(String, TaskStatus)> {
+        self.store
+            .list_tasks(&axle::store::TaskFilter {
+                project: Some(self.project.id),
+                title: Some("Triage PR #".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.title, t.status))
+            .collect()
+    }
+}
+
+fn live(tasks: &[(String, TaskStatus)]) -> Vec<&str> {
+    tasks
+        .iter()
+        .filter(|(_, s)| !matches!(s, TaskStatus::Done | TaskStatus::Cancelled))
+        .map(|(t, _)| t.as_str())
+        .collect()
+}
+
+store_matrix!(triage_opens_one_task_per_unlinked_pr, |store| async move {
+    let f = fx(store).await;
+    let p = f.triager();
+    let pulls = [
+        recent(40, "feat/x", "Add thing", true),
+        recent(9, "feat/linked", "Linked", true),
+    ];
+    // Off by default: nothing.
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    assert!(f.triage_tasks().await.is_empty());
+    // On: two passes open one task for #40, none for the linked #9.
+    f.triage_on().await;
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    let all = f.triage_tasks().await;
+    assert_eq!(live(&all), ["Triage PR #40: Add thing"], "{all:?}");
+    // At most three open per project; the rest wait.
+    let more: Vec<_> = (41..46)
+        .map(|n| recent(n, &format!("feat/{n}"), "More", true))
+        .collect();
+    p.link_recent(&repo(), &more).await.unwrap();
+    assert_eq!(live(&f.triage_tasks().await).len(), 3);
+    // A slot frees when a triage task is done: the next pass fills it.
+    let t40 = f
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(f.project.id),
+            title: Some("Triage PR #40".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    f.tasks.cancel(Caller::Human, t40.id).await.unwrap();
+    p.link_recent(&repo(), &more).await.unwrap();
+    assert_eq!(live(&f.triage_tasks().await).len(), 3);
+    // #40 is triaged once, ever: no second task after its first one ended.
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    let all = f.triage_tasks().await;
+    assert_eq!(
+        all.iter()
+            .filter(|(t, _)| t.starts_with("Triage PR #40"))
+            .count(),
+        1
+    );
+});
+
+store_matrix!(triage_closes_when_pr_linked, |store| async move {
+    let f = fx(store).await;
+    f.triage_on().await;
+    let p = f.triager();
+    let mut draft = recent(50, "feat/draft", "Draft", true);
+    draft.draft = true;
+    let mut bot = recent(51, "dependabot/cargo/x", "Bump x", true);
+    bot.author_bot = true;
+    let pulls = vec![
+        draft,
+        bot,
+        recent(52, "release-plz-2026-12-31", "chore: release", true),
+        recent(53, "feat/real", "Real work", true),
+    ];
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    let all = f.triage_tasks().await;
+    assert_eq!(live(&all), ["Triage PR #53: Real work"], "{all:?}");
+    // Renamed and moved under a parent, it is still tracked by its mark.
+    let triage = f
+        .store
+        .list_tasks(&axle::store::TaskFilter {
+            project: Some(f.project.id),
+            title: Some("Triage PR #53".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .remove(0);
+    // An agent claims it, renames it and moves it under a parent.
+    f.tasks.claim(&f.owner, triage.id).await.unwrap();
+    f.tasks
+        .edit(
+            &f.owner,
+            triage.id,
+            Some("Who owns the real work?".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    let parent = f.unlinked_task("parent").await;
+    f.tasks
+        .move_under(Caller::Human, triage.id, parent)
+        .await
+        .unwrap();
+    // Still counted toward the cap: three more PRs open only two tasks.
+    let more: Vec<_> = (60..63)
+        .map(|n| recent(n, &format!("feat/{n}"), "More", true))
+        .collect();
+    p.link_recent(&repo(), &more).await.unwrap();
+    assert_eq!(live(&f.triage_tasks().await).len(), 2);
+    // The PR is linked after its triage task opened: the next pass cancels it.
+    let t = f.unlinked_task("owner of 53").await;
+    f.delivery
+        .link_pr(Caller::Human, t, "https://github.com/acme/web/pull/53")
+        .await
+        .unwrap();
+    p.link_recent(&repo(), &pulls).await.unwrap();
+    let t53 = f.store.get_task(triage.id).await.unwrap().unwrap();
+    assert_eq!(t53.status, TaskStatus::Cancelled);
+    // A closed PR's triage task is cancelled too.
+    p.link_recent(&repo(), &[recent(60, "feat/60", "More", false)])
+        .await
+        .unwrap();
+    assert_eq!(live(&f.triage_tasks().await), ["Triage PR #61: More"]);
+});
+
+store_matrix!(triage_adopts_an_unrecorded_task, |store| async move {
+    let f = fx(store).await;
+    f.triage_on().await;
+    // An earlier attempt claimed #40 and created its task, but never recorded it.
+    let key = repo().key(40);
+    f.store
+        .put_engine_mark(&axle::store::EngineMarkWrite {
+            key: &key,
+            head_sha: "open",
+            rule: "pr_triage",
+            detail: &serde_json::json!({}),
+            now: f.clock.now(),
+        })
+        .await
+        .unwrap();
+    let orphan = f
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: f.project.id,
+                title: "Triage PR #40: Add thing".into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pulls = [recent(40, "feat/x", "Add thing", true)];
+    // A fresh claim: nobody retries yet.
+    f.triager().link_recent(&repo(), &pulls).await.unwrap();
+    assert_eq!(f.triage_tasks().await.len(), 1);
+    // A stale one: the retry adopts the orphan instead of opening a second task, even
+    // though it was cancelled meanwhile (the cancel stands).
+    f.tasks.cancel(Caller::Human, orphan.id).await.unwrap();
+    f.clock.advance(Duration::minutes(6));
+    f.triager().link_recent(&repo(), &pulls).await.unwrap();
+    let all = f.triage_tasks().await;
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].1, TaskStatus::Cancelled);
+    let marks = f.store.engine_marks(&key).await.unwrap();
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.detail["task"] == serde_json::json!(orphan.id.to_string())),
+        "{marks:?}"
+    );
+});
+
+store_matrix!(
+    triage_sees_a_close_outside_the_recent_list,
+    |store| async move {
+        let f = fx(store).await;
+        f.triage_on().await;
+        let forge = Arc::new(ScriptedForge::default());
+        let p = f.triager().with_forge(forge.clone());
+        p.link_recent(&repo(), &[recent(70, "feat/old", "Old", true)])
+            .await
+            .unwrap();
+        assert_eq!(live(&f.triage_tasks().await), ["Triage PR #70: Old"]);
+        // Still open on GitHub, out of the recent list: kept.
+        *forge.ones.lock().unwrap() = vec![snap(70, "aaaa")];
+        p.link_recent(&repo(), &[]).await.unwrap();
+        assert_eq!(live(&f.triage_tasks().await).len(), 1);
+        // Closed while out of the recent list: the read sees it.
+        let mut closed = snap(70, "aaaa");
+        closed.change.state = CrState::Closed;
+        *forge.ones.lock().unwrap() = vec![closed];
+        p.link_recent(&repo(), &[]).await.unwrap();
+        assert!(live(&f.triage_tasks().await).is_empty());
     }
 );

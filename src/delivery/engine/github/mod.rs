@@ -966,6 +966,11 @@ impl Forge for GithubForge {
                 .map(|p| super::forge::RecentChange {
                     number: p.number,
                     open: p.state == "open" && p.merged_at.is_none(),
+                    draft: p.draft,
+                    author_bot: p
+                        .user
+                        .as_ref()
+                        .is_some_and(|u| u.kind.as_deref() == Some("Bot")),
                     title: p.title,
                     source_branch: p.head.ref_,
                 })

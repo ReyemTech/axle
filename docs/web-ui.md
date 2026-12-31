@@ -2460,6 +2460,7 @@ there, so the **More…** of `review.request_as` and old bookmarks still lead to
 | `delivery.pr_checklist` | on, off; default on | Keep a verification checklist in each linked PR's body, between Axle's markers. Cosmetic; off leaves PR bodies alone. See [Verification checklist](delivery.md#verification-checklist). |
 | `delivery.pr_checklist_items` | JSON list, default none | Your own items for the verification checklist, after Axle's; ticks people make on the PR are kept, except on an item whose `check` names an extension, which only that extension ticks. Edited as JSON in one text box. See [Extra items](delivery.md#extra-items). |
 | `delivery.auto_merge_release_prs` | off, on | Auto-merge: let it merge release PRs too. |
+| `delivery.triage_unlinked_prs` | off, on | Open a triage task for each open PR no task holds. |
 | `delivery.auto_merge_paused` | off, on | Auto-merge: stop it in every project at once. Your defaults only. |
 | `delivery.auto_merge_guard` | off, warn, pause | Auto-merge: what the follow-up guard does when the follow-up rate is too high ([the guard](delivery.md#the-follow-up-guard)). |
 | `delivery.auto_merge_guard_rate` | 1–1000 | Auto-merge: the guard's threshold, follow-ups per 1,000 merges. |

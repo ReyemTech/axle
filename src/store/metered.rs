@@ -3882,6 +3882,14 @@ impl Store for MeteredStore {
             .await
     }
 
+    async fn linked_pr_numbers(&self, repo: &str, numbers: &[i64]) -> StoreResult<Vec<i64>> {
+        self.timed(
+            "linked_pr_numbers",
+            self.inner.linked_pr_numbers(repo, numbers),
+        )
+        .await
+    }
+
     async fn update_pr_snapshot(
         &self,
         s: &PrSnapshot,
@@ -4733,6 +4741,20 @@ impl Store for MeteredStore {
         self.timed(
             "engine_marks_of_rule",
             self.inner.engine_marks_of_rule(rule, keys),
+        )
+        .await
+    }
+
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<EngineMark>> {
+        self.timed(
+            "live_task_marks",
+            self.inner.live_task_marks(rule, forge, host, repo_path),
         )
         .await
     }

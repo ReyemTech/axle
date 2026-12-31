@@ -455,6 +455,83 @@ store_matrix!(
     }
 );
 
+store_matrix!(
+    linked_pr_numbers_of_repo,
+    |store: Arc<dyn Store>| async move {
+        let g = Gx::new(store.clone(), "github.com/acme/web").await;
+        g.linked(12).await;
+        g.linked(14).await;
+        let mut got = store
+            .linked_pr_numbers("acme/web", &[12, 13, 14, 15])
+            .await
+            .unwrap();
+        got.sort_unstable();
+        assert_eq!(got, [12, 14]);
+        assert!(
+            store
+                .linked_pr_numbers("acme/web", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .linked_pr_numbers("acme/other", &[12])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+);
+
+store_matrix!(live_task_marks_follow_live_tasks, |store: Arc<
+    dyn Store,
+>| async move {
+    let g = Gx::new(store.clone(), "github.com/acme/web").await;
+    let live = g.claimed_in(&g.project, "renamed").await;
+    let ended = g.claimed_in(&g.project, "ended").await;
+    g.tasks.cancel(Caller::Human, ended.id).await.unwrap();
+    let key = |repo: &str, number| PrKey {
+        forge: "github".into(),
+        host: "github.com".into(),
+        repo_path: repo.into(),
+        number,
+    };
+    for (k, task) in [
+        (key("acme/web", 1), Some(live.id)),
+        (key("acme/web", 2), Some(ended.id)),
+        (key("acme/web", 3), None),
+        (key("acme/other", 4), Some(live.id)),
+    ] {
+        let detail = match task {
+            Some(t) => serde_json::json!({ "task": t.to_string() }),
+            None => serde_json::json!({}),
+        };
+        store
+            .put_engine_mark(&EngineMarkWrite {
+                key: &k,
+                head_sha: "open",
+                rule: "pr_triage",
+                detail: &detail,
+                now: T0,
+            })
+            .await
+            .unwrap();
+    }
+    let marks = store
+        .live_task_marks("pr_triage", "github", "github.com", "acme/web")
+        .await
+        .unwrap();
+    assert_eq!(marks.iter().map(|m| m.key.number).collect::<Vec<_>>(), [1]);
+    assert!(
+        store
+            .live_task_marks("other_rule", "github", "github.com", "acme/web")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+});
+
 store_matrix!(snapshot_updates_row, |store: Arc<dyn Store>| async move {
     let g = Gx::new(store.clone(), "github.com/acme/web").await;
     let t = g.linked(12).await;

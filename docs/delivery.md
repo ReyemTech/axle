@@ -1791,6 +1791,24 @@ mentions the short id is a reference, not ownership, and never adds to such a ta
 fallback never replaces a reported or human link, and never moves a PR linked to another
 task.
 
+### Unlinked-PR triage
+
+With `delivery.triage_unlinked_prs` on (off by default, per project), each open PR among
+the repository's 50 most recently updated that is still linked to no task after the
+fallback match gets a **Triage PR #N** task in the project: no parent, no owner, no plan
+gate, normal priority, routed like any new task (the new-task wake and
+`fleet.auto_dispatch`). Its body names the PR's URL, branch and title (quoted, as the
+author's data) and asks an agent to link the PR to the task it belongs to with
+`task_update { pr }`, or to `task_create` one and link it there, then complete the triage
+task.
+
+- Drafts, PRs by bot accounts and release branches (`release-plz-*`) get none.
+- Each PR is triaged once, ever (an engine mark, `pr_triage`, decides it).
+- At most 3 triage tasks are open per project; the rest wait for later passes.
+- Axle cancels a triage task once its PR is linked to a task or closes, renamed or moved
+  under a parent or not. A triaged PR no longer among the 50 is read on its own (at most
+  one read per open triage task and pass) to see that it closed.
+
 ### PR stacks
 
 A task that ships as several PRs (`task_update { pr }` once per PR, or the branch match

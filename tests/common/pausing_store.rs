@@ -3150,6 +3150,11 @@ impl Store for PausingStore {
         self.inner.fallback_candidates(repo).await
     }
 
+    async fn linked_pr_numbers(&self, repo: &str, numbers: &[i64]) -> StoreResult<Vec<i64>> {
+        self.before("linked_pr_numbers").await;
+        self.inner.linked_pr_numbers(repo, numbers).await
+    }
+
     async fn update_pr_snapshot(
         &self,
         s: &PrSnapshot,
@@ -3918,6 +3923,19 @@ impl Store for PausingStore {
     ) -> StoreResult<Vec<EngineMark>> {
         self.before("engine_marks_of_rule").await;
         self.inner.engine_marks_of_rule(rule, keys).await
+    }
+
+    async fn live_task_marks(
+        &self,
+        rule: &str,
+        forge: &str,
+        host: &str,
+        repo_path: &str,
+    ) -> StoreResult<Vec<EngineMark>> {
+        self.before("live_task_marks").await;
+        self.inner
+            .live_task_marks(rule, forge, host, repo_path)
+            .await
     }
 
     async fn ended_followup_prs(&self) -> StoreResult<Vec<(TaskId, PrKey)>> {

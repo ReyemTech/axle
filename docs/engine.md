@@ -40,7 +40,8 @@ Four steps, in order: **observe** the forge, store a **snapshot**, **decide**, *
   later stages, releases and deployments.
 - **Project.** Right after a snapshot is stored, the **projector** writes what it says to
   Axle's own rows: the PR row's state and `mergeable` word, CI, review state, rounds and
-  findings, file reservations, stack parents, the fallback match by short id, and the
+  findings, file reservations, stack parents, the fallback match by short id (and, with
+  `delivery.triage_unlinked_prs`, a triage task for each open PR still unlinked), and the
   source's health. It records state; it never decides.
 - **Decide and act.** After each drain the rule pass runs every rule on every in-flight PR
   that has a snapshot (and for 30 minutes more on a task that just left the in-flight set).

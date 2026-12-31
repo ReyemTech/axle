@@ -19,6 +19,7 @@ pub mod review_rounds;
 pub mod signals;
 pub mod stack_order;
 pub mod stuck;
+pub mod triage;
 
 use std::sync::Arc;
 
