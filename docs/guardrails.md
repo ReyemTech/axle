@@ -234,6 +234,7 @@ GitHub Actions workflow:
     git update-ref "refs/remotes/origin/$GITHUB_BASE_REF" HEAD^1
     git symbolic-ref refs/remotes/origin/HEAD "refs/remotes/origin/$GITHUB_BASE_REF"
     out="$RUNNER_TEMP/check.json"; rc=0
+    # --skip fmt: if your rules have an `fmt` rule that another CI job already runs
     axl check --no-report --json --skip fmt > "$out" || rc=$?
     jq -r '.rules[]? | "\(.id): \(.status) \(.note // "")\n\(.output // "")"' "$out"
     jq -r '.rules[]? | select(.status=="block") | "::warning title=axl check::\(.id) blocks"' "$out"
