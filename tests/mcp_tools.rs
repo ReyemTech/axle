@@ -3528,6 +3528,11 @@ store_matrix!(fetch_inbox_lists_available_tasks, |store: Arc<
 });
 
 #[test]
+fn instructions_mention_reply_verdict() {
+    assert!(axle::install::INSTRUCTIONS.contains("`verdict: invalid`"));
+}
+
+#[test]
 fn instructions_mention_pr_report() {
     let rule = "report it at once with `task_update { id, pr: \"<url>\" }`";
     assert!(axle::mcp::INSTRUCTIONS.contains(rule));

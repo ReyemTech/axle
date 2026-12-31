@@ -3507,6 +3507,13 @@ async fn review_cap_needs(
         let number = pr.number.unwrap_or_default();
         let head = pr.head_sha.clone().unwrap_or_default();
         let short = &head[..head.len().min(7)];
+        // shortcut: next_counted() only knows clean rounds; a re-check after an all-rejected
+        // round still reads "round N of cap" here, covered by axl-9e6838b1.
+        let counted = pr.review_marks.next_counted();
+        let ask = crate::service::delivery::review_rounds::RoundAsk {
+            round: pr.review_rounds + i64::from(counted),
+            counted,
+        };
         cards.push(NeedCard {
             merge: None,
             spec_change: None,
@@ -3523,9 +3530,9 @@ async fn review_cap_needs(
             },
             task_title: None,
             preview: Some(format!(
-                "Review round {} of {cap} needed on PR #{number} at {short}: no write token, \
+                "Review {} needed on PR #{number} at {short}: no write token, \
                  so Axle cannot post the review request",
-                pr.review_rounds + 1
+                ask.label(cap)
             )),
             plan_html: None,
             plan_only: false,

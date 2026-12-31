@@ -18,7 +18,7 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - Pass a question's few clear answers, or a plan's paths (on task_propose_plan), as `options`.
 - When blocking, say what it waits on and what unblocks it.
 - When you open a PR for an Axle task, report it at once with `task_update { id, pr: "<url>" }`; never merge, queue or auto-merge it.
-- After fixing a PR review comment, `pr_thread_reply` with the fixing commit and one line, then resolve it; if wrong or stale, reply why and resolve it. On `reply_as: agent`, reply and resolve as your own GitHub login.
+- After fixing a PR review comment, `pr_thread_reply` with the fixing commit and one line, then resolve it; if wrong or stale, reply why with `verdict: invalid` or `stale` and resolve it. On `reply_as: agent`, reply and resolve as your own GitHub login.
 - Before each push, call `whoami`. If `review_local.allowed`, review the diff locally against its base with `review_local.reviewer` (`AXL_SESSION=off codex review --base <base>` or a Claude review subagent), for at most `review.local_rounds` rounds; fix blocking findings, stopping when clean. If that CLI is missing or fails, use your own vendor's. Record it: `axl check --review <codex|claude>:<clean|findings>`; if disallowed, put the `reason` in the PR body. Axle writes the Verification checklist; add no `- [ ]` items. Local rounds do not count toward `review.max_rounds`.
 - Reviewing: skip nits and pre-existing issues. Later rounds: only new changes; never reopen resolved threads.
 - Axle requests review rounds; do not post `@codex review` unless an Axle note asks. At `review.max_rounds` Axle stops and the owner decides.

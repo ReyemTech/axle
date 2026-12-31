@@ -1179,7 +1179,7 @@ CI escalation applies using the configured delay.
   or merges, or the task ends.
 - **Review round needed**: a review round is due on an open PR under the cap and Axle has no
   write token (`AXL_GITHUB_MERGE_TOKEN`) to post `@codex review`, or Codex left Axle's own
-  request unanswered (it answers only people); its agent was told to post it. With **Open the PR** and a link to the task; it goes away once Codex reviews the head.
+  request unanswered (it answers only people); its agent was told to post it. After a clean round the card says "re-check (not counted; N of M rounds used)". With **Open the PR** and a link to the task; it goes away once Codex reviews the head.
 - **GitHub App settings**: the server's check of its GitHub App (at start and daily) found
   something Axle asks for missing. The cards are split by who can act: the server admin (the
   UI of `axl serve`) gets one card for the App's own permissions, events and webhook ("GitHub
