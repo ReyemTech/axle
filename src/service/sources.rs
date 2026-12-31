@@ -281,7 +281,13 @@ pub async fn subscribe(
         Some(s) => {
             let same = s.revision == revision && s.path == path && s.reference == reference;
             let seen = same.then_some(s.seen_commit).flatten();
-            (s.id, widen(s.applies_to, applies_to), seen)
+            // A guarded put widens against the live row in SQL; widening with the snapshot
+            // here would restore what a `--replace` meanwhile narrowed.
+            let applies_to = match guard {
+                Some(_) => applies_to,
+                None => widen(s.applies_to, applies_to),
+            };
+            (s.id, applies_to, seen)
         }
         None => (Uuid::now_v7(), applies_to, None),
     };
@@ -1041,30 +1047,38 @@ async fn save_checked(
 /// `axl sources add`: check the spec, then subscribe at the resolved commit. Adding a
 /// subscribed repo again sets its ref, path and mode and widens where it applies; it keeps its
 /// policy, audience and commit: the ref's head goes through the poll's rules like a refresh
-/// (`resave`), so it lands only with a card or as an `auto` update may.
+/// (`resave`), so it lands only with a card or as an `auto` update may. With `replace`,
+/// `applies_to` replaces where it applies instead (`--replace`), which can narrow it.
+#[allow(clippy::too_many_arguments)]
 pub async fn add(
     store: &dyn Store,
     transport: &crate::delivery::engine::github::transport::Transport,
     spec: &str,
     mode: Mode,
     applies_to: serde_json::Value,
+    replace: bool,
     now: OffsetDateTime,
 ) -> StoreResult<(AgentSource, Checked)> {
     let checked = check(transport, spec).await?;
     if let Some(s) = find_source(store.list_sources().await?, &checked.repo) {
         let poll = s.policy != "pin";
-        return resave(
+        let (mut source, checked) = resave(
             store,
             transport,
             s,
             &checked.reference,
             &checked.path,
             mode,
-            applies_to,
+            applies_to.clone(),
             poll,
             now,
         )
-        .await;
+        .await?;
+        if replace && store.set_source_applies_to(source.id, &applies_to).await? {
+            source.auto_install &= applies_to == "all";
+            source.applies_to = applies_to;
+        }
+        return Ok((source, checked));
     }
     let source = save_checked(
         store,
@@ -1096,7 +1110,8 @@ pub async fn refresh(
     let s = find_source(store.list_sources().await?, repo).ok_or(StoreError::NotFound("source"))?;
     let (reference, path) = (s.reference.clone(), s.path.clone());
     let mode = parse_word(&s.mode).unwrap_or(Mode::Auto);
-    let (applies_to, poll) = (s.applies_to.clone(), s.policy == "auto");
+    // Adds no project: the save keeps where the live row applies.
+    let (applies_to, poll) = (serde_json::json!([]), s.policy == "auto");
     resave(
         store, transport, s, &reference, &path, mode, applies_to, poll, now,
     )

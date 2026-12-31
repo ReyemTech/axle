@@ -4,7 +4,8 @@ Axle stores one source per repository in each workspace. A source records its re
 subdirectory, ref and resolved commit, update policy (`pin`, `review`, or `auto`), delivery
 mode (`auto`, `serve`, or `install`), project applicability, audience, and the live and seen
 commits. Subscription requests must provide a full resolved commit SHA. Adding the same repo
-again updates its ref, path and mode and widens a project list (`all` covers every project);
+again updates its ref, path and mode and widens a project list (`all` covers every project),
+or with `--replace` sets it to exactly the new list ([narrowing a source](#narrowing-a-source));
 it keeps its policy and commit, and the ref's head goes through the poll below, so it lands
 only with a card or as an `auto` update may. Once it follows another ref or path, the open update cards
 written for the old one are superseded, and approving one that is still on screen is refused
@@ -149,6 +150,16 @@ fetched by a command (`"source": "command"`, or a `command` in the entry's `sour
 show on the install card (**Command source**, **Headers helper**). The official
 marketplace (`axl install` sets up Axle's plugin), `serve` sources and sources the project
 turned off are not asked about.
+
+## Narrowing a source
+
+A plain re-add only widens: `all` stays `all`. To narrow a source, add it again with
+`--replace` (`axl sources add acme/market --replace --project github.com/acme/web`, or
+`"replace": true` on `POST /v1/admin/sources`). Where it applies becomes exactly the new
+list. Projects dropped from it stop getting its skills and its install questions. The
+install approval is kept, since it is for the commit, not the projects. Narrowing from `all`
+turns auto-install off (it is for workspace sources only), and each kept project asks once,
+because a machine-wide answer to the `all` question does not cover a project question.
 
 ## Updating installed plugins
 

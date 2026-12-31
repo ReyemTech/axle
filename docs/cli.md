@@ -1333,7 +1333,7 @@ without a restart.
 ## `axl sources`
 
 ```sh
-axl sources add <owner/repo[@ref][:path]> (--workspace | --all | --project <key>...) [--mode auto|serve|install] [--json] [--no-browser]
+axl sources add <owner/repo[@ref][:path]> (--workspace | --all | --project <key>...) [--mode auto|serve|install] [--replace] [--json] [--no-browser]
 axl sources list [--json] [--no-browser]
 axl sources refresh <owner/repo> [--json] [--no-browser]
 axl sources remove <owner/repo> [--json] [--no-browser]
@@ -1359,7 +1359,10 @@ approve in the browser.
   repository you already have, it sets the new ref, path and mode and widens where it
   applies; its policy and commit stay. The ref's head then goes through the same poll as
   `refresh`: a `review` source, or an `auto` one the rules refuse, gets an update card in
-  Needs you, and a `pin` source does not move.
+  Needs you, and a `pin` source does not move. With `--replace`, where it applies is set to
+  exactly the scope you give instead of widened, so `--replace --project <key>` narrows an
+  `all` source to that project (and turns its auto-install off); see
+  [narrowing a source](sources.md#narrowing-a-source).
 - **`list`** shows each source with its ref, path, commit, mode, policy and where it applies,
   then the sources config files name, read-only, each with the file it comes from (`from` in
   `--json`: `axle.toml` or `.axle/config.toml`; `null` for one added here). Every entry of

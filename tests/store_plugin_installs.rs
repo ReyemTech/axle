@@ -1043,3 +1043,97 @@ store_matrix!(
         assert_eq!(asks().await, [("aid".to_string(), "machine", machine)]);
     }
 );
+
+store_matrix!(replacing_applies_to_narrows_a_source, |store: Arc<
+    dyn Store,
+>| async move {
+    use axle::service::plugin_asks::for_session;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let web = store
+        .upsert_project("github.com/acme/web", "web", now)
+        .await
+        .unwrap();
+    let api = store
+        .upsert_project("github.com/acme/api", "api", now)
+        .await
+        .unwrap();
+    let market = store
+        .put_source(&source("acme/market", "install", json!("all")))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .set_source_auto_install(market.id, true)
+            .await
+            .unwrap()
+    );
+    approve(&*store, "acme/market", &["tool"], json!([])).await;
+    for p in [&web, &api] {
+        record(&*store, "mac", "claude-code", Some(p), &[], now)
+            .await
+            .unwrap();
+    }
+    store
+        .put_plugin_answer(&axle::store::PluginAnswer {
+            host: "mac".into(),
+            harness: "claude-code".into(),
+            project_id: None,
+            repo: "acme/market".into(),
+            plugin: "tool".into(),
+            answer: "never".into(),
+            approved_commit: LIVE.into(),
+            version: None,
+            answered_at: now,
+        })
+        .await
+        .unwrap();
+    let asks = |p: axle::domain::Project| {
+        let store = store.clone();
+        async move {
+            for_session(&*store, "mac", "claude-code", Some(&p), None, now)
+                .await
+                .unwrap()
+                .asks
+                .into_iter()
+                .map(|a| (a.plugin, a.scope))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(asks(web.clone()).await.is_empty());
+    let only_web = json!([web.id.to_string()]);
+
+    // A plain re-put merges: "all" wins.
+    let again = store
+        .put_source(&source("acme/market", "install", only_web.clone()))
+        .await
+        .unwrap();
+    assert_eq!(again.applies_to, json!("all"));
+    assert!(again.auto_install);
+
+    // A replace narrows it and turns auto-install off.
+    assert!(
+        store
+            .set_source_applies_to(market.id, &only_web)
+            .await
+            .unwrap()
+    );
+    let got = store
+        .list_sources()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|s| s.repo == "acme/market")
+        .unwrap();
+    assert_eq!(got.applies_to, only_web);
+    assert!(!got.auto_install);
+    // The install approval stands: web, no longer covered by the machine-wide Never, asks
+    // once; api, dropped, gets nothing.
+    assert_eq!(asks(web).await, [("tool".to_string(), "project")]);
+    assert!(asks(api).await.is_empty());
+    assert!(
+        !store
+            .set_source_applies_to(uuid::Uuid::now_v7(), &only_web)
+            .await
+            .unwrap()
+    );
+});

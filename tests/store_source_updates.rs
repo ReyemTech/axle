@@ -864,6 +864,7 @@ store_matrix!(re_adding_an_untrusted_source_opens_a_card, |store: Arc<
         &format!("{repo}@main"),
         axle::service::sources::Mode::Serve,
         json!("all"),
+        false,
         now(),
     )
     .await
@@ -958,6 +959,7 @@ store_matrix!(
             &format!("{repo}@main"),
             axle::service::sources::Mode::Install,
             json!("all"),
+            false,
             now(),
         )
         .await
@@ -973,6 +975,64 @@ store_matrix!(
         assert_eq!(card["reasons"], json!(["install mode is always reviewed"]));
     }
 );
+
+store_matrix!(
+    re_adding_with_replace_narrows_where_it_applies,
+    |store: Arc<dyn Store>| async move {
+        let repo = "acme/skills";
+        let stub = moved_auto(&*store, repo, &[(SKILL, "2", &skill("new"))]).await;
+        let only = json!([uuid::Uuid::now_v7().to_string()]);
+        let add = |replace| {
+            let (store, stub, only) = (store.clone(), stub.clone(), only.clone());
+            async move {
+                axle::service::sources::add(
+                    &*store,
+                    &transport(&stub),
+                    &format!("{repo}@main"),
+                    axle::service::sources::Mode::Auto,
+                    only,
+                    replace,
+                    now(),
+                )
+                .await
+                .unwrap()
+                .0
+            }
+        };
+        assert_eq!(add(false).await.applies_to, json!("all"));
+        assert_eq!(add(true).await.applies_to, only);
+        assert_eq!(source(&*store, repo).await.applies_to, only);
+    }
+);
+
+store_matrix!(a_stale_refresh_does_not_undo_a_replace, |store: Arc<
+    dyn Store,
+>| async move {
+    let repo = "acme/skills";
+    let stub = GithubStub::start().await;
+    commit_files(&stub, repo, A, &[(SKILL, "1", &skill("old"))]);
+    head(&stub, repo, A);
+    stub.get(
+        &format!("/repos/{repo}/commits?per_page=1&sha={A}"),
+        vec![StubResponse::ok(json!([{ "sha": A }]))],
+    );
+    let live = subscribe(&*store, repo, "review").await;
+    let paused = common::pausing_store::PausingStore::new(store.clone());
+    let mut hold = paused.pause_at("put_source_guarded");
+    // The refresh read the source while it applied to "all" ...
+    let refresh = tokio::spawn({
+        let (paused, t) = (paused.clone(), transport(&stub));
+        async move { axle::service::sources::refresh(&*paused, &t, repo, now()).await }
+    });
+    hold.reached().await;
+    // ... and an owner's `--replace` narrows it before the refresh saves.
+    let only = json!([uuid::Uuid::now_v7().to_string()]);
+    assert!(store.set_source_applies_to(live.id, &only).await.unwrap());
+    hold.resume();
+    let (saved, _) = refresh.await.unwrap().unwrap();
+    assert_eq!(saved.applies_to, only);
+    assert_eq!(source(&*store, repo).await.applies_to, only);
+});
 
 store_matrix!(
     re_adding_with_a_new_ref_supersedes_the_old_refs_cards,
@@ -995,6 +1055,7 @@ store_matrix!(
             &format!("{repo}@dev"),
             axle::service::sources::Mode::Serve,
             json!("all"),
+            false,
             now(),
         )
         .await
@@ -1040,6 +1101,7 @@ store_matrix!(
                 &format!("{repo}@dev"),
                 axle::service::sources::Mode::Serve,
                 json!("all"),
+                false,
                 now(),
             )
             .await

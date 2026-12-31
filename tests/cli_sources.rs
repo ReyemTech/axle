@@ -95,6 +95,7 @@ async fn add_list_validate_and_remove() {
         spec: "acme/skills@main".into(),
         mode: "auto".into(),
         projects: vec![],
+        replace: false,
     })
     .await;
     assert!(

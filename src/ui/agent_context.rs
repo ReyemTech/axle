@@ -698,6 +698,7 @@ pub async fn add_source(
         &form.repo,
         mode,
         applies_to,
+        false,
         state.clock.now(),
     )
     .await

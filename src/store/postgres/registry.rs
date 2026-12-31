@@ -134,6 +134,18 @@ impl PostgresStore {
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
     }
+    pub(super) async fn set_source_applies_to(
+        &self,
+        id: Uuid,
+        applies_to: &serde_json::Value,
+    ) -> StoreResult<bool> {
+        let mut tx = self.db.write().await?;
+        let done = sqlx::query("UPDATE sources SET applies_to=$2,auto_install=auto_install AND $2::jsonb='\"all\"'::jsonb WHERE scope_id=axl_current_scope() AND id=$1")
+            .bind(id).bind(applies_to)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
     pub(super) async fn remove_source(&self, id: Uuid) -> StoreResult<()> {
         let mut tx = self.db.write().await?;
         sqlx::query("DELETE FROM sources WHERE scope_id=axl_current_scope() AND id=$1")

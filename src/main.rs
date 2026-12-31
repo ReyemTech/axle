@@ -764,6 +764,10 @@ enum SourcesCommand {
         /// For this project (its key, e.g. github.com/acme/web); repeat for several
         #[arg(long, value_name = "KEY")]
         project: Vec<String>,
+        /// On a subscribed repo: set where it applies to exactly these projects instead of
+        /// widening it (narrowing to projects also turns auto-install off)
+        #[arg(long)]
+        replace: bool,
     },
     /// The sources, with config files' read-only ones: ref, commit, mode, policy and where each applies
     List,
@@ -1741,11 +1745,13 @@ async fn sources(command: SourcesCommand, json: bool, no_browser: bool) -> CliRe
             spec,
             mode,
             project,
+            replace,
             ..
         } => Cmd::Add {
             spec,
             mode,
             projects: project,
+            replace,
         },
         SourcesCommand::List => Cmd::List,
         SourcesCommand::Refresh { repo } => Cmd::Refresh(repo),
