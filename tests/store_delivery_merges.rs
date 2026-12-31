@@ -1724,4 +1724,25 @@ store_matrix!(outcomes_by_project_match_the_filtered_read, |store: Arc<
             .collect();
         assert_eq!(mine, filtered, "project {}", p.key);
     }
+    let days = |project| {
+        let store = store.clone();
+        async move {
+            let rows = store
+                .delivery_followup_days(&DeliveryMergeFilter {
+                    project,
+                    since,
+                    until,
+                })
+                .await
+                .unwrap();
+            rows.iter().map(|day| day.counts.merges).sum::<i64>()
+        }
+    };
+    assert_eq!(days(Some(a)).await, 3, "task-linked and aliased projects");
+    assert_eq!(days(Some(b)).await, 1, "delivery repo project");
+    assert_eq!(
+        days(None).await,
+        5,
+        "all-project view keeps unassigned merge"
+    );
 });

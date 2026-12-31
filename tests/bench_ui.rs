@@ -781,7 +781,7 @@ bench_matrix!(
         }
         #[cfg(feature = "pg-tests")]
         if let common::RawDb::Postgres(pool) = &raw {
-            metrics_plans(pool, seeder.now).await;
+            metrics_plans(pool, seeder.now, one).await;
         }
     }
 );
@@ -789,7 +789,7 @@ bench_matrix!(
 /// `EXPLAIN (ANALYZE, BUFFERS)` of `/ui/metrics`' heaviest Postgres statements, every
 /// project, over 30 days (the follow-up days over 180, as the 90-day page reads them).
 #[cfg(feature = "pg-tests")]
-async fn metrics_plans(pool: &sqlx::PgPool, now: time::OffsetDateTime) {
+async fn metrics_plans(pool: &sqlx::PgPool, now: time::OffsetDateTime, project: uuid::Uuid) {
     use axle::store::postgres::{PROCESS_METRICS_QUERIES as Q, metrics_sql as sql};
     use time::Duration;
     let scope: uuid::Uuid = sqlx::query_scalar("SELECT axl_current_scope()")
@@ -823,6 +823,23 @@ async fn metrics_plans(pool: &sqlx::PgPool, now: time::OffsetDateTime) {
         .await
         .expect("explain");
     print("delivery_followup_days (180 days)", plan);
+    let plan: Vec<String> = sqlx::query_scalar(explain(sql::FOLLOWUP_DAYS_FOR_PROJECT))
+        .bind(now - Duration::days(180))
+        .bind(now)
+        .bind(project)
+        .bind(axle::store::DAY_US)
+        .fetch_all(pool)
+        .await
+        .expect("explain filtered follow-up days");
+    print("delivery_followup_days (180 days, one project)", plan);
+    let plan: Vec<String> = sqlx::query_scalar(explain(sql::VELOCITY_MERGES_FOR_PROJECT))
+        .bind(now - Duration::days(90))
+        .bind(now)
+        .bind(project)
+        .fetch_all(pool)
+        .await
+        .expect("explain filtered velocity merges");
+    print("velocity_merges (90 days, one project)", plan);
     for (label, s) in window {
         let plan: Vec<String> = sqlx::query_scalar(explain(s))
             .bind(since)

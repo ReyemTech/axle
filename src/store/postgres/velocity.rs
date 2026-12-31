@@ -73,12 +73,29 @@ pub const WIP_SPANS: &str =
         AND ($3::uuid IS NULL OR t.project_id = $3::uuid)
       ORDER BY s.started_at, s.id";
 
+/// Project-filtered `velocity_merges`; preserve the stored project in the output while
+/// resolving task-link attribution only for matching the requested canonical project.
+pub const VELOCITY_MERGES_FOR_PROJECT: &str = "SELECT m.project_id, m.repo, m.number, m.title,
+              m.merged_at, m.opened_at, m.additions, m.deletions
+         FROM delivery_merges m
+         LEFT JOIN task_prs t
+           ON t.scope_id = axl_current_scope() AND t.repo = m.repo AND t.number = m.number
+         JOIN projects project
+           ON project.scope_id = axl_current_scope()
+          AND project.id = COALESCE(t.project_id, m.project_id)
+          AND (project.id = $3::uuid OR project.merged_into = $3::uuid)
+        WHERE m.scope_id = axl_current_scope() AND NOT m.is_release
+          AND m.merged_at >= $1 AND m.merged_at < $2
+        ORDER BY m.merged_at, m.repo, m.number";
+
 impl PostgresStore {
     pub(super) async fn velocity_merges(
         &self,
         filter: &DeliveryMergeFilter,
     ) -> StoreResult<Vec<VelocityMerge>> {
-        let rows = sqlx::query(
+        let statement = if filter.project.is_some() {
+            VELOCITY_MERGES_FOR_PROJECT
+        } else {
             "SELECT m.project_id, m.repo, m.number, m.title, m.merged_at, m.opened_at,
                     m.additions, m.deletions
                FROM delivery_merges m
@@ -94,13 +111,14 @@ impl PostgresStore {
                                 AND t.number = m.number
                               LIMIT 1),
                             m.project_id)))
-              ORDER BY m.merged_at, m.repo, m.number",
-        )
-        .bind(filter.since)
-        .bind(filter.until)
-        .bind(filter.project.map(|p| p.as_uuid()))
-        .fetch_all(&mut *self.db.read().await?)
-        .await?;
+              ORDER BY m.merged_at, m.repo, m.number"
+        };
+        let rows = sqlx::query(statement)
+            .bind(filter.since)
+            .bind(filter.until)
+            .bind(filter.project.map(|p| p.as_uuid()))
+            .fetch_all(&mut *self.db.read().await?)
+            .await?;
         rows.iter()
             .map(|r| {
                 Ok(VelocityMerge {
