@@ -7,6 +7,38 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/ReyemTech/axle/compare/v0.4.2...v0.4.3) - 2026-12-31
+
+### Added
+
+- *(delivery)* let an extension tick a PR checklist item
+- *(delivery)* show the parent's specs on step PR checklists
+- report project config sync failures
+- re-checks after a clean or rejected round don't count toward review.max_rounds (axl-b9ea19a4)
+
+### Fixed
+
+- *(delivery)* refuse ticks for unconfigured checklist items
+- *(delivery)* wake the engine after a checklist item tick
+- *(hook)* trim the harness rules so the owner block keeps room
+- *(ui)* separate the rose chart colour from red
+- *(ui)* wrap and thin chart x labels to fit
+- *(delivery)* refetch zero-count file lists and clear every false zero
+- *(delivery)* keep per-file line counts from the PR files list
+- close plan auto approval gaps
+- use config snapshot commit sha
+- *(ui)* keep chart line end labels apart
+- *(ui)* keep bulk backlog titles out of the station column
+- give each finding thread one review round, and no cap card when a re-check is still due (axl-b9ea19a4)
+- trust verdict markers only from Axle's or the PR author's replies (axl-b9ea19a4)
+- renew the webhook delivery lease while a delivery runs
+
+### Other
+
+- *(ui)* bound the metrics reads and batch the bulk start preview
+- Merge pull request #907 from ReyemTech/axl-2a072d89
+- *(ui)* read the engine page's merge guards and rule owners in one read each
+
 ## [0.4.2](https://github.com/ReyemTech/axle/compare/v0.4.1...v0.4.2) - 2026-12-30
 
 ### Added
