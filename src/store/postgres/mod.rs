@@ -1005,7 +1005,7 @@ impl Store for PostgresStore {
 
     async fn claim_review_job(
         &self,
-        claimer: super::ReviewClaimer,
+        claimer: super::ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<super::ReviewJob>> {

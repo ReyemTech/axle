@@ -958,7 +958,7 @@ pub trait Store: Send + Sync {
     /// the attempt. `None` when nothing is claimable.
     async fn claim_review_job(
         &self,
-        claimer: ReviewClaimer,
+        claimer: ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>>;

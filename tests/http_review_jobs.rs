@@ -1,5 +1,5 @@
-//! `/v1/review-jobs`: a worker claims a queued job, renews it, and posts a receipt only
-//! while it holds the lease and the PR's head is still the job's.
+//! `/v1/review-jobs`: a worker claims a queued job, renews or releases it, and posts a
+//! receipt only while it holds the lease and the PR's head is still the job's.
 
 use crate::common;
 
@@ -242,7 +242,7 @@ async fn a_worker_claims_renews_and_posts_a_receipt() {
 }
 
 #[tokio::test]
-async fn claim_filter_selects_reviewer_and_omitted_filter_keeps_oldest_behavior() {
+async fn claim_filters_by_reviewer_and_skip_and_takes_no_body() {
     let app = app().await;
     let (task, codex_id) = app.queued().await;
     let claude_id = app
@@ -262,17 +262,32 @@ async fn claim_filter_selects_reviewer_and_omitted_filter_keeps_oldest_behavior(
         .await
         .unwrap();
     let (_, worker) = app.state.auth.create("reviewer").await.unwrap();
+    let claim = "/v1/review-jobs/claim";
 
+    let (status, body) = app.post(&worker, claim, json!({"reviewer":"bard"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = app.post(&worker, claim, json!({"reviewer":"claude"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job"]["id"], json!(claude_id.id));
+    // A skipped job is not handed out.
     let (status, body) = app
-        .post(
-            &worker,
-            "/v1/review-jobs/claim",
-            json!({"reviewer":"claude"}),
-        )
+        .post(&worker, claim, json!({"reviewer":null,"skip":[codex_id]}))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["job"]["id"], json!(claude_id));
-    let (_, omitted) = app.post(&worker, "/v1/review-jobs/claim", json!({})).await;
+    assert_eq!(body["job"], Value::Null);
+    // No body at all, as an older worker sends: any job.
+    let res = router(app.state.clone())
+        .oneshot(
+            Request::post(claim)
+                .header(header::AUTHORIZATION, format!("Bearer {worker}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let omitted: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(omitted["job"]["id"], json!(codex_id));
 }
 

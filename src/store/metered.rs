@@ -3937,7 +3937,7 @@ impl Store for MeteredStore {
 
     async fn claim_review_job(
         &self,
-        claimer: ReviewClaimer,
+        claimer: ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: Duration,
     ) -> StoreResult<Option<ReviewJob>> {

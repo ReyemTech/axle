@@ -40,7 +40,7 @@ internal, it may change between releases.
 | `POST /v1/models` | bearer token | Report the models a session's harness can run (`work.planning_model`'s "best") |
 | `POST /v1/delivery/report` | bearer token | A released or deployed signal (`axl report`) |
 | `POST /v1/review-jobs/claim` | agent token | Lease the oldest [review job](#local-reviewer-v1review-jobs) this token may run |
-| `POST /v1/review-jobs/{id}/release` | agent token | Return a live review job claim to the queue |
+| `POST /v1/review-jobs/{id}/release` | agent token | Hand a held review job back to the queue |
 | `POST /v1/review-jobs/{id}/renew` | agent token | Extend a held review job's lease |
 | `POST /v1/review-jobs/{id}/receipt` | agent token | Post a review job's findings |
 | `POST /hooks/delivery/{hook_id}` | HMAC signature | A project's signed delivery webhook |
@@ -310,11 +310,12 @@ local review (`codex review --base <base_sha>` or Claude) on a clean checkout of
 and posts a receipt. Agent tokens only (a node, run or operator token gets 403
 `review jobs need an agent token`); the worker sends no session.
 
-**`POST /v1/review-jobs/claim`** accepts an optional `{"reviewer":"codex"}` or
-`{"reviewer":"claude"}` filter, leases the oldest matching claimable job for 10 minutes, and
-answers `{"job": {...}}`, or `{"job": null}` when there is none. Omitting the filter keeps the
-oldest-job behavior. A token that a session of
-the task's claimer uses never gets that task's job, so an author never reviews its own change.
+**`POST /v1/review-jobs/claim`** leases the oldest claimable job for 10 minutes and answers
+`{"job": {...}}`, or `{"job": null}` when there is none. The body is optional:
+`{"reviewer": "codex"|"claude", "skip": ["<job id>", …]}` takes only a job that asks for that
+reviewer (400 for another name) and none of the listed jobs (a worker lists the ones it already
+tried); no body, or `null`, takes any. A token that a session of the task's claimer uses never
+gets that task's job, so an author never reviews its own change.
 
 ```json
 {"job": {"id": "0194…", "task_id": "…", "repo": "acme/web", "number": 7,
@@ -327,9 +328,10 @@ the task's claimer uses never gets that task's job, so an author never reviews i
 `{"lease_until"}`. 409 when this token no longer holds the job under that lease token
 (finished, cancelled by a push, or taken over after the lease lapsed): stop the review.
 
-**`POST /v1/review-jobs/{id}/release`** `{"lease_token"}` immediately returns a live claim to
-the queue and answers `{"released":true}`. It is authorized only for the current lease holder;
-409 means the lease is stale or belongs to another token. Releasing does not consume an attempt.
+**`POST /v1/review-jobs/{id}/release`** `{"lease_token"}` hands a job the worker will not run
+back to the queue at once: `{"released": true}`, and the next claim can take it. The claim's
+attempt is given back. 409 when this token no longer holds the job under that lease token
+(finished, cancelled, lapsed or taken over).
 
 **`POST /v1/review-jobs/{id}/receipt`**:
 

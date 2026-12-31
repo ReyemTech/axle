@@ -99,6 +99,13 @@ pub async fn uninstall(env: &mut InstallEnv<'_>, args: UninstallArgs) -> Result<
         problems.push(format!("could not revoke this machine's token: {e}"));
     }
 
+    // The reviewer worker's unit (`axl service install --reviewer`) is in no manifest.
+    if (args.harness.is_empty() || args.service)
+        && let Err(e) = remove_reviewer(env)
+    {
+        problems.push(e);
+    }
+
     if args.service
         && let Err(e) = remove_service(env, &dir, args.purge)
     {
@@ -266,6 +273,21 @@ fn prune_empty_dirs(path: &Path) {
     let _ = std::fs::remove_dir(path);
 }
 
+/// Stops and removes the reviewer worker's unit, when there is one.
+fn remove_reviewer(env: &mut InstallEnv<'_>) -> Result<(), String> {
+    // No service manager: no unit can exist.
+    let Some(Ok(unit)) = env.reviewer_service.map(|factory| factory()) else {
+        return Ok(());
+    };
+    if matches!(unit.status(), Ok(crate::daemon::ServiceState::NotInstalled)) {
+        return Ok(());
+    }
+    unit.uninstall()
+        .map_err(|e| format!("could not remove the reviewer worker: {e}"))?;
+    super::flow::current().say(env.out, Level::Success, "Reviewer worker: removed");
+    Ok(())
+}
+
 fn remove_service(env: &mut InstallEnv<'_>, dir: &AxlDir, purge: bool) -> Result<(), String> {
     let f = super::flow::current();
     let service = (env.service)().map_err(|e| e.to_string())?;
@@ -276,12 +298,6 @@ fn remove_service(env: &mut InstallEnv<'_>, dir: &AxlDir, purge: bool) -> Result
             spinner.error("Background service: not removed");
             return Err(format!("could not remove the service: {e}"));
         }
-    }
-    if let Some(factory) = env.reviewer_service {
-        let reviewer = factory().map_err(|e| e.to_string())?;
-        reviewer
-            .uninstall()
-            .map_err(|e| format!("could not remove the reviewer service: {e}"))?;
     }
     if !f.styled() {
         let _ = writeln!(env.out, "Service removed");

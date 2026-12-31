@@ -211,12 +211,14 @@ impl ReviewJobService {
         }
     }
 
-    /// Leases the oldest job `token` may review (never its own agent's work), if any.
+    /// Leases the oldest job `token` may review (never its own agent's work), if any: only
+    /// one asking for `reviewer` when given, and none of `skip`.
     pub async fn claim(
         &self,
         token: TokenId,
         agent: Option<AgentId>,
         reviewer: Option<crate::store::ReviewerKind>,
+        skip: &[Uuid],
     ) -> Result<Option<ClaimedJob>, ReviewJobError> {
         let job = self
             .store
@@ -225,6 +227,7 @@ impl ReviewJobService {
                     token,
                     agent,
                     reviewer,
+                    skip,
                 },
                 self.clock.now(),
                 LEASE,

@@ -392,14 +392,15 @@ axl uninstall --statusline
 Removes what `axl install` added to each harness, using the manifest it kept. Edits you made
 to those files are left alone. Without `--harness` it also removes every
 [git guard](#git-pre-commit-guard) it recorded and puts back the statusline the
-[statusline reader](#claude-code-statusline-reader) wrapped. On a [fleet node](#axl-node)
+[statusline reader](#claude-code-statusline-reader) wrapped, and stops and removes the
+[reviewer worker](#axl-reviewer) service (`axl service install --reviewer`). On a [fleet node](#axl-node)
 it also drains the node, waits for its runs to finish, and removes the node service and the
 Codex fleet profile (`~/.codex/axl-fleet.config.toml`); the node's settings and token stay.
 
 | Flag | Meaning |
 |---|---|
 | `--harness NAME` | Only undo this harness (repeatable). |
-| `--service` | Also stop and remove the local background service and local reviewer worker. The database is kept. |
+| `--service` | Also stop and remove the local background service (and the reviewer worker). The database is kept. |
 | `--purge` | With `--service`: also delete the local database. |
 | `--revoke` | Revoke this machine's token on the server and forget it. |
 | `--git-guard` | Only remove the git pre-commit and pre-push guards, in every repository they were installed in. |
@@ -1645,18 +1646,18 @@ said so plainly. For Codex that is a `[P0]`–`[P3]` finding list, or a final me
 `{"findings": [...]}` and anything else is refused. A reply that is neither counts as a
 failed review: no receipt, its first lines go to the log, and the worker backs off.
 
-A job it cannot run gets no receipt: no checkout of the repository here, a reviewer that
-fails, times out, gives a reply it does not recognise, or loses its lease (a push moved the
-PR on). The worker releases its claim immediately so another worker can take it; this worker
-does not try that job again. With no
-job, or after a job it could not review, it waits 15 seconds, doubling to 5 minutes,
-before the next claim.
+A job it will not run (no checkout of the repository here) goes straight back to the queue
+for another worker. A review that fails, times out, gives a reply it does not recognise, or
+loses its lease (a push moved the PR on) gets no receipt; its lease lapses after 10 minutes,
+and the failed attempt counts towards the job's limit. Either way this worker does not try
+that job again: its claims leave out every job it already tried. With no job, or after a
+job it could not review, it waits 15 seconds, doubling to 5 minutes, before the next claim.
 
 | Flag | Meaning |
 |---|---|
 | `--once` | Take at most one job, then exit: 0 when there was none or its receipt was posted, 1 otherwise. |
 | `--repo PATH` | A checkout to look for a job's repository in first; repeat for several. |
-| `--reviewer codex\|claude` | Review only jobs that ask for this reviewer (`review.local_reviewer`); claims are filtered so other jobs stay available to their workers. |
+| `--reviewer codex\|claude` | Claim only jobs that ask for this reviewer (`review.local_reviewer`), leaving the others to their workers. |
 
 `axl service install --reviewer` runs it in the background ([`axl service`](#axl-service)).
 

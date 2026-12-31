@@ -379,19 +379,20 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed scopes reply".into()))
     }
 
-    /// `POST /v1/review-jobs/claim`: the oldest review job this token may run, leased to it,
-    /// or `None` when there is none.
+    /// `POST /v1/review-jobs/claim`: the oldest review job this token may run (asking for
+    /// `reviewer` when given, none of `skip`), leased to it, or `None` when there is none.
     pub async fn review_job_claim(
         &self,
         token: &str,
         reviewer: Option<&str>,
+        skip: &[uuid::Uuid],
     ) -> Result<Option<ReviewJob>, ClientError> {
         let res = self
             .send(
                 self.client
                     .post(self.url("/v1/review-jobs/claim"))
                     .bearer_auth(token)
-                    .json(&json!({"reviewer": reviewer})),
+                    .json(&json!({"reviewer": reviewer, "skip": skip})),
             )
             .await?;
         let body = ok_body(res).await?;
@@ -399,7 +400,8 @@ impl Api {
             .map_err(|_| ClientError::Server("malformed review job reply".into()))
     }
 
-    /// `POST /v1/review-jobs/{id}/release`: immediately returns a held job to the queue.
+    /// `POST /v1/review-jobs/{id}/release`: returns a held job to the queue at once; `false`
+    /// when the lease is already lost (409).
     pub async fn review_job_release(
         &self,
         token: &str,

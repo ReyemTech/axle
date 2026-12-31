@@ -981,7 +981,7 @@ impl Store for SqliteStore {
 
     async fn claim_review_job(
         &self,
-        claimer: super::ReviewClaimer,
+        claimer: super::ReviewClaimer<'_>,
         now: OffsetDateTime,
         lease_for: TimeDuration,
     ) -> StoreResult<Option<super::ReviewJob>> {

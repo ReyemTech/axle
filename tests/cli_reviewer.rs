@@ -239,7 +239,7 @@ async fn once_without_a_job_exits_zero() {
 }
 
 #[tokio::test]
-async fn a_job_without_a_local_checkout_gets_no_receipt() {
+async fn a_job_without_a_local_checkout_is_released() {
     let tmp = tempfile::tempdir().unwrap();
     let (url, shared) = server(Some(json!({
         "id": "0194d000-0000-7000-8000-000000000002", "repo": "acme/elsewhere", "number": 1,
@@ -257,9 +257,16 @@ async fn a_job_without_a_local_checkout_gets_no_receipt() {
     .await;
     assert_eq!(code, 1);
     let calls = shared.lock().unwrap().calls.clone();
-    assert!(
-        calls.iter().all(|(k, _)| k == "claim"),
-        "no receipt: {calls:?}"
+    // Not runnable here: straight back to the queue under its lease, no receipt.
+    assert_eq!(
+        calls,
+        vec![
+            ("claim".to_string(), json!({"reviewer": null, "skip": []})),
+            (
+                "release 0194d000-0000-7000-8000-000000000002".to_string(),
+                json!({"lease_token": "0194d000-0000-7000-8000-0000000000bb"})
+            ),
+        ]
     );
 }
 
@@ -287,48 +294,50 @@ async fn a_job_for_another_reviewer_is_left_alone() {
     .await;
     assert_eq!(code, 1);
     let calls = shared.lock().unwrap().calls.clone();
-    assert!(
-        calls.iter().all(|(k, _)| k == "claim"),
-        "no receipt: {calls:?}"
+    // The claim asks for Claude jobs; a server older than that filter hands this one over
+    // anyway, and it goes back to the queue unreviewed.
+    let kinds: Vec<&str> = calls.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(
+        kinds,
+        ["claim", "release 0194d000-0000-7000-8000-000000000003"],
+        "{calls:?}"
     );
-    assert!(
-        calls.iter().any(|(k, _)| k.starts_with("release ")),
-        "claim returned to queue: {calls:?}"
-    );
+    assert_eq!(calls[0].1["reviewer"], "claude");
     assert!(!bin.join("args").exists(), "claude never ran");
 }
 
 #[tokio::test]
-async fn worker_filters_claim_and_releases_when_repository_is_unavailable() {
+async fn a_failed_review_is_not_released() {
     let tmp = tempfile::tempdir().unwrap();
-    let id = "0194d000-0000-7000-8000-000000000004";
-    let lease = "0194d000-0000-7000-8000-0000000000dd";
+    let checkout = tmp.path().join("web");
+    let (base_sha, head_sha) = repo(&checkout);
+    let bin = tmp.path().join("bin");
+    common::fake_bin::fake_bin(
+        &bin,
+        "codex",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"codex-cli 9.9.9\"; exit 0; fi\n\
+         echo boom >&2\nexit 1\n",
+    );
     let (url, shared) = server(Some(json!({
-        "id": id, "repo": "acme/not-checked-out", "number": 7,
-        "head_sha": "aaaaaaaa", "base_sha": "bbbbbbbb", "base_ref": "main",
-        "reviewer": "claude", "lease_token": lease
+        "id": "0194d000-0000-7000-8000-000000000005", "repo": "acme/web", "number": 7,
+        "head_sha": head_sha, "base_sha": base_sha, "base_ref": "main",
+        "reviewer": "codex", "lease_token": "0194d000-0000-7000-8000-0000000000ee"
     })))
     .await;
-    let args = ReviewerArgs {
-        once: true,
-        repos: vec![],
-        reviewer: Some(axle::shared::review::Reviewer::Claude),
-    };
     let code = run(
-        &args,
-        &env(&tmp.path().join("home"), &url, tmp.path(), tmp.path()),
+        &ReviewerArgs {
+            once: true,
+            repos: vec![checkout.clone()],
+            reviewer: None,
+        },
+        &env(&tmp.path().join("home"), &url, &bin, tmp.path()),
     )
     .await;
     assert_eq!(code, 1);
     let calls = shared.lock().unwrap().calls.clone();
+    // The attempt counts: the lease lapses instead of the job going straight back.
     assert!(
-        calls.iter().any(|(k, _)| k.starts_with("release ")),
-        "unavailable job was released: {calls:?}"
-    );
-    assert!(
-        calls
-            .iter()
-            .any(|(k, body)| k == "claim" && body["reviewer"] == "claude"),
-        "reviewer filter sent: {calls:?}"
+        calls.iter().all(|(k, _)| k == "claim"),
+        "no receipt, no release: {calls:?}"
     );
 }

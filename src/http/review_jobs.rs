@@ -1,4 +1,4 @@
-//! `/v1/review-jobs`: the local reviewer worker's claim, renew and receipt
+//! `/v1/review-jobs`: the local reviewer worker's claim, release, renew and receipt
 //! (`service::review_jobs`). Agent tokens only; a worker calls without a session, so the
 //! claim excludes jobs by its token (every session of the author's agent uses it).
 
@@ -59,8 +59,9 @@ async fn claim(
     body: Option<Json<ClaimRequest>>,
 ) -> Result<Json<Value>, ApiError> {
     agent_only(kind)?;
-    let reviewer = body
-        .and_then(|Json(body)| body.reviewer)
+    // No body (an older worker) claims any job.
+    let ClaimRequest { reviewer, skip } = body.map(|Json(b)| b).unwrap_or_default();
+    let reviewer = reviewer
         .map(|r| {
             r.parse().map_err(|_| {
                 ApiError::new(StatusCode::BAD_REQUEST, "reviewer must be codex or claude")
@@ -68,15 +69,18 @@ async fn claim(
         })
         .transpose()?;
     let job = service(&state)
-        .claim(token, None, reviewer)
+        .claim(token, None, reviewer, &skip)
         .await
         .map_err(api_error)?;
     Ok(Json(json!({ "job": job })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct ClaimRequest {
     reviewer: Option<String>,
+    /// Jobs not to hand out: the ones this worker already tried.
+    #[serde(default)]
+    skip: Vec<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
