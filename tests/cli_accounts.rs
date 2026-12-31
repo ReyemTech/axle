@@ -143,6 +143,40 @@ fn claude_launch_sets_config_dir_for_account_and_strips_flag() {
 }
 
 #[test]
+fn codex_launch_sets_codex_home_and_account_for_named_account() {
+    let home = Home::new("codex");
+    // `axl codex` starts `codex app-server --listen ws://127.0.0.1:<port>` and waits for
+    // its `/readyz` before the TUI runs, so the fake app-server answers it.
+    home.fake(
+        "codex",
+        &["CODEX_HOME", "AXL_ACCOUNT"],
+        r#"if [ "$1" = "app-server" ]; then exec python3 -I - "$3" <<'PY'
+import http.server, sys
+port = int(sys.argv[1].rsplit(":", 1)[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
+PY
+fi"#,
+    );
+    let dir = home.path().join(".axl/accounts/codex/work");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    ok(&home.axl(&["codex", "--account", "work"]));
+    let log = home.log("codex");
+    assert!(
+        log.contains(&format!("CODEX_HOME={}\n", dir.display())),
+        "{log}"
+    );
+    assert!(log.contains("AXL_ACCOUNT=work\n"), "{log}");
+    assert!(!log.contains("--account"), "flag stripped: {log}");
+}
+
+#[test]
 fn auto_switch_is_off_by_default_and_only_picks_at_a_fresh_launch() {
     use time::format_description::well_known::Rfc3339;
     let home = Home::new("switch");

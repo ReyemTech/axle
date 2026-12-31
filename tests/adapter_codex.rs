@@ -950,6 +950,32 @@ async fn codex_polls_rate_limits() {
 }
 
 #[tokio::test]
+async fn codex_reading_uses_session_account_marker() {
+    // Codex starts the bridge without `AXL_ACCOUNT`; the SessionStart hook's
+    // `<pid>.account` marker names the account instead.
+    let behaviour = Behaviour {
+        rate_limits: true,
+        ..Behaviour::default()
+    };
+    let (dir, _stub, a) = connected_with(behaviour, Duration::from_secs(300)).await;
+    let accounts = dir.0.join(".axl/accounts/codex");
+    std::fs::create_dir_all(accounts.join("work")).unwrap();
+    let marker = dir.0.join(format!(".axl/sessions/{PID}.account"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, "work\n").unwrap();
+
+    let reading = a.limits().await.expect("a reading after the first poll");
+    assert_eq!(
+        reading.account_ref,
+        axle::usage::limits::account_ref(Some("axl-account:codex:work"))
+    );
+    assert!(
+        accounts.join(".work.limits.json").exists(),
+        "the work account's reading is written"
+    );
+}
+
+#[tokio::test]
 async fn codex_merges_sparse_update() {
     let behaviour = Behaviour {
         rate_limits: true,
