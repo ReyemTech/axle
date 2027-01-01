@@ -191,6 +191,8 @@ pub fn recipe_offers(
             name: h.name.clone(),
             version: h.version.clone(),
             login: h.login.clone(),
+            // A remote environment launches with its own login; no local account applies.
+            account_ref: None,
         })
         .collect()
 }
