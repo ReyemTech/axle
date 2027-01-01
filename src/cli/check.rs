@@ -21,6 +21,8 @@ use crate::check::{self, report};
 
 #[derive(Debug, Clone, Default, clap::Args)]
 pub struct CheckArgs {
+    #[command(subcommand)]
+    pub command: Option<CheckCommand>,
     /// Override a blocking rule: <rule-id>="why". Repeat for each rule
     #[arg(long = "reason", value_name = "RULE=WHY", value_parser = parse_reason)]
     pub reasons: Vec<(String, String)>,
@@ -41,6 +43,36 @@ pub struct CheckArgs {
     /// claude:findings.
     #[arg(long, value_name = "REVIEWER:OUTCOME", value_parser = parse_review)]
     pub review: Option<Review>,
+}
+
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum CheckCommand {
+    /// Draft local guardrail rules from GitHub Actions workflows
+    Init {
+        /// Read workflows and write .axle/rules.toml.draft for review
+        #[arg(long, required = true)]
+        from_ci: bool,
+        /// Write .axle/rules.toml directly, only if it does not exist
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+fn init(write: bool) -> ExitCode {
+    let result = std::env::current_dir()
+        .map_err(|e| format!("no working directory ({e})"))
+        .and_then(|cwd| check::git::root(&cwd).map_err(|_| "not in a git repository".into()))
+        .and_then(|root| check::init::from_ci(&root, write));
+    match result {
+        Ok(path) => {
+            println!("Wrote {path}. Review the generated rules before running axl check.");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("axl check init: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// A local PR review result to attach to the check report.
@@ -86,6 +118,9 @@ fn fail_open(why: &str) -> ExitCode {
 }
 
 pub async fn run(args: CheckArgs) -> ExitCode {
+    if let Some(CheckCommand::Init { write, .. }) = args.command {
+        return init(write);
+    }
     // A fault in axl never blocks the push it guards.
     std::panic::set_hook(Box::new(|_| {
         eprintln!("axl check: internal error; nothing checked");

@@ -8,6 +8,7 @@
 
 pub mod ask;
 pub mod git;
+pub mod init;
 pub mod report;
 pub mod run;
 pub mod specs;

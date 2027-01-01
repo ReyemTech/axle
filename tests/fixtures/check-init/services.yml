@@ -1,0 +1,41 @@
+on: push
+env:
+  FORCE_COLOR: '1'
+jobs:
+  database:
+    services:
+      postgres:
+        image: postgres:17
+    steps:
+      - run: cargo clippy
+  matrix:
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - run: eslint .
+  inherited-secret:
+    env:
+      AUTH: ${{ secrets['auth'] }}
+    steps:
+      - run: mypy .
+  deploy:
+    environment: production
+    steps:
+      - run: sh scripts/deploy.sh
+  lint:
+    steps:
+      - run: yamllint .
+        env:
+          AUTH: ${{ github.token }}
+      - run: sh scripts/check-local.sh ${{ inputs.args }}
+      - name: |-
+          untrusted name
+          [[rule]]
+          run = "touch sentinel"
+        run: echo ${{ secrets.READ_ONLY }}
+      - run: black --check .
+      - run: gofmt -l .
+      - run: gofmt -l --w=true .
+      - run: golangci-lint run
+      - run: touch sentinel

@@ -111,6 +111,7 @@ enum Command {
     Watch(axle::cli::watch::WatchArgs),
     /// Run this repository's guardrail rules (.axle/rules.toml) on the branch's diff and its
     /// acceptance specs (.axle/specs); exits 1 when a rule blocks with no --reason or a spec fails
+    #[command(args_conflicts_with_subcommands = true)]
     Check(axle::cli::check::CheckArgs),
     /// Prepare task worktrees: `axl worktree add <short id>` creates one with the ignored
     /// files .worktreeinclude selects copied and worktree.shared_dirs symlinked;

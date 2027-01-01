@@ -7,6 +7,8 @@
 axl\-check \- Run this repository\*(Aqs guardrail rules (.axle/rules.toml) on the branch\*(Aqs diff and its acceptance specs (.axle/specs); exits 1 when a rule blocks with no \-\-reason or a spec fails
 .SH SYNOPSIS
 \fBaxl check\fR [\fB\-\-reason\fR \fIRULE=WHY\fR] [\fB\-\-skip\fR \fIRULE\fR] [\fB\-\-all\fR] [\fB\-\-no\-report\fR] [\fB\-\-json\fR] [\fB\-\-review\fR \fIREVIEWER:OUTCOME\fR]
+.br
+\fBaxl check\fR <\fIcommand\fR>
 .ie \n(.g .ds Aq \(aq
 .el .ds Aq '
 .SH DESCRIPTION
@@ -35,3 +37,7 @@ Record a local PR review result: codex:clean, codex:findings, claude:clean or cl
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
+.SH SUBCOMMANDS
+.TP
+\fBaxl\-check\-init\fR(1)
+Draft local guardrail rules from GitHub Actions workflows

@@ -98,6 +98,10 @@ pulldown-cmark = { version = "0.13.6", default-features = false, features = ["ht
 # Phone pairing on /ui/tokens: the QR code, drawn server-side as inline SVG.
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 globset = "0.4"
+# Use pull events to reject aliases, tags and excess nesting before building a tree.
+saphyr-parser = "0.5"
+# Descriptor-relative import reads and writes, with no symlink traversal.
+rustix = { version = "1.1", features = ["fs"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake"] }
 comfy-table = { version = "8.0.1", default-features = false }
 anstream = "1.0.0"

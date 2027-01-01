@@ -287,7 +287,15 @@ fn man_synopsis(cmd: &Command, typed: &str) -> String {
         });
     }
     if cmd.has_subcommands() {
-        parts.push("<\\fIcommand\\fR>".to_string());
+        let subcommand = "<\\fIcommand\\fR>";
+        if cmd.is_args_conflicts_with_subcommands_set() && !cmd.is_subcommand_required_set() {
+            return format!(
+                ".SH SYNOPSIS\n{}\n.br\n{} {subcommand}\n",
+                parts.join(" "),
+                parts[0]
+            );
+        }
+        parts.push(subcommand.to_string());
     }
     format!(".SH SYNOPSIS\n{}\n", parts.join(" "))
 }

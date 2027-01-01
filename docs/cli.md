@@ -701,6 +701,7 @@ while another sync runs). See
 
 ```text
 axl check [--reason <rule-id>="why"]... [--skip <rule-id>]... [--review <codex|claude>:<clean|findings>] [--all] [--no-report] [--json]
+axl check init --from-ci [--write]
 ```
 
 Runs the guardrail rules in the repository's `.axle/rules.toml` on the branch's diff against
@@ -745,6 +746,14 @@ task whose short id is in the branch name (`.axle/specs/axl-1db6f3bf.toml` on
   `axl-xxxxxxxx` short id. It prints one line on stderr saying which task it was recorded on,
   or why not. Recording never changes the exit code, and `--no-report` skips it. See
   [Guardrails: Recording](guardrails.md#recording).
+
+### `axl check init --from-ci`
+
+Drafts local `run` rules from GitHub Actions workflows in `.github/workflows/` and writes
+`.axle/rules.toml.draft`. `--write` creates `.axle/rules.toml` directly when it is absent.
+Both forms preserve any existing destination. The importer runs no workflow steps or
+guardrail checks and exits 1 if reading, validation or writing fails. Review the draft
+before enabling it. See [Draft rules from GitHub Actions](guardrails.md#draft-rules-from-github-actions).
 
 ## `axl worktree add`
 
