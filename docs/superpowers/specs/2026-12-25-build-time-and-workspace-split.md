@@ -567,6 +567,61 @@ outbound TLS. Those costs are not worth 4.6 s. The `cmake clang` lines in the Do
 stay. Revisit only if the axle-mcp lib shrinks enough to make dependencies dominate a cold
 build.
 
+## Askama templates crate spike (axl-15d41c83)
+
+**Result: stopped at Stage 0.** The idea was to move the 78 `#[derive(Template)]` structs
+and `templates/` into their own crate, and keep it only if the edit loop dropped by 30 % or
+more. The ceiling probe makes every derive expand to an empty template. Even then, the
+src/ui touch `cargo build` drops only **14.8 %** (11.25 s → 9.58 s). So no layout of the
+templates can reach the 30 % gate, and Stages 1 and 2 were not built.
+
+| Loop | Build base (s) | Build ceiling (s) | Build Δ | Check base (s) | Check ceiling (s) | Check Δ | Max RSS build base → ceiling |
+|------|---------------:|------------------:|--------:|---------------:|------------------:|--------:|------------------------------|
+| template touch (`templates/home.html`) | 11.19 | ≥ 9.58 | ≥ −14.4 % | 10.14 | ≥ 8.75 | ≥ −13.7 % | 4.84 GiB → — |
+| src/ui touch (`src/ui/home.rs`) | 11.25 | 9.58 | −14.8 % | 10.43 | 8.75 | −16.1 % | 4.80 → 4.26 GiB |
+| store touch (`src/store/sqlite/tasks.rs`) | 11.33 | 9.57 | −15.5 % | 10.39 | 8.72 | −16.1 % | 4.80 → 4.22 GiB |
+| clean build (`cargo build`) | 171.70 | not run | — | — | — | — | 9.58 GiB → — |
+
+Times are the best of 3 `real` seconds from `/usr/bin/time -l`. RSS is the largest
+`maximum resident set size` of the 3 runs, in GiB. `check` means `cargo check --all-targets`,
+whose max RSS went from 3.39 to 2.96 GiB on both touch loops. No row's three runs spread by
+more than 5 %.
+
+**Reading the table.**
+
+- **Every touch loop costs the same.** A touch with no edit makes rustc rerun the whole
+  `axle-mcp` lib: incremental reuses the queries, but macro expansion runs again every time.
+  That is why template, src/ui and store rows match, and why the askama share (about 1.7 s) is
+  the same in each. A real edit adds type checking and codegen on top, so askama's share of a
+  real edit is lower than 15 %.
+- **The template row in the ceiling column is a bound, not a measurement.** The ceiling
+  reads no template files. In a split crate, a template edit would rebuild
+  `axle-ui-templates` and then rerun `axle-mcp`, which depends on it. So it costs at least
+  the src/ui ceiling time.
+- **The clean build was not rerun.** The protocol times clean builds only for the baseline
+  and the final configuration. A split would not make a clean build any faster: the same
+  derives still expand once.
+
+**Method.** Same machine as Phase 2 (10 cores, `CARGO_BUILD_JOBS=4`, incremental on), rustc
+1.101.0, main `c8bc4723a` plus this task's spec file, 2027-01-01. Build dir was
+`/Volumes/ReyemTech/cargo-build/slot1` for every run, and `pgrep -x cargo` was empty before
+each batch. Each loop ran one warm-up build, then three `touch <file>; cargo …` runs.
+
+The ceiling was a throwaway local branch, never pushed. It rewrote every
+`#[template(path = …)]` to `#[template(source = "", ext = "html")]` (77 derives). The 78th,
+gallery's inline `<option>` loop, was already inline and tiny, and stayed as it was. The
+branch compiled with warnings only and needed no other change.
+`scripts/dev/build-timings.sh edits` was not run: it builds each configuration cold into
+its own target dir under `$OUT`, which would have meant a cold build on the internal disk.
+
+**For the React epic (axl-e33fb271).** Removing askama entirely saves at most about
+**1.7 s (15 %)** per warm edit-loop build and about **1.7 s (16 %)** per
+`cargo check --all-targets`. It also lowers peak rustc RSS by about **0.55 GiB** on a build
+and **0.43 GiB** on a check. Its effect on a clean build was not measured. Build time alone
+does not justify the move.
+
+**Verdict: revert**
+
 ## Measurement plan (to run on a quiet machine)
 
 Run on one idle machine (`pgrep -x cargo` empty), on main at one commit, with the toolchain

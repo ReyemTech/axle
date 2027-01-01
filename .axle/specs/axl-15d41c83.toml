@@ -2,19 +2,16 @@
 [[spec]]
 name = "results-section-exists"
 run = "grep -q '^## Askama templates crate spike (axl-15d41c83)' docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md"
-expect = "fail"
 
 # Given the results section, when its table is read, then every measured loop has a row with numbers.
 [[spec]]
 name = "results-table-covers-every-loop"
 run = "for r in 'template touch' 'src/ui touch' 'store touch' 'clean build'; do grep -qiE \"^\\| *$r.*\\| *[0-9]\" docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md || exit 1; done"
-expect = "fail"
 
 # Given the verdict, when the tree is inspected, then a kept crate is template-only and a revert leaves no trace of it.
 [[spec]]
 name = "verdict-matches-the-tree"
 run = "S=docs/superpowers/specs/2026-12-25-build-time-and-workspace-split.md; if [ -d crates/axle-ui-templates ]; then grep -q '^\\*\\*Verdict: keep' $S && ! cargo tree -p axle-ui-templates -e normal --prefix none --locked | grep -q '^axle-mcp '; else grep -q '^\\*\\*Verdict: revert' $S && ! grep -rq axle-ui-templates Cargo.toml crates; fi"
-expect = "fail"
 
 # Given the branch, when the ui test binary runs, then every UI test passes.
 [[spec]]
