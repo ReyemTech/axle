@@ -80,8 +80,8 @@ pub struct WakeCaps {
     pub last_hour: u32,
     /// `sent` wakes about the query's task since `gap_since`.
     pub task_recent: u32,
-    /// `failed` or `refused` wakes about the query's task since `hour_since`, and `held`
-    /// ones since `gap_since`.
+    /// `failed` or `refused` wakes about the query's task since `hour_since`. A `held` wake
+    /// (the session was busy) gave nothing up and is not counted.
     pub task_gave_up: u32,
     /// `expired` task wakes with no detail since `unanswered_since` and after the session's
     /// newest `claimed` or `delivered` row: wakes that reached the harness and that the

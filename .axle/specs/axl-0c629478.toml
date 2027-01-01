@@ -6,7 +6,6 @@
 [[spec]]
 name = "parent-queue-eligibility"
 run = "cargo test --test store parent_queue_eligibility"
-expect = "fail"
 
 # Given two sessions that released the task in turn with no progress between.
 # When it is routed immediately, from the queue, with the creator-last fallback, by
@@ -15,7 +14,6 @@ expect = "fail"
 [[spec]]
 name = "released-session-exclusion"
 run = "cargo test --test wake released_session_exclusion"
-expect = "fail"
 
 # Given held, failed and refused wakes about a task.
 # When wake caps are aggregated on SQLite and Postgres.
@@ -23,4 +21,3 @@ expect = "fail"
 [[spec]]
 name = "held-wake-caps"
 run = "cargo test --test store wake_caps_count_each_session"
-expect = "fail"

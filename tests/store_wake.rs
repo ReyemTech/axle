@@ -2525,7 +2525,9 @@ store_matrix!(
                 None,
             ),
             // b: a wake about the task refused long ago (no longer counts: it is retried
-            // after an hour), one held within the hour, and a headless row that never counts.
+            // after an hour), one held within the hour (a busy session gave nothing up: no
+            // count), one failed within the hour (counts), and a headless row that never
+            // counts.
             on(
                 attempt(b.session.id, WakeTrigger::Queue, WakeOutcome::Refused, T0),
                 Some(t.id),
@@ -2537,6 +2539,16 @@ store_matrix!(
                     WakeTrigger::Queue,
                     WakeOutcome::Held,
                     now - Duration::minutes(20),
+                ),
+                Some(t.id),
+                None,
+            ),
+            on(
+                attempt(
+                    b.session.id,
+                    WakeTrigger::Queue,
+                    WakeOutcome::Failed,
+                    now - Duration::minutes(50),
                 ),
                 Some(t.id),
                 None,
@@ -2581,7 +2593,7 @@ store_matrix!(
         ];
         want.sort_by_key(|(s, _)| *s);
         assert_eq!(caps, want);
-        // Without a task, b's held row is about no asked-for task: zeroes; no sessions, no
+        // Without a task, b's rows are about no asked-for task: zeroes; no sessions, no
         // rows.
         let caps = store
             .wake_caps(&WakeCapQuery {
@@ -2673,7 +2685,7 @@ store_matrix!(wake_caps_count_unanswered_task_wakes, |store: Arc<
 });
 
 store_matrix!(
-    wake_caps_count_held_for_the_gap_and_refused_for_the_hour,
+    wake_caps_skip_held_and_count_refused_for_the_hour,
     |store: Arc<dyn Store>| async move {
         use axle::store::WakeCapQuery;
         let clock = TestClock::new(T0);
@@ -2682,9 +2694,19 @@ store_matrix!(
         insert(&store, &t).await;
         let now = T0 + Duration::hours(2);
         for (outcome, mins, want, why) in [
-            (WakeOutcome::Held, 10, 0, "held: retried after the gap"),
+            (
+                WakeOutcome::Held,
+                10,
+                0,
+                "held: a busy session gave nothing up",
+            ),
             (WakeOutcome::Refused, 10, 1, "refused: kept for the hour"),
-            (WakeOutcome::Held, 2, 1, "held within the gap"),
+            (
+                WakeOutcome::Held,
+                2,
+                0,
+                "held within the gap: still not given up",
+            ),
         ] {
             let s = agent(&store, &clock).await.session.id;
             let mut r = attempt(
@@ -3092,5 +3114,84 @@ store_matrix!(
             Some(T0 + Duration::minutes(4)),
             "the next tick is due at the renewed time"
         );
+    }
+);
+
+// A parent whose every child is delivering or done has no work of its own: the queue does
+// not list it, tick for it, count it or reserve a session for it. A leaf and a parent with
+// an actionable child stay routable.
+store_matrix!(
+    parent_queue_eligibility,
+    |store: Arc<dyn Store>| async move {
+        let clock = TestClock::new(T0);
+        let a = agent(&store, &clock).await;
+        let project = a.agent.project_id.unwrap();
+        let session = a.session.id;
+        let child = |parent: &Task, title: &str, status: TaskStatus| {
+            let mut c = task_in(project, title, T0);
+            c.parent_id = Some(parent.id);
+            c.status = status;
+            c
+        };
+        let mut idle = task_in(project, "delivered parent", T0);
+        idle.sanctioned = true;
+        insert(&store, &idle).await;
+        insert(&store, &child(&idle, "done", TaskStatus::Done)).await;
+        insert(&store, &child(&idle, "delivering", TaskStatus::Delivering)).await;
+        assert!(store.list_queued(T0).await.unwrap().is_empty());
+        assert!(!store.wake_tick_due(T0).await.unwrap());
+        assert_eq!(store.metrics_counts(T0, T0).await.unwrap().queued_tasks, 0);
+        store
+            .report_turn(
+                session,
+                Some(TurnState::Idle),
+                Some(WakeChannel::ClaudeSocket),
+                T0 - Duration::minutes(1),
+            )
+            .await
+            .unwrap();
+        store.touch_heartbeat(session, T0).await.unwrap();
+        let reserve = |task: TaskId| axle::store::Reservation {
+            session,
+            task: Some(task),
+            now: T0,
+            until: T0 + Duration::minutes(2),
+            live_since: T0 - Duration::seconds(90),
+            idle_before: T0 - Duration::seconds(5),
+            new_job: true,
+            claim_cap: 1,
+            allow_unsanctioned: false,
+        };
+        assert!(!store.reserve_session(&reserve(idle.id)).await.unwrap());
+
+        let mut leaf = task_in(project, "leaf", T0);
+        leaf.sanctioned = true;
+        insert(&store, &leaf).await;
+        let mut busy = task_in(project, "parent with work", T0);
+        busy.sanctioned = true;
+        insert(&store, &busy).await;
+        insert(&store, &child(&busy, "done", TaskStatus::Done)).await;
+        insert(&store, &child(&busy, "open", TaskStatus::Open)).await;
+        let mut listed: Vec<TaskId> = store
+            .list_queued(T0)
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        listed.sort();
+        let mut want = vec![leaf.id, busy.id];
+        want.sort();
+        assert_eq!(listed, want);
+        assert!(store.wake_tick_due(T0).await.unwrap());
+        assert_eq!(store.metrics_counts(T0, T0).await.unwrap().queued_tasks, 2);
+        assert!(store.reserve_session(&reserve(busy.id)).await.unwrap());
+        assert!(
+            store
+                .clear_session_reservation(session, Some(busy.id))
+                .await
+                .unwrap()
+        );
+        assert!(store.reserve_session(&reserve(leaf.id)).await.unwrap());
     }
 );

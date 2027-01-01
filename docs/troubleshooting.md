@@ -111,7 +111,7 @@ was passed over, and names up to 6 live sessions (`sessions`: host, harness, rea
 | `other_project` (a `local/…` hint) | Live sessions on the same host registered under another project, usually `local/<host>/…` because the checkout has no git remote the project matches. | Fix the checkout's remote or `axl project` mapping, then restart those sessions. |
 | `no_wake_channel` | The session cannot be woken (see above). | Fix its wake channel; it still claims by pull. |
 | `filtered` | The task's host or harness filter excludes it. | Clear or change the filter. |
-| `creator_session` / `creator_agent` | It created or released the task, or its agent asked for it from another project. Creating it does not count once the task has been unblocked, nor does a release before that. | Expected; another session takes it. |
+| `creator_session` / `creator_agent` | It created the task, released it since the task's latest progress, or its agent asked for it from another project. Creating it does not count once the task has been unblocked; a release does not count once anyone starts, edits, unblocks or otherwise moves the task on. | Expected; another session takes it. |
 | `subscription_held` | Its account is at `work.autonomy_limit_percent`. | Wait for the window, or raise the limit. |
 | `capped`, `gave_up` | Over its wake caps, or a wake for this task already failed there. | Wait; the ticker retries capped sessions. |
 | `live_claims` ("is at its build cap (3/3)") | The idle session holds `work.max_parallel_builds` [counted claims](concepts.md#wake-ups). Idle coordinator parents are exempt. | Let it finish or release one, or raise `work.max_parallel_builds`. |

@@ -338,9 +338,7 @@ impl SqliteStore {
                               AND (detail IS NULL OR detail <> 'coalesced') THEN 1 ELSE 0 END),
                     SUM(CASE WHEN outcome = 'sent' AND task_id = ?5 AND created_at >= ?6
                              THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN task_id = ?5
-                              AND (outcome IN ('failed', 'refused')
-                                   OR (outcome = 'held' AND created_at >= ?6))
+                    SUM(CASE WHEN task_id = ?5 AND outcome IN ('failed', 'refused')
                              THEN 1 ELSE 0 END),
                     SUM(CASE WHEN outcome = 'expired' AND task_id IS NOT NULL
                               AND trigger <> 'force_wake'

@@ -513,8 +513,8 @@ steers into a busy turn.
 
 Each session the router passes over is logged `skipped` in the wake log (`axl wake explain`) with
 why: `subscription_limit` (its account is at the limit), `unanswered` (the 3 unanswered wakes
-above), `task_gave_up` (a failed or refused wake about this task within the hour, or a held one
-within 5 minutes),
+above), `task_gave_up` (a failed or refused wake about this task within the hour; a held wake, to
+a busy session, does not count),
 `live_claim_cap: 3/3` (it already holds as many live `claimed` leases as
 `work.max_parallel_builds` allows; a plan being drafted does not count), `live_plan_cap: 2/2`
 (a task that needs a plan, and the session already drafts `work.max_parallel_plans` plans), or the cap that held it, such as
@@ -637,13 +637,22 @@ of these (below).
 | Project-wide mail (`send_message` to a project) | Nobody. Read at the next turn. |
 
 **Who a queued task is never routed to.** The queue, a released sanctioned task and an
-approved work request never go to the session that created the task or last released it.
-They also never go to the creator's agent when it asked from another project (a work
-request, or a home project other than the task's). An agent's task for its own project can
-go to another session of the same agent. Both session exclusions end once the task is
-unblocked or the human starts it from the backlog: a step a session queued behind its own
-work goes back to that session, and so does a task it parked that the human then started. A
-release after that excludes the releaser again.
+approved work request never go to the session that created the task. They also never go to
+the creator's agent when it asked from another project (a work request, or a home project
+other than the task's). An agent's task for its own project can go to another session of
+the same agent. The creator exclusion ends once the task is unblocked or the human starts it
+from the backlog: a step a session queued behind its own work goes back to that session, and
+so does a task it parked that the human then started.
+
+No routing at all (a reroute, the queue, a creator-last new-task retry, autonomy or a
+deferred new-task wake) goes to a session that released the task since its latest progress:
+every session that gave it back is left out, not only the last one. Progress is what resets
+the [fruitless-release count](#the-backlog): a start, an edit, an unblock, a plan, a PR, a
+declared workspace and the like. A release after that excludes the releaser again.
+
+A parent with no work of its own, whose every subtask is delivering, merged or done, is not
+queued, routed or counted in `axl_wake_queue_depth`; a leaf, or a parent with a subtask still
+to do, is.
 
 **When nobody is woken.** A routable task that woke and reserved nobody (no session woken
 now, none given a pending wake) records a `not_routed` event. Its note gives the reasons in

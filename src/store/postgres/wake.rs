@@ -303,8 +303,7 @@ impl PostgresStore {
                     COUNT(*) FILTER (WHERE outcome = 'sent' AND task_id = $4
                                        AND created_at >= $5),
                     COUNT(*) FILTER (WHERE task_id = $4
-                                       AND (outcome IN ('failed', 'refused')
-                                            OR (outcome = 'held' AND created_at >= $5))),
+                                       AND outcome IN ('failed', 'refused')),
                     COUNT(*) FILTER (WHERE outcome = 'expired' AND task_id IS NOT NULL
                                        AND trigger <> 'force_wake'
                                        AND detail IS NULL AND created_at >= $6

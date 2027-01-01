@@ -263,6 +263,8 @@ impl PostgresStore {
                                                          'running'))
                     AND ",
                 claim_gate!("t"),
+                " AND ",
+                queue_has_work!("t"),
                 "
                   FOR UPDATE OF t"
             ))
@@ -477,6 +479,8 @@ impl PostgresStore {
                                                   AND s.wake_until > $1)
                                AND ",
             claim_gate!(),
+            " AND ",
+            queue_has_work!(),
             ")"
         ))
         .bind(now)
@@ -496,6 +500,8 @@ impl PostgresStore {
                                   WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)
                  AND ",
             claim_gate!(),
+            " AND ",
+            queue_has_work!(),
             "
                ORDER BY ",
             priority_rank!(),

@@ -24,15 +24,17 @@ impl PostgresStore {
                 .iter()
                 .map(|row| Ok((parse_text(row.try_get("status")?)?, count(row)?)))
                 .collect::<StoreResult<Vec<_>>>()?;
-        // The same rule as `list_queued`.
-        let queued_tasks: i64 = sqlx::query_scalar(
+        // `list_queued`'s rule, without its blocker gate.
+        let queued_tasks: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM tasks
               WHERE sanctioned
                 AND (status = 'open'
                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= $1))
                 AND NOT EXISTS (SELECT 1 FROM sessions s
-                                 WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)",
-        )
+                                 WHERE s.wake_task_id = tasks.id AND s.wake_until > $1)
+                AND ",
+            queue_has_work!()
+        ))
         .bind(now)
         .fetch_one(&mut *c)
         .await?;

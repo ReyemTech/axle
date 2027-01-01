@@ -359,6 +359,27 @@ macro_rules! claim_gate {
     };
 }
 
+/// The queue's "has work of its own" rule for task `$t`: a leaf, or a parent with a child
+/// still actionable, i.e. not `delivering` or `done` and not at `merged` or later. A parent
+/// whose every child is delivered or done is not routed, ticked or reserved for.
+macro_rules! queue_has_work {
+    () => {
+        queue_has_work!("tasks")
+    };
+    ($t:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id = ",
+            $t,
+            ".id) OR EXISTS (SELECT 1 FROM tasks ch WHERE ch.parent_id = ",
+            $t,
+            ".id AND ch.status NOT IN ('delivering', 'done')
+                AND NOT EXISTS (SELECT 1 FROM task_stages st
+                                 WHERE st.task_id = ch.id
+                                   AND st.stage IN ('merged', 'released', 'deployed'))))"
+        )
+    };
+}
+
 /// `SET` assignments that empty a task's block detail (a literal, so queries stay static).
 macro_rules! clear_block {
     () => {

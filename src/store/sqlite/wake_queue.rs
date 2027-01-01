@@ -346,6 +346,8 @@ impl SqliteStore {
                                                                 'preparing', 'running'))
                            AND ",
             claim_gate!("t"),
+            " AND ",
+            queue_has_work!("t"),
             "))"
         ))
         .bind(in_scope)
@@ -551,6 +553,8 @@ impl SqliteStore {
                                                   AND s.wake_until > ?2)
                                AND ",
             claim_gate!(),
+            " AND ",
+            queue_has_work!(),
             ")"
         ))
         .bind(in_scope)
@@ -575,6 +579,8 @@ impl SqliteStore {
                                     AND s.wake_until > ?3)
                  AND ",
             claim_gate!(),
+            " AND ",
+            queue_has_work!(),
             "
                ORDER BY ",
             priority_rank!(),
