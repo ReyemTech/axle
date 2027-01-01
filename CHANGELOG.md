@@ -7,6 +7,81 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/ReyemTech/axle/compare/v0.4.3...v0.4.4) - 2027-01-01
+
+### Added
+
+- add recipe capabilities and cleanup retries
+- *(delivery)* triage open PRs that have no task
+- *(sources)* --replace narrows a source's projects
+- *(check)* draft guardrails from GitHub Actions workflows
+- *(check)* --skip flag and an advisory axl check step in CI
+- *(review-jobs)* add reviewer filtering and release
+- *(plan)* count paths in the default risk tier for plan auto-approve
+- *(node)* run local and recipe fleet runs on named accounts
+- *(ui)* show the machine account per session, on limit chips and in Usage
+
+### Fixed
+
+- *(node)* set account_ref on recipe harness offers
+- initialize recipe test configs correctly
+- move recipe tests after implementation
+- respect disabled recipe harnesses
+- *(delivery)* track triage tasks by mark and see closures outside the recent window
+- *(delivery)* a triage retry adopts the task an earlier attempt created
+- *(delivery)* only resume tasks completed while delivery was off
+- *(delivery)* follow a done task's open PR once stages are turned on
+- *(review-jobs)* keep worker claims moving past a full skip list
+- *(review-jobs)* keep the job age limit in shared so the thin build has it
+- *(review-jobs)* fail jobs nobody can run after 24h, bound the worker skip list, accept SHA-256 ids
+- *(sources)* a stale refresh can't undo a --replace
+- *(sources)* wait for the official install before an update, and close a removed source's cards
+- *(check)* skip CI checks that may continue on error
+- *(check)* fail imported gofmt checks on formatting differences
+- *(store)* lock the binding then the queue row in the snapshot fence
+- *(store)* keep domain-row-first lock order for effect settlement
+- *(accounts)* build the thin client and recover absent credential files
+- make account re-auth promotion recoverable
+- *(review)* keep searching other repos after a thread lookup error
+- *(review)* reply on any PR of a task's stack and on a follow-up's parent PR
+- *(fleet)* name no account for recipe nodes
+- *(fleet)* judge the selected account's own readings
+- *(fleet)* gate claims by launch account
+- *(review)* lower the stored round count when a counted round's findings are all rejected
+- *(delivery)* keep a push intent's first window on a same-head retry
+- *(delivery)* attribute a holder's push from a dirty worktree
+- *(delivery)* don't treat a task holder's own push as an external push
+- *(review-jobs)* skip tried jobs, release only unrunnable ones, test both backends
+- *(ui)* keep the Needs-you page when a boosted merge confirmation posts
+- *(sources)* keep one open install card per commit when replacements race
+- *(sources)* replace an official install card only while the source serves its commit
+- *(plan)* check a middle ** of a declared path against high name patterns
+- *(plan)* compare wildcard segments of a declared path as patterns
+- *(sources)* serialize install card replacement on Postgres
+- *(sources)* supersede a stale official install card when the source moves
+- *(plan)* meet declared directories with high globs by prefix or segment
+- *(plan)* check dotted names under the default tier as directories
+- *(engine)* cap migrated manual sends at one attempt
+- *(hook)* reserve the separator for the mail block in session-start budget
+- *(webhook)* flush the health of every scope a forge delivery fanned out to
+- keep rejected review findings rejected after later replies and store whether the next round counts
+- *(usage)* a stop-only limit report labels the session's account
+- *(ui)* label a re-check review round as not counted; name reply verdicts in agent rules
+
+### Other
+
+- Merge pull request #943 from ReyemTech/axl-04dce349
+- Merge pull request #947 from ReyemTech/axl-cfef77a5
+- *(store)* fence effects from effects_queue only and stop legacy mirror writes
+- Merge pull request #938 from ReyemTech/axl-422ed246
+- Merge pull request #939 from ReyemTech/axl-04c9e4e7
+- *(store)* turn JIT off on Axle's Postgres runtime connections
+- *(store)* name the claim's reviewer and skip filters
+- *(plugins)* a machine-wide Never does not quiet a project-list source
+- Merge pull request #920 from ReyemTech/axl-9e6838b1
+- *(store)* lock round caps per PR, not per scope
+- resolve metrics project attribution in one pass
+
 ## [0.4.3](https://github.com/ReyemTech/axle/compare/v0.4.2...v0.4.3) - 2026-12-31
 
 ### Added
