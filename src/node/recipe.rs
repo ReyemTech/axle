@@ -40,6 +40,16 @@ pub struct Journal {
     /// does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_started: Option<String>,
+    /// Failed `destroy` attempts. Older journals start at zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub destroy_attempts: u32,
+    /// Unix time in seconds for the next cleanup attempt; absent means due now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destroy_next_retry_at: Option<u64>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl Journal {
@@ -52,7 +62,9 @@ impl Journal {
     }
 
     pub fn load(work_root: &Path, run: Uuid) -> Option<Self> {
-        serde_json::from_slice(&std::fs::read(Self::path(work_root, run)).ok()?).ok()
+        let entry: Self =
+            serde_json::from_slice(&std::fs::read(Self::path(work_root, run)).ok()?).ok()?;
+        (entry.run == run).then_some(entry)
     }
 
     fn save(&self, work_root: &Path) -> std::io::Result<()> {
@@ -60,18 +72,35 @@ impl Journal {
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         crate::client::config::write_private(&Self::path(work_root, self.run), &bytes)
     }
+
+    pub fn destroy_due(&self) -> bool {
+        self.destroy_next_retry_at.is_none_or(|at| at <= unix_now())
+    }
+
+    pub fn retry_in_seconds(&self) -> Option<u64> {
+        self.destroy_next_retry_at
+            .map(|at| at.saturating_sub(unix_now()))
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 /// Runs `text` with `sh -c` in its own process group (stderr goes to the node log); the whole
 /// group is killed past `timeout` or on `term`. With a journal `entry`, the group is journaled
-/// before the script starts (it waits on its stdin until then), and the first line it prints
-/// becomes the entry's target as soon as it is printed, whatever happens after.
+/// before the script starts (it waits on its stdin until then). Create may capture the first
+/// output line as the target; destroy output never changes it.
 async fn script(
     text: &str,
     env: &[(&str, String)],
     timeout: Duration,
     term: Option<&mut Signal>,
     mut entry: Option<(&mut Journal, &Path)>,
+    capture_target: bool,
 ) -> Result<(), String> {
     use tokio::io::AsyncBufReadExt;
     let mut child = tokio::process::Command::new("sh")
@@ -108,7 +137,7 @@ async fn script(
             let line = line.trim();
             if target.is_none() && !line.is_empty() {
                 target = Some(line.to_string());
-                if let Some((e, root)) = entry.as_mut() {
+                if capture_target && let Some((e, root)) = entry.as_mut() {
                     e.target = target.clone();
                     let _ = e.save(root);
                 }
@@ -184,25 +213,42 @@ fn script_env(run: Uuid, dirs: &RunDirs, target: Option<&str>) -> Vec<(&'static 
 }
 
 /// Runs `destroy` for `entry`; the journal entry goes once it succeeded.
-async fn destroy(recipe: &RecipeConfig, work_root: &Path, entry: &Journal) {
+async fn destroy(recipe: &RecipeConfig, work_root: &Path, entry: &mut Journal) -> Option<u64> {
     let dirs = RunDirs::new(work_root, entry.run);
     if let Some(text) = recipe.destroy.as_deref() {
         let env = script_env(entry.run, &dirs, entry.target.as_deref());
         let timeout = Duration::from_secs(recipe.destroy_timeout_secs);
-        if let Err(e) = script(text, &env, timeout, None, None).await {
+        if let Err(e) = script(text, &env, timeout, None, Some((entry, work_root)), false).await {
+            entry.destroy_attempts = entry.destroy_attempts.saturating_add(1);
+            let shift = entry.destroy_attempts.saturating_sub(1).min(6);
+            let delay = 5_u64.saturating_mul(1_u64 << shift).min(300);
+            entry.destroy_next_retry_at = Some(unix_now().saturating_add(delay));
+            if let Err(save_error) = entry.save(work_root) {
+                eprintln!(
+                    "axl node: could not save destroy retry for run {}: {save_error}",
+                    entry.run
+                );
+            }
             eprintln!(
-                "axl node: destroy of run {} failed ({e}); kept in {} for the next start",
+                "axl node: destroy of run {} failed ({e}); attempt {}, retry in {}s; kept in {}",
                 entry.run,
+                entry.destroy_attempts,
+                delay,
                 Journal::path(work_root, entry.run).display()
             );
-            return;
+            return entry.destroy_next_retry_at;
         }
     }
     let _ = std::fs::remove_file(Journal::path(work_root, entry.run));
+    None
 }
 
 /// `destroy` from a journal entry whose `exec-recipe` is gone (the daemon's fallback).
-pub async fn destroy_orphan(cfg: NodeConfig, work_root: PathBuf, entry: Journal) {
+pub async fn destroy_orphan(
+    cfg: NodeConfig,
+    work_root: PathBuf,
+    mut entry: Journal,
+) -> Option<u64> {
     let Some(recipe) = cfg.recipe.get(&entry.executor) else {
         eprintln!(
             "axl node: run {} used recipe {}, which node.toml no longer has; remove its \
@@ -211,24 +257,51 @@ pub async fn destroy_orphan(cfg: NodeConfig, work_root: PathBuf, entry: Journal)
             entry.executor,
             Journal::path(&work_root, entry.run).display()
         );
-        return;
+        return None;
     };
     stop_script(&entry).await;
-    destroy(recipe, &work_root, &entry).await;
+    if entry.destroy_due() {
+        return destroy(recipe, &work_root, &mut entry).await;
+    }
+    None
+}
+
+/// Journal entries ready for a background cleanup attempt. A live executor is still in
+/// charge of its environment, and must never be swept by an ordinary daemon tick.
+pub fn due(cfg: &NodeConfig, work_root: &Path) -> Vec<Journal> {
+    journals(work_root)
+        .into_iter()
+        .filter(|entry| {
+            cfg.recipe.contains_key(&entry.executor)
+                && entry.destroy_due()
+                && !(super::pid_alive(entry.pgid) && is_recipe_process(entry.pgid, entry.run))
+        })
+        .collect()
+}
+
+fn journals(work_root: &Path) -> Vec<Journal> {
+    let Ok(entries) = std::fs::read_dir(Journal::dir(work_root)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let name = name.to_str()?.strip_suffix(".json")?;
+            let run = Uuid::parse_str(name).ok()?;
+            if name != run.to_string() {
+                return None;
+            }
+            let entry = serde_json::from_slice::<Journal>(&std::fs::read(e.path()).ok()?).ok()?;
+            (entry.run == run).then_some(entry)
+        })
+        .collect()
 }
 
 /// At start-up: stops what a crashed daemon's recipe runs left and destroys their environments.
-pub async fn sweep(cfg: &NodeConfig, work_root: &Path) {
-    let Ok(entries) = std::fs::read_dir(Journal::dir(work_root)) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let Some(entry) = std::fs::read(e.path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
-        else {
-            continue;
-        };
+pub async fn sweep(cfg: &NodeConfig, work_root: &Path) -> Vec<(Uuid, u64)> {
+    let mut retries = Vec::new();
+    for entry in journals(work_root) {
         // Only a live `exec-recipe` for this run: the pid may have been reused.
         if super::pid_alive(entry.pgid) && is_recipe_process(entry.pgid, entry.run) {
             eprintln!("axl node: stopping leftover run {}", entry.run);
@@ -238,8 +311,12 @@ pub async fn sweep(cfg: &NodeConfig, work_root: &Path) {
             "axl node: destroying the environment of leftover run {}",
             entry.run
         );
-        destroy_orphan(cfg.clone(), work_root.to_path_buf(), entry).await;
+        if let Some(at) = destroy_orphan(cfg.clone(), work_root.to_path_buf(), entry.clone()).await
+        {
+            retries.push((entry.run, at));
+        }
     }
+    retries
 }
 
 fn is_recipe_process(pid: u32, run: Uuid) -> bool {
@@ -303,6 +380,8 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
         pgid: std::process::id(),
         script_pgid: None,
         script_started: None,
+        destroy_attempts: 0,
+        destroy_next_retry_at: None,
     };
     // Before `create`, so a crash at any later point leaves what `destroy` needs.
     if let Err(e) = std::fs::create_dir_all(&dirs.root).and_then(|()| entry.save(&work_root)) {
@@ -315,7 +394,7 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
             let env = script_env(run, &dirs, None);
             let timeout = Duration::from_secs(recipe.create_timeout_secs);
             let journal = Some((&mut entry, work_root.as_path()));
-            script(text, &env, timeout, Some(&mut term), journal).await
+            script(text, &env, timeout, Some(&mut term), journal, true).await
         }
     };
     match created {
@@ -342,7 +421,7 @@ pub async fn exec_recipe(home: &Path, run: Uuid) -> i32 {
         }
     }
     drop(input);
-    destroy(recipe, &work_root, &entry).await;
+    let _ = destroy(recipe, &work_root, &mut entry).await;
     0
 }
 
@@ -385,5 +464,69 @@ async fn start(
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_journals_start_with_no_retry_delay() {
+        let run = Uuid::now_v7();
+        let old = serde_json::json!({
+            "run": run,
+            "executor": "vm",
+            "target": "target-1",
+            "pgid": 123,
+            "script_pgid": null,
+            "script_started": null
+        });
+        let entry: Journal = serde_json::from_value(old).unwrap();
+        assert_eq!(entry.destroy_attempts, 0);
+        assert_eq!(entry.destroy_next_retry_at, None);
+        assert!(entry.destroy_due());
+    }
+
+    #[test]
+    fn journal_scan_only_reads_canonical_matching_run_files() {
+        let root = std::env::temp_dir().join(format!("axl-journal-scan-{}", Uuid::now_v7()));
+        let dir = Journal::dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = Journal {
+            run: Uuid::now_v7(),
+            executor: "vm".into(),
+            target: Some("target-1".into()),
+            pgid: 1,
+            script_pgid: None,
+            script_started: None,
+            destroy_attempts: 0,
+            destroy_next_retry_at: None,
+        };
+        std::fs::write(
+            Journal::path(&root, valid.run),
+            serde_json::to_vec(&valid).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir.join(format!("{}.json.tmp", Uuid::now_v7())), b"{}").unwrap();
+        let other = Uuid::now_v7();
+        let upper = Uuid::now_v7();
+        std::fs::write(
+            dir.join(format!("{}.json", upper.to_string().to_uppercase())),
+            serde_json::to_vec(&Journal {
+                run: upper,
+                ..valid.clone()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            Journal::path(&root, other),
+            serde_json::to_vec(&valid).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(journals(&root), vec![valid]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

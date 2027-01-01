@@ -362,6 +362,24 @@ create_timeout_secs = {create_timeout}"#
         );
     }
 
+    fn recipe_destroy(&self, script: &str) {
+        let path = self.home.0.join(".axl/node.toml");
+        let old = std::fs::read_to_string(&path).unwrap();
+        let quoted = toml::Value::String(script.to_string());
+        let text = old
+            .lines()
+            .map(|line| {
+                if line.starts_with("destroy = ") {
+                    format!("destroy = {quoted}")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, text).unwrap();
+    }
+
     fn calls(&self) -> String {
         self.file("docker.calls")
     }
@@ -1271,6 +1289,123 @@ async fn a_restarted_daemon_destroys_what_the_last_one_left() {
     })
     .await;
     wait_for("the journal entry to go", || !journal(&node, run).exists()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recipe_declarations_offer_remote_harness_and_report_capabilities() {
+    let mut node = Node::new().await;
+    node.configure(
+        "executor = \"vm\"",
+        r#"[harness.claude-code]
+enabled = false
+[recipe.vm]
+start = 'exec "$AXL" node exec-run --run "$AXL_FLEET_RUN"'
+idle_stop = true
+persist_on_stop = true
+memory_pause = false
+suspend = "vm pause $AXL_RECIPE_TARGET"
+resume = "vm resume $AXL_RECIPE_TARGET"
+[[recipe.vm.harnesses]]
+name = "codex"
+version = "codex-cli 0.179.0"
+login = "ok"
+[[recipe.vm.harnesses]]
+name = "claude-code"
+version = "2.1.351"
+login = "ok""#,
+    );
+    let mut config = axle::node::config::NodeConfig::load(&node.home.0).unwrap();
+    config.permission_profile = "full".into();
+    config.save(&node.home.0).unwrap();
+    node.start();
+    wait_for("remote recipe offer", || {
+        axle::node::config::NodeState::load(&node.home.0).is_some_and(|state| {
+            state.heartbeat.harnesses.len() == 1 && state.heartbeat.harnesses[0].name == "codex"
+        })
+    })
+    .await;
+    let out = node.axl(&["node", "status"]);
+    let status = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        status.contains(
+            "recipe capabilities: idle_stop=yes, persist_on_stop=yes, memory_pause=no, suspend/resume=available"
+        ),
+        "{status}"
+    );
+    assert!(status.contains("codex-cli 0.179.0"), "{status}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_recipe_destroy_retries_after_restart_on_persisted_backoff() {
+    let mut node = Node::new().await;
+    node.recipe(600);
+    node.recipe_destroy(&format!(
+        "n=$(cat '{}/destroy-count' 2>/dev/null || echo 0); n=$((n + 1)); echo $n > '{}/destroy-count'; if [ $n -eq 1 ]; then echo wrong-target; exit 1; fi; if ! mkdir '{}/destroy-lock' 2>/dev/null; then echo overlap >> '{}/destroy-overlap'; exit 3; fi; sleep 1; rmdir '{}/destroy-lock'; echo \"$AXL_FLEET_RUN $AXL_RECIPE_TARGET\" >> '{}/destroyed'",
+        node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display(), node.bin.display()
+    ));
+    let run = node.queue().await;
+    node.start();
+    wait_for("first failed destroy journal", || {
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(journal(&node, run)).unwrap_or_default(),
+        )
+        .ok()
+        .is_some_and(|entry| {
+            entry["destroy_attempts"] == 1 && entry["destroy_next_retry_at"].as_u64().is_some()
+        })
+    })
+    .await;
+    let entry: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(journal(&node, run)).unwrap()).unwrap();
+    assert_eq!(entry["destroy_attempts"], 1);
+    assert_eq!(entry["target"], "target-1");
+    let retry_at = entry["destroy_next_retry_at"].as_u64().unwrap();
+    let status = String::from_utf8_lossy(&node.axl(&["node", "status"]).stdout).to_string();
+    assert!(
+        status.contains(&format!(
+            "destroy retry: run {} (attempt 1, next in ",
+            run.as_uuid()
+        )),
+        "{status}"
+    );
+
+    let mut daemon = node.daemon.take().unwrap();
+    daemon.kill().unwrap();
+    let _ = daemon.wait();
+    node.start();
+    while std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        < retry_at
+    {
+        assert_eq!(node.file("destroy-count").trim(), "1");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_for("successful retry", || {
+        node.file("destroy-count").trim() == "2"
+    })
+    .await;
+    assert!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            >= retry_at,
+        "destroy retry ran before its persisted deadline"
+    );
+    wait_for("journal removed after retry", || {
+        !journal(&node, run).exists()
+    })
+    .await;
+    assert_eq!(
+        node.file("destroyed").trim(),
+        format!("{} target-1", run.as_uuid())
+    );
+    assert!(
+        !node.bin.join("destroy-overlap").exists(),
+        "destroy attempts overlapped"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
