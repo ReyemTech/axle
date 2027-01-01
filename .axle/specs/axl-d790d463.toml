@@ -1,0 +1,47 @@
+# given: a small nextest JUnit fixture
+# when: the test-times self-test runs
+# then: totals, per-binary sums, the backend split, the slowest order and --max-total all check out
+[[spec]]
+name = "test-times-script-self-test"
+run = "bash scripts/ci/test-times.test.sh"
+expect = "fail"
+
+# given: the UI test app
+# when: tests/ui/main.rs and tests/common/mod.rs are searched
+# then: the app no longer builds its store with SqliteStore::from_pool, and uses the migrated sqlite_template
+[[spec]]
+name = "ui-app-uses-migrated-template"
+run = "! git grep -q 'SqliteStore::from_pool' -- tests/ui/main.rs && git grep -q 'sqlite_template' -- tests/ui/main.rs tests/common/mod.rs"
+expect = "fail"
+
+# given: the migrated template store
+# when: the test_template tests run
+# then: its schema matches a freshly migrated one
+[[spec]]
+name = "template-store-matches-fresh-schema"
+run = "cargo nextest run -E 'test(/^test_template::/)' --no-tests fail"
+expect = "fail"
+
+# given: the UI app on the template store
+# when: the board UI tests run
+# then: they pass
+[[spec]]
+name = "ui-suite-still-passes-on-template"
+run = "cargo nextest run -E 'binary(ui) & test(/^board::/)' --no-tests fail"
+expect = "fail"
+
+# given: the slow-tail tests after their speed-ups
+# when: node_exec and query_count run
+# then: they pass
+[[spec]]
+name = "slow-tail-tests-keep-passing"
+run = "cargo nextest run -E 'test(/^(node_exec|query_count)::/)' --no-tests fail"
+expect = "fail"
+
+# given: the test files after the changes
+# when: every_test_file_is_in_an_area runs
+# then: every test file is still a module of an area binary
+[[spec]]
+name = "every-test-file-still-in-an-area"
+run = "cargo nextest run -E 'test(every_test_file_is_in_an_area)' --no-tests fail"
+expect = "fail"
