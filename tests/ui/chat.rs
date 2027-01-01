@@ -416,3 +416,50 @@ async fn reading_older_pages_clears_unread() {
     assert!(rest.body.contains("update 0"));
     assert_eq!(app.state.store.human_unread_counts().await.unwrap().chat, 0);
 }
+
+#[tokio::test]
+async fn a_live_poll_refreshes_a_question_settled_while_the_chat_is_open() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let q = question(&app, &a, "Rebase or wait?", &["Rebase", "Wait"]).await;
+    let path = format!("/ui/chat/{}", a.agent.id);
+    let page = app.get(&path, Some(&cookie)).await;
+    assert_eq!(select_texts(&page, ".quick-reply").len(), 2);
+
+    let answer = app
+        .state
+        .messages
+        .send_from_agent(
+            &Actor::Agent(a.agent.id, a.session.id),
+            NewMessage {
+                to: Address::Human,
+                subject: None,
+                body: "Rebase: the owner said so in Slack".into(),
+                importance: Importance::Normal,
+                reply_to: Some(q.id),
+            },
+            &[],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    // The open page's poll (cursor at the question) appends the answer and swaps the
+    // question's bubble in place: no quick replies, the note shown.
+    let live = app
+        .get(&format!("{path}/messages?after={}", q.id), Some(&cookie))
+        .await;
+    assert_eq!(live.status, StatusCode::OK, "{}", live.body);
+    assert_eq!(
+        live.attrs(&format!("#msg-{}", q.id), "hx-swap-oob"),
+        ["true"]
+    );
+    assert!(live.body.contains(&format!("id=\"msg-{}\"", answer.id)));
+    assert!(select_texts(&live, ".quick-reply").is_empty());
+    assert_eq!(
+        select_texts(&live, &format!("#msg-{} .chat-settled", q.id)),
+        ["Settled without your reply: Rebase: the owner said so in Slack"]
+    );
+}

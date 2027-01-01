@@ -1686,6 +1686,16 @@ impl Store for PausingStore {
         self.inner.insert_human_reply(message, now).await
     }
 
+    async fn settle_question(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Message>> {
+        self.before("settle_question").await;
+        self.inner.settle_question(message, token, now).await
+    }
+
     async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
         self.before("get_message").await;
         self.inner.get_message(id).await

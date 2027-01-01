@@ -2516,6 +2516,15 @@ impl Store for PostgresStore {
         PostgresStore::insert_human_reply(self, message, now).await
     }
 
+    async fn settle_question(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Message>> {
+        PostgresStore::settle_question(self, message, token, now).await
+    }
+
     async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
         PostgresStore::get_message(self, id).await
     }

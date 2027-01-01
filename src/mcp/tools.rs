@@ -206,6 +206,15 @@ pub struct SendMessageParams {
     /// each, no duplicates) the human can reply with in one click. Their reply is an ordinary
     /// message whose body starts with the chosen answer.
     pub options: Option<Vec<String>>,
+    /// Only for `to: {human: true}`: the task (id) the message is about. Link every question
+    /// to the human about a task, so a newer plan for it settles the question.
+    pub task: Option<String>,
+    /// The message (id) this one answers.
+    pub reply_to: Option<String>,
+    /// With `reply_to` naming your own open question to the human (one with `options`):
+    /// this message is its answer, learned elsewhere, and the question stops waiting on the
+    /// human. Needs a body and no `options`. Default false.
+    pub settles: Option<bool>,
 }
 
 /// `fetch_inbox`'s `reply_note` when the human wrote any returned message: they read Axle,
@@ -882,7 +891,8 @@ impl AxleMcp {
              (`<project>/<host>/<harness>`), a live session, a task thread, or the human. \
              Messages you send are never shown back to you, including in your own other sessions. \
              Asking the human a question with a few clear answers? Pass them as `options` and \
-             the human can reply in one click."
+             the human can reply in one click; link it to its task with `task`. Answered \
+             elsewhere? Send the answer with `reply_to` the question and `settles: true`."
         ),
         annotations(
             read_only_hint = false,
@@ -1874,19 +1884,27 @@ impl AxleMcp {
 
     async fn send_message_impl(&self, me: &Resolved, p: SendMessageParams) -> ToolResult {
         let to = self.address(p.to).await?;
+        let task = p.task.as_deref().map(|t| parse_id("task", t)).transpose()?;
+        let reply_to = p
+            .reply_to
+            .as_deref()
+            .map(|m| parse_id("message", m))
+            .transpose()?;
         let message = self
             .state
             .messages
-            .send_with_options(
+            .send_from_agent(
                 &actor(me),
                 NewMessage {
                     to,
                     subject: p.subject.filter(|s| !s.trim().is_empty()),
                     body: p.body,
                     importance: p.importance.map(Into::into).unwrap_or_default(),
-                    reply_to: None,
+                    reply_to,
                 },
                 p.options.as_deref().unwrap_or_default(),
+                task,
+                p.settles.unwrap_or(false),
             )
             .await?;
         Ok(json!({

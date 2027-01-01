@@ -38,9 +38,14 @@ pub(crate) fn message_error(e: MessageError) -> UiError {
         MessageError::RequestChanged => {
             UiError::Conflict("Nothing was done: this request changed — review it again.".into())
         }
+        MessageError::AlreadySettled => {
+            UiError::Conflict("Nothing was done: that question is already settled.".into())
+        }
         e @ (MessageError::MismatchedReply
         | MessageError::BadOptions(_)
-        | MessageError::OptionsNeedHuman) => UiError::Invalid(capitalise(&e.to_string())),
+        | MessageError::OptionsNeedHuman
+        | MessageError::TaskNeedsHuman
+        | MessageError::BadSettle(_)) => UiError::Invalid(capitalise(&e.to_string())),
         MessageError::Store(e) => e.into(),
     }
 }

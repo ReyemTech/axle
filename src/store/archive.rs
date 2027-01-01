@@ -324,6 +324,7 @@ pub const TABLES: &[TableSpec] = &[
                 ("read_at", Col::Ts),
                 ("acked_at", Col::Ts),
                 ("acked_by_session_id", Col::Uuid),
+                ("settled_note", Col::Text),
             ],
             key: &["message_id", "recipient_agent_id", "recipient_session_id"],
             order_by: "message_id, recipient_agent_id, recipient_session_id",

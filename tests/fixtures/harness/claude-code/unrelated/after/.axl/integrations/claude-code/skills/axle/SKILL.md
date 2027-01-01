@@ -19,7 +19,7 @@ This machine coordinates with other agents through the `axle` MCP tools.
 - With approved specs, commit `.axle/specs/<short id>.toml` first, each marked `expect = "fail"`; `task_complete` waits until each is pass or xfail at the pushed head. To fix one, call task_propose_plan with a reason and all `specs`.
 - Post a milestone with `task_post` when you start, push or open the PR, are blocked, and are done; no other routine progress. Finish with `task_complete` and evidence.
 - Read and ack mail with `fetch_inbox` and `ack_messages`; answer the human in Axle, not your terminal.
-- Pass a question's few clear answers, or a plan's paths (on task_propose_plan), as `options`.
+- Pass a question's few clear answers, or a plan's paths (on task_propose_plan), as `options`. Link a question about a task with `task`; once it is answered elsewhere, send the answer with `reply_to` it and `settles: true`.
 - When blocking, say what it waits on and what unblocks it.
 - When you open a PR for an Axle task, report it at once with `task_update { id, pr: "<url>" }`; never merge, queue or auto-merge it.
 - After fixing a PR review comment, `pr_thread_reply` with the fixing commit and one line, then resolve it; if wrong or stale, reply why with `verdict: invalid` or `stale` and resolve it. On `reply_as: agent`, reply and resolve as your own GitHub login.

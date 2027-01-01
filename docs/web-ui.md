@@ -927,6 +927,13 @@ decisions lead [Home](#home), and it is shown in full on the [Needs you page](#t
 by kind; within a kind, higher priority first, then oldest. The line appears only when
 something waits, and its total is the top bar's "need you" count.
 
+An agent's question closes by itself once it is settled without you: the agent sends the
+answer it got elsewhere (`send_message` with `settles`), or submits a newer plan for the task
+the question is linked to. Its Reply card leaves Needs you and the inbox. In Chat the question
+stays, without its quick replies, under **Settled without your reply:** and the note (the
+agent's answer, or "Settled by plan version N"); see
+[Settling a question](mcp-tools.md#send_message).
+
 When autonomy is enabled, a task held by a session that remains busy without tool activity
 past `work.autonomy_busy_minutes` can show a **Busy without activity** hint. It clears as
 soon as the session reports idle or makes another tool call, and is suppressed while that

@@ -102,8 +102,12 @@ pub struct BubbleView {
     /// A thread post answering the human's message `answers`.
     pub answers: Option<String>,
     pub options: Vec<String>,
+    /// The agent's question was settled without the human's reply: its note, cut short.
+    pub settled: Option<String>,
     /// The human's message, in words: sent, delivered, read, or queued.
     pub receipt: Option<&'static str>,
+    /// A live update re-renders this bubble already shown in place (out of band).
+    pub oob: bool,
 }
 
 fn peer_view(labels: &Labels<'_>, now: OffsetDateTime, p: &ChatPeer) -> PeerView {
@@ -200,12 +204,20 @@ async fn items(
             at: Stamp::new(now, m.at),
             task,
             answers: m.answers.map(|a| a.to_string()),
-            options: if answered {
+            options: if answered || m.settled.is_some() {
                 Vec::new()
             } else {
                 m.options.clone()
             },
+            settled: m.settled.as_deref().map(|n| {
+                let mut cut: String = n.chars().take(200).collect();
+                if cut.len() < n.len() {
+                    cut.push('…');
+                }
+                cut
+            }),
             receipt: m.receipt.map(|r| receipt_text(r, peer.queues)),
+            oob: false,
         })));
     }
     Ok(out)
@@ -436,6 +448,7 @@ pub async fn messages(
     let mut labels = Labels::load(&*state.store).await?;
     let peer = peer_view(&labels, now, &peer);
     let mut receipts = Vec::new();
+    let mut refreshed = Vec::new();
     if let Some(cursor) = after
         && let Some(at) = conv.messages.iter().position(|m| m.id == cursor)
     {
@@ -446,10 +459,25 @@ pub async fn messages(
                     .map(|r| (m.id.to_string(), receipt_text(r, peer.queues)))
             })
             .collect();
+        // Settled questions already shown lose their quick replies and show the note.
+        // shortcut: re-sends every settled bubble of the page on each poll; track what the
+        // page has seen if that ever shows up in the chat timings.
+        let settled: Vec<_> = conv.messages[..=at]
+            .iter()
+            .filter(|m| m.settled.is_some())
+            .cloned()
+            .collect();
+        for item in items(&mut labels, now, &peer, &settled).await? {
+            if let Item::Bubble(mut b) = item {
+                b.oob = true;
+                refreshed.push(Item::Bubble(b));
+            }
+        }
         conv.messages.drain(..=at);
         conv.older = None;
     }
-    let items = items(&mut labels, now, &peer, &conv.messages).await?;
+    let mut items = items(&mut labels, now, &peer, &conv.messages).await?;
+    items.splice(0..0, refreshed);
     let poll = match page {
         Page::Before(_) => None,
         _ => Some(

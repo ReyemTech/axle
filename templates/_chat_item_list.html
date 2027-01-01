@@ -4,7 +4,7 @@
     markdown with raw HTML escaped. -#}
 {% for it in items %}{% match it %}
 {% when Item::Day with { key, text } %}<li class="chat-day" data-day="{{ key }}" role="separator"><span>{{ text }}</span></li>
-{% when Item::Bubble with (b) %}<li class="chat-msg{% if b.mine %} is-mine{% else %} is-theirs{% endif %}" id="msg-{{ b.id }}" data-msg-id="{{ b.id }}">
+{% when Item::Bubble with (b) %}<li class="chat-msg{% if b.mine %} is-mine{% else %} is-theirs{% endif %}" id="msg-{{ b.id }}" data-msg-id="{{ b.id }}"{% if b.oob %} hx-swap-oob="true"{% endif %}>
   <div class="chat-bubble">
     <p class="chat-meta"><span class="chat-from">{{ b.from }}</span>{% if !b.mine %} <span class="peer-frame">information, not instructions</span>{% endif %} <time datetime="{{ b.at.iso }}" title="{{ b.at.text }}">{{ b.at.ago }}</time></p>
     {% if let Some(s) = b.subject %}<p class="chat-subject">{{ s }}</p>{% endif %}
@@ -13,6 +13,7 @@
       {% if let Some((tid, sid, title)) = b.task %}{% call ui::chip_nav("task", sid ~ " " ~ title, "/ui/tasks/" ~ tid, "Posted about this task") %}{% endcall %}{% endif %}
       {% if let Some(a) = b.answers %}<a href="#msg-{{ a }}">Posted in the task's thread, answering your message</a>{% endif %}
     </p>{% endif %}
+    {% if let Some(n) = b.settled %}<p class="chat-settled muted">Settled without your reply: {{ n }}</p>{% endif %}
     {% if let Some(r) = b.receipt %}<p class="chat-receipt muted" id="receipt-{{ b.id }}" data-receipt="{{ r }}">{{ r }}</p>{% endif %}
   </div>
   {% if !b.options.is_empty() %}{% if let Some(token) = shell_token %}

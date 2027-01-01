@@ -5264,3 +5264,42 @@ async fn an_order_plan_card_previews_and_applies_in_one_click() {
     );
     assert!(bp.is_some() && ap.is_some() && bp < ap, "{text}");
 }
+
+#[tokio::test]
+async fn settled_question_leaves_needs_you_and_chat_keeps_the_note() {
+    let app = app().await;
+    let cookie = app.login().await;
+    let a = app.agent(WEB_APP, "mac", "claude-code").await;
+    let q = question(&app, &a, "Rebase or wait?", &["Rebase", "Wait"]).await;
+    assert_eq!(need_titles(&app, &cookie).await.0, vec!["Rebase or wait?"]);
+
+    app.state
+        .messages
+        .send_from_agent(
+            &Actor::Agent(a.agent.id, a.session.id),
+            NewMessage {
+                to: Address::Human,
+                subject: None,
+                body: "Rebase: the owner said so in Slack".into(),
+                importance: Importance::Normal,
+                reply_to: Some(q.id),
+            },
+            &[],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(need_titles(&app, &cookie).await.0, Vec::<String>::new());
+
+    let chat = app
+        .get(&format!("/ui/chat/{}", a.agent.id), Some(&cookie))
+        .await;
+    let notes = select_texts(&chat, ".chat-settled");
+    assert_eq!(
+        notes,
+        vec!["Settled without your reply: Rebase: the owner said so in Slack"]
+    );
+    // The settled question offers no quick replies any more.
+    assert!(select_texts(&chat, ".quick-reply").is_empty());
+}
