@@ -24,7 +24,15 @@ struct App {
 }
 
 async fn app() -> App {
-    let pool = crate::common::sqlite_pool().await;
+    app_on(crate::common::sqlite_pool().await).await
+}
+
+/// Another server: freshly migrated, so its default scope id is its own.
+async fn other_app() -> App {
+    app_on(crate::common::sqlite_pool_fresh().await).await
+}
+
+async fn app_on(pool: sqlx::SqlitePool) -> App {
     let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
     let config = ServerConfig::from_lookup(|k| match k {
@@ -322,7 +330,7 @@ async fn denied_grant_is_reported() {
 
 #[tokio::test]
 async fn export_imports_into_an_empty_server_and_not_twice() {
-    let (src, dst) = (app().await, app().await);
+    let (src, dst) = (app().await, other_app().await);
     let token = src.seed().await;
     let archive = src.export().await;
     let text = String::from_utf8(archive.clone()).unwrap();
@@ -361,7 +369,7 @@ async fn export_imports_into_an_empty_server_and_not_twice() {
 /// and writes nothing; info lists the mode so a client can tell an older server apart.
 #[tokio::test]
 async fn merge_imports_into_a_non_empty_server() {
-    let (src, dst) = (app().await, app().await);
+    let (src, dst) = (app().await, other_app().await);
     let token = src.seed().await;
     dst.state
         .store
@@ -454,7 +462,7 @@ async fn version_and_migration_mismatches_are_refused() {
     src.seed().await;
     let archive = src.export().await;
 
-    let dst = app().await;
+    let dst = other_app().await;
     let older = edit_manifest(&archive, |m| m["axle_version"] = json!("0.0.1"));
     let r = dst.import(older).await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
@@ -486,7 +494,7 @@ async fn broken_archives_are_refused_and_commit_nothing() {
     let src = app().await;
     src.seed().await;
     let archive = src.export().await;
-    let dst = app().await;
+    let dst = other_app().await;
 
     let garbage = dst.import(b"not json\n".to_vec()).await;
     assert_eq!(garbage.status, StatusCode::BAD_REQUEST);

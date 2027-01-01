@@ -92,11 +92,16 @@ async fn serve_store(store: Arc<dyn Store>, listener: tokio::net::TcpListener) -
 }
 
 async fn server() -> Server {
-    let store = Arc::new(
-        SqliteStore::from_pool(crate::common::sqlite_pool().await)
-            .await
-            .unwrap(),
-    );
+    server_on(crate::common::sqlite_pool().await).await
+}
+
+/// A second server: freshly migrated, so its default scope id is its own.
+async fn other_server() -> Server {
+    server_on(crate::common::sqlite_pool_fresh().await).await
+}
+
+async fn server_on(pool: sqlx::SqlitePool) -> Server {
+    let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     serve_store(store, listener).await
 }
@@ -434,8 +439,24 @@ async fn install_with_server_and_code_logs_in_then_configures() {
 
 #[tokio::test]
 async fn explicit_code_switches_servers_and_says_so() {
-    let srv = server().await;
-    let other = server().await;
+    let (pool, other_pool) = (
+        crate::common::sqlite_pool().await,
+        crate::common::sqlite_pool_fresh().await,
+    );
+    let srv = server_on(pool.clone()).await;
+    let other = server_on(other_pool.clone()).await;
+    let scope = "SELECT id FROM scopes WHERE name = 'default'";
+    let scope_of = |pool: sqlx::SqlitePool| async move {
+        sqlx::query_scalar::<_, String>(scope)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    assert_ne!(
+        scope_of(pool).await,
+        scope_of(other_pool).await,
+        "two servers, two database identities"
+    );
     let home = TempHome::new();
     home.mkdir(".claude");
     connect(&home, &srv).await;
@@ -533,7 +554,7 @@ async fn valid_saved_token_leaves_the_code_unused() {
 #[tokio::test]
 async fn interactive_switch_without_code_asks_and_declines_by_default() {
     let srv = server().await;
-    let other = server().await;
+    let other = other_server().await;
     let home = TempHome::new();
     home.mkdir(".claude");
     connect(&home, &srv).await;
@@ -572,7 +593,7 @@ async fn interactive_switch_without_code_asks_and_declines_by_default() {
 #[tokio::test]
 async fn non_interactive_switch_without_code_names_the_force_command() {
     let srv = server().await;
-    let other = server().await;
+    let other = other_server().await;
     let home = TempHome::new();
     home.mkdir(".claude");
     connect(&home, &srv).await;
@@ -599,7 +620,7 @@ async fn non_interactive_switch_without_code_names_the_force_command() {
 #[tokio::test]
 async fn force_flag_switches_servers() {
     let srv = server().await;
-    let other = server().await;
+    let other = other_server().await;
     let home = TempHome::new();
     home.mkdir(".claude");
     connect(&home, &srv).await;
@@ -627,7 +648,7 @@ async fn force_flag_switches_servers() {
 #[tokio::test]
 async fn force_switch_keeps_a_token_the_new_server_accepts() {
     let srv = server().await;
-    let other = server().await;
+    let other = other_server().await;
     let home = TempHome::new();
     home.mkdir(".claude");
     connect(&home, &srv).await;

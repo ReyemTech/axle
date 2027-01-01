@@ -643,7 +643,7 @@ pub async fn sqlite_store() -> (Arc<dyn Store>, TempDb) {
 /// migrated template (see `sqlite_template`), so `SqliteStore::from_pool` finds no pending
 /// migration. Nothing on disk to keep alive.
 pub async fn sqlite_pool() -> sqlx::SqlitePool {
-    use sqlx::sqlite::{SqliteConnectOptions, SqliteOwnedBuf, SqlitePoolOptions};
+    use sqlx::sqlite::SqliteOwnedBuf;
 
     static BYTES: tokio::sync::OnceCell<Arc<Vec<u8>>> = tokio::sync::OnceCell::const_new();
     let bytes = BYTES
@@ -657,12 +657,7 @@ pub async fn sqlite_pool() -> sqlx::SqlitePool {
         })
         .await
         .clone();
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
+    memory_pool_options()
         .after_connect(move |conn, _| {
             let bytes = bytes.clone();
             Box::pin(async move {
@@ -670,9 +665,33 @@ pub async fn sqlite_pool() -> sqlx::SqlitePool {
                 conn.deserialize(None, buf, false).await
             })
         })
-        .connect_with(opts.foreign_keys(true))
+        .connect_with(memory_connect_options())
         .await
         .expect("open the in-memory sqlite pool")
+}
+
+/// An empty in-memory SQLite pool like `sqlite_pool`'s: `SqliteStore::from_pool` runs every
+/// migration on it, so it gets a default scope id of its own. For a test that models
+/// another server.
+pub async fn sqlite_pool_fresh() -> sqlx::SqlitePool {
+    memory_pool_options()
+        .connect_with(memory_connect_options())
+        .await
+        .expect("open the in-memory sqlite pool")
+}
+
+/// One connection, never recycled: closing it would lose the in-memory database.
+fn memory_pool_options() -> sqlx::sqlite::SqlitePoolOptions {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+}
+
+fn memory_connect_options() -> sqlx::sqlite::SqliteConnectOptions {
+    let opts: sqlx::sqlite::SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
+    opts.foreign_keys(true)
 }
 
 /// `sqlite_pool` and a `SqliteStore` opened on it.
