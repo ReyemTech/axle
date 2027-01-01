@@ -425,15 +425,15 @@ impl WakeService {
     }
 
     /// The sessions that released `task` since its latest progress
-    /// ([`super::fruitless::releasers`]), read newest first a page at a time; past ten pages
-    /// without a progress event, the releasers seen so far.
+    /// ([`super::fruitless::releasers`]), read newest first a page at a time until that
+    /// progress event or the start of its history.
     pub async fn released_sessions(
         &self,
         task: crate::domain::TaskId,
     ) -> StoreResult<Vec<SessionId>> {
-        let mut events = Vec::new();
-        for _ in 0..10 {
-            let before = events.last().map(|e: &crate::domain::TaskEvent| e.id);
+        let mut events: Vec<crate::domain::TaskEvent> = Vec::new();
+        loop {
+            let before = events.last().map(|e| e.id);
             let page = self
                 .store
                 .task_events_page(task, None, before, EVENT_PAGE)
@@ -445,7 +445,6 @@ impl WakeService {
                 return Ok(sessions);
             }
         }
-        Ok(super::fruitless::releasers(&events).0)
     }
 
     /// What this routing episode of `task` already recorded.
