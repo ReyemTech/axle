@@ -47,6 +47,9 @@ line in its area's root (`misc`'s `every_test_file_is_in_an_area` fails otherwis
 reach the shared helpers with `use crate::common;` (the area root declares `common` once,
 with its macros) instead of `mod common;`. `scripts/ci/test-units.sh` lists which binary
 holds which file.
+`scripts/ci/test-times.sh <dir-or-junit.xml>…` sums a run's nextest JUnit (per binary,
+unit, backend, the 30 slowest; `--max-total <s>` fails above a budget); fetch CI's with
+`gh run download <run-id> -p 'junit-*' -D junit`.
 
 nextest runs each test in its own process, four at a time (`[profile.default]` in
 `.config/nextest.toml`); CI runs the same suite with `--profile ci` in eight shards. Under

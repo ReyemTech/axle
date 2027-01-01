@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="6" skipped="0" failures="0" errors="0" time="9.000">
+    <testsuite name="axle-mcp" tests="1" skipped="0" errors="0" failures="0">
+        <testcase name="bridge::tests::parses" classname="axle-mcp" time="0.500"/>
+    </testsuite>
+    <testsuite name="axle-mcp::ui" tests="3" skipped="0" errors="0" failures="0">
+        <testcase name="board::renders_columns" classname="axle-mcp::ui" time="4.000"/>
+        <testcase name="board::live_updates::sqlite" classname="axle-mcp::ui" time="1.000"/>
+        <testcase name="tasks::detail::postgres" classname="axle-mcp::ui" time="2.000"/>
+    </testsuite>
+    <testsuite name="axle-mcp::store" tests="2" skipped="0" errors="0" failures="0">
+        <testcase name="store_tasks::claim::postgres" classname="axle-mcp::store" time="3.000"/>
+        <testcase name="store_tasks::claim::sqlite" classname="axle-mcp::store" time="0.250"/>
+    </testsuite>
+</testsuites>
