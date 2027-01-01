@@ -152,3 +152,48 @@ async fn postgres_stores_come_from_the_template_and_are_isolated() {
     schema_b.drop().await;
     common::resume(outcome);
 }
+
+/// The schema objects and applied migrations of `pool`'s main database.
+async fn schema_and_migrations(
+    pool: &sqlx::SqlitePool,
+) -> (Vec<(String, String, Option<String>)>, Vec<(i64, Vec<u8>)>) {
+    let schema = sqlx::query_as(
+        "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let migrations = sqlx::query_as(
+        "SELECT version, checksum FROM _sqlx_migrations WHERE success ORDER BY version",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    (schema, migrations)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_memory_pool_matches_a_freshly_migrated_database() {
+    let pool = common::sqlite_pool().await;
+    // The copy is complete: opening a store on it finds nothing to migrate.
+    let store: Arc<dyn Store> = Arc::new(
+        axle::store::sqlite::SqliteStore::from_pool(pool.clone())
+            .await
+            .unwrap(),
+    );
+    let (_fresh_store, fresh) = common::sqlite_store_fresh().await;
+    let fresh_pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", fresh.path().display()))
+        .await
+        .unwrap();
+    let got = schema_and_migrations(&pool).await;
+    assert!(!got.0.is_empty() && !got.1.is_empty());
+    assert_eq!(got, schema_and_migrations(&fresh_pool).await);
+    fresh_pool.close().await;
+    // Each pool is a database of its own.
+    let other: Arc<dyn Store> = Arc::new(
+        axle::store::sqlite::SqliteStore::from_pool(common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    );
+    assert_isolated(&store, &other).await;
+}

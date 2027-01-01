@@ -11,7 +11,6 @@ run = "bash scripts/ci/test-times.test.sh"
 [[spec]]
 name = "ui-app-uses-migrated-template"
 run = "! git grep -q 'SqliteStore::from_pool' -- tests/ui/main.rs && git grep -q 'sqlite_template' -- tests/ui/main.rs tests/common/mod.rs"
-expect = "fail"
 
 # given: the migrated template store
 # when: the test_template tests run
@@ -19,7 +18,6 @@ expect = "fail"
 [[spec]]
 name = "template-store-matches-fresh-schema"
 run = "cargo nextest run -E 'test(/^test_template::/)' --no-tests fail"
-expect = "fail"
 
 # given: the UI app on the template store
 # when: the board UI tests run
@@ -27,7 +25,6 @@ expect = "fail"
 [[spec]]
 name = "ui-suite-still-passes-on-template"
 run = "cargo nextest run -E 'binary(ui) & test(/^board::/)' --no-tests fail"
-expect = "fail"
 
 # given: the slow-tail tests after their speed-ups
 # when: node_exec and query_count run
@@ -35,7 +32,6 @@ expect = "fail"
 [[spec]]
 name = "slow-tail-tests-keep-passing"
 run = "cargo nextest run -E 'test(/^(node_exec|query_count)::/)' --no-tests fail"
-expect = "fail"
 
 # given: the test files after the changes
 # when: every_test_file_is_in_an_area runs
@@ -43,4 +39,3 @@ expect = "fail"
 [[spec]]
 name = "every-test-file-still-in-an-area"
 run = "cargo nextest run -E 'test(every_test_file_is_in_an_area)' --no-tests fail"
-expect = "fail"

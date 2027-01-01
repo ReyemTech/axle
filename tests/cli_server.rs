@@ -91,7 +91,11 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let store = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    let store = Arc::new(
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    );
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some("test-secret-0123456789".into()),

@@ -11,7 +11,6 @@ use axle::clock::SystemClock;
 use axle::config::ServerConfig;
 use axle::http::AppState;
 use axle::store::sqlite::SqliteStore;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 struct TempHome(PathBuf);
 
@@ -38,15 +37,15 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    server_on(crate::common::sqlite_pool().await).await
+}
+
+/// A second server: freshly migrated, so its default scope id is its own.
+async fn other_server() -> Server {
+    server_on(crate::common::sqlite_pool_fresh().await).await
+}
+
+async fn server_on(pool: sqlx::SqlitePool) -> Server {
     let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
@@ -207,7 +206,7 @@ async fn login_refuses_switching_servers_without_force() {
 /// the token is kept and the machine repointed, with no device login.
 #[tokio::test]
 async fn switching_keeps_a_saved_token_the_new_server_accepts() {
-    let (old, new) = (server().await, server().await);
+    let (old, new) = (server().await, other_server().await);
     let home = TempHome::new();
     let dir = AxlDir::new(home.path());
     let (_, token) = new.state.auth.create("moved").await.unwrap();
@@ -249,7 +248,7 @@ async fn switching_keeps_a_saved_token_the_new_server_accepts() {
 /// A saved token the new server does not know: login falls back to the device flow.
 #[tokio::test]
 async fn switching_with_a_rejected_token_falls_back_to_login() {
-    let (old, new) = (server().await, server().await);
+    let (old, new) = (server().await, other_server().await);
     let home = TempHome::new();
     let dir = AxlDir::new(home.path());
     save_config(

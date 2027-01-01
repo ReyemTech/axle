@@ -38,7 +38,6 @@ use axle::store::{
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use tower::ServiceExt;
@@ -93,15 +92,7 @@ impl ActionHandler for PingHandler {
 }
 
 async fn state(rules: RuleRegistry, handlers: ActionHandlers) -> (AppState, Arc<TestClock>) {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store: Arc<dyn Store> = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let clock = Arc::new(TestClock::new(T0));
     let config = ServerConfig::from_lookup(|k| match k {
@@ -577,7 +568,11 @@ fn builder_config() -> ServerConfig {
 }
 
 async fn builder() -> ServerBuilder {
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    let store: Arc<dyn Store> = Arc::new(
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    );
     ServerBuilder::new(builder_config(), store)
 }
 

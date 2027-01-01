@@ -21,11 +21,7 @@ struct App {
 }
 
 async fn app() -> App {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect("sqlite::memory:")
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),

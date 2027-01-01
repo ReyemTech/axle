@@ -23,7 +23,6 @@ use axle::settings::SettingScope;
 use axle::store::sqlite::SqliteStore;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::macros::datetime;
 use tokio::sync::broadcast::error::RecvError;
 
@@ -61,15 +60,7 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let clock = Arc::new(TestClock::new(datetime!(2026-12-03 9:00 UTC)));
     let config = ServerConfig::from_lookup(|k| match k {

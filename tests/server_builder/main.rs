@@ -46,7 +46,11 @@ fn config() -> ServerConfig {
 }
 
 async fn store() -> Arc<dyn Store> {
-    Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap())
+    Arc::new(
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    )
 }
 
 async fn builder() -> ServerBuilder {
