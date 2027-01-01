@@ -197,3 +197,35 @@ async fn in_memory_pool_matches_a_freshly_migrated_database() {
     );
     assert_isolated(&store, &other).await;
 }
+
+/// Times `pg_store`'s phases (create the database from the template, connect the pools,
+/// build the store, drop the database) over 50 stores and prints each phase's median.
+#[cfg(feature = "pg-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "bench: cargo test --features pg-tests --test store bench_pg_store -- --ignored --nocapture"]
+async fn bench_pg_store() {
+    let Some(template) = common::pg::pg_template_name().await else {
+        eprintln!("bench_pg_store: the role may not create databases; nothing to time");
+        return;
+    };
+    let mut phases: [Vec<std::time::Duration>; 4] = Default::default();
+    for _ in 0..50 {
+        let ((store, schema), times) = common::pg::pg_store_timed(&template).await;
+        drop(store);
+        let dropping = std::time::Instant::now();
+        schema.drop().await;
+        for (phase, time) in phases
+            .iter_mut()
+            .zip(times.into_iter().chain([dropping.elapsed()]))
+        {
+            phase.push(time);
+        }
+    }
+    for (name, mut times) in ["create", "connect", "store", "drop"]
+        .into_iter()
+        .zip(phases)
+    {
+        times.sort();
+        eprintln!("bench_pg_store {name}: median {:?}", times[times.len() / 2]);
+    }
+}

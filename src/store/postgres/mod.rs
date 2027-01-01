@@ -170,6 +170,14 @@ impl PostgresStore {
         Self::bind_default(pool).await
     }
 
+    /// Binds the `default` scope on `pool` without running or checking migrations or
+    /// grants: only for a database already migrated and granted by construction, such as a
+    /// copy of the test suite's template database. Servers use `connect` or `from_pools`.
+    #[doc(hidden)]
+    pub async fn from_migrated_pool(pool: PgPool) -> StoreResult<Self> {
+        Self::bind_default(pool).await
+    }
+
     /// Runs migrations on `migrate` (the schema owner), grants the role `runtime` connects as
     /// (`roles::grant_runtime`), and binds the `default` scope on `runtime`, which never
     /// migrates.
