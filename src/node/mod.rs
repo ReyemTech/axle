@@ -801,6 +801,12 @@ impl Daemon {
         while Instant::now() < deadline {
             self.children
                 .retain(|_, c| matches!(c.proc.try_wait(), Ok(None)));
+            // A straggler group that has no process left (`ESRCH`) needs no grace.
+            self.stragglers.retain(|(p, _)| {
+                // SAFETY: signal 0 only checks that the group exists.
+                let probe = unsafe { libc::kill(-(*p as i32), 0) };
+                probe == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+            });
             if self.children.is_empty() && self.stragglers.is_empty() {
                 break;
             }
