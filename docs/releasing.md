@@ -284,7 +284,8 @@ not run on pushes to `main`, since the merge queue already tested the exact merg
 `changes` job (`scripts/ci/affected-tests.sh`) picks the work: docs-only changes run nothing,
 a pull request runs the test binaries its paths affect, and the merge queue and the nightly
 run run everything. Tests compile once (`build-tests`, a nextest archive) and run in eight shards with
-Postgres. Its `supply-chain` job runs `cargo deny check` (`deny.toml`) on pull requests that
+Postgres, balanced by measured test times (`scripts/ci/test-shards.sh`, weights in
+`scripts/ci/test-weights.tsv`; AGENTS.md says how to refresh them). Its `supply-chain` job runs `cargo deny check` (`deny.toml`) on pull requests that
 change `Cargo.toml`, `Cargo.lock` or `deny.toml`; `cargo-deny-advisories.yml` runs
 `cargo deny check advisories` every day and opens (or comments on) an issue titled
 "cargo-deny: advisory check failing" when it fails. The database upgrade test

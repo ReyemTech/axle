@@ -1,0 +1,6 @@
+# binary	unit	seconds	tests
+p::store	store_tasks	40.00	4
+p::store	store_wake	30.00	3
+p::ui	board	20.00	2
+p::ui	tasks	10.00	2
+p	bridge	5.00	10
