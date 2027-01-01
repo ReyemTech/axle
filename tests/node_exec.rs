@@ -409,7 +409,7 @@ create_timeout_secs = {create_timeout}"#
                 r.status,
                 std::fs::read_to_string(self.home.0.join("node.log")).unwrap_or_default()
             );
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -656,7 +656,7 @@ async fn the_bundle_waits_for_a_skill_source_still_being_read() {
         while !clone.exists() && Instant::now() < cloned {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         skills.insert("acme/skills", "", MARKET_SHA, true, review_skill());
     });
     let ended = node.wait_ended(run).await;
@@ -690,7 +690,7 @@ async fn an_auto_installed_plugin_at_another_commit_fails_the_run() {
 async fn the_lease_renews_while_plugins_install() {
     let mut node = Node::new().await;
     seed_bundle(&node).await;
-    std::fs::write(node.bin.join("plugin-sleeps"), "4").unwrap();
+    std::fs::write(node.bin.join("plugin-sleeps"), "3").unwrap();
     node.mode("ok");
     let run = node.queue().await;
     node.start();
@@ -701,7 +701,7 @@ async fn the_lease_renews_while_plugins_install() {
         (r.lease_expires_at.unwrap(), r.status)
     };
     let (first, _) = lease().await;
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     let (later, status) = lease().await;
     assert!(
         node.file("claude.argv").is_empty(),
@@ -720,7 +720,7 @@ async fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !ok() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -900,7 +900,7 @@ async fn a_signed_out_harness_fails_the_run_and_needs_sign_in() {
             break;
         }
         assert!(Instant::now() < deadline, "{nodes:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -911,7 +911,10 @@ async fn cancel_kills_the_run_group_and_a_crashed_executor_is_reported() {
     let run = node.queue().await;
     node.start();
     let pid_file = node.bin.join("claude.pid");
-    wait_for("the harness to start", || pid_file.exists()).await;
+    wait_for("the harness to write its pid", || {
+        pid_file.metadata().is_ok_and(|m| m.len() > 0)
+    })
+    .await;
     let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
     assert!(alive(pid));
     axle::http::fleet::service(&node.state)
@@ -956,7 +959,10 @@ async fn a_second_daemon_refuses_to_start_and_leaves_the_runs_alone() {
     let run = node.queue().await;
     node.start();
     let pid_file = node.bin.join("claude.pid");
-    wait_for("the harness to start", || pid_file.exists()).await;
+    wait_for("the harness to write its pid", || {
+        pid_file.metadata().is_ok_and(|m| m.len() > 0)
+    })
+    .await;
     let tmp = node.run_dir(run).join("tmp");
     assert!(tmp.exists());
     let out = node.axl(&["node", "run"]);
@@ -1042,7 +1048,10 @@ async fn cancelling_a_docker_run_sends_sigterm_then_removes_the_container() {
     let run = node.queue().await;
     node.start();
     let pid_file = node.bin.join("claude.pid");
-    wait_for("the harness to start", || pid_file.exists()).await;
+    wait_for("the harness to write its pid", || {
+        pid_file.metadata().is_ok_and(|m| m.len() > 0)
+    })
+    .await;
     let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
     axle::http::fleet::service(&node.state)
         .cancel_run(run, "human")
@@ -1148,7 +1157,10 @@ async fn destroy_runs_after_a_finish_a_cancel_and_a_failed_create() {
     node.mode("sleep");
     let pid_file = node.bin.join("claude.pid");
     let cancelled = node.queue().await;
-    wait_for("the harness to start", || pid_file.exists()).await;
+    wait_for("the harness to write its pid", || {
+        pid_file.metadata().is_ok_and(|m| m.len() > 0)
+    })
+    .await;
     let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
     axle::http::fleet::service(&node.state)
         .cancel_run(cancelled, "human")
@@ -1272,7 +1284,10 @@ async fn a_restarted_daemon_destroys_what_the_last_one_left() {
     let run = node.queue().await;
     node.start();
     let pid_file = node.bin.join("claude.pid");
-    wait_for("the harness to start", || pid_file.exists()).await;
+    wait_for("the harness to write its pid", || {
+        pid_file.metadata().is_ok_and(|m| m.len() > 0)
+    })
+    .await;
     let pid: i32 = node.file("claude.pid").trim().parse().unwrap();
     assert!(journal(&node, run).exists());
     // SIGKILL: the daemon cleans nothing up; its run's group lives on.
@@ -1380,7 +1395,7 @@ async fn failed_recipe_destroy_retries_after_restart_on_persisted_backoff() {
         < retry_at
     {
         assert_eq!(node.file("destroy-count").trim(), "1");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     wait_for("successful retry", || {
         node.file("destroy-count").trim() == "2"

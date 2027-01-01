@@ -271,8 +271,6 @@ mod postgres {
     const POLL_EVERY: Duration = LEASE.poll_every;
     const STARTUP_GRACE: Duration = LEASE.startup_grace;
     const LEADER_WINDOW: Duration = LEASE.leader_window();
-    const TAKEOVER_GRACE: Duration = LEASE.takeover_grace();
-    const FAILOVER_MAX: Duration = LEASE.failover_max();
 
     const LOCK_CLASS: i64 = 0x4158_4c4c;
     const WAKE_TICK: &str = "axl_tick_seconds_count{loop=\"wake\"} ";
@@ -467,6 +465,22 @@ mod postgres {
 
     #[tokio::test]
     async fn two_replicas_share_the_resolved_schema_lock_and_drain_on_failover() {
+        // A quicker poll than `FAST_LEASE`: this test waits out a whole window, a takeover
+        // and a handback. The lease query timeout is not shortened, so every window still
+        // covers one slow round trip.
+        const LEASE: axle::service::leader::LeaseTiming = axle::service::leader::LeaseTiming {
+            poll_every: Duration::from_millis(500),
+            startup_grace: Duration::from_millis(500),
+        };
+        const STARTUP_GRACE: Duration = LEASE.startup_grace;
+        const LEADER_WINDOW: Duration = LEASE.leader_window();
+        const TAKEOVER_GRACE: Duration = LEASE.takeover_grace();
+        const FAILOVER_MAX: Duration = LEASE.failover_max();
+        const POLL_EVERY: Duration = LEASE.poll_every;
+        let timing = axle::http::Timing {
+            lease: LEASE,
+            ..common::fast_lease()
+        };
         let (store, schema) = common::pg_store_fresh().await;
         let prefix = common::pg_bare_schema().await;
         let admin = schema.admin_pool().await;
@@ -510,8 +524,9 @@ mod postgres {
             let standby_store = common::pausing_store::PausingStore::new(
                 axle::store::open_store(&alternate).await.unwrap(),
             );
-            let first = state(old_store.clone(), &url, None);
-            let second = state(standby_store.clone(), &alternate_url, Some("worker"));
+            let first = state(old_store.clone(), &url, None).with_timing(timing);
+            let second =
+                state(standby_store.clone(), &alternate_url, Some("worker")).with_timing(timing);
             // A Postgres wake tick starts with its idle check.
             let mut paused_tick = old_store.pause_at("wake_tick_due");
             let booted = Instant::now();
@@ -688,8 +703,7 @@ mod postgres {
             admin.close().await;
         })
         .await;
-        prefix.drop().await;
-        schema.drop().await;
+        tokio::join!(prefix.drop(), schema.drop());
         common::resume(outcome);
     }
 }
