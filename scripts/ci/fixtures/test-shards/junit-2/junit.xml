@@ -1,9 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<testsuites name="nextest-run" tests="4">
-    <testsuite name="p::ui" tests="4">
-        <testcase name="board::a" time="10"/>
-        <testcase name="board::b" time="10"/>
-        <testcase name="tasks::a" time="5"/>
-        <testcase name="tasks::b" time="5"/>
-    </testsuite>
-</testsuites>

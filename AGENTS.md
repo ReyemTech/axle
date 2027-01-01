@@ -50,17 +50,11 @@ holds which file.
 `scripts/ci/test-times.sh <dir-or-junit.xml>…` sums a run's nextest JUnit (per binary,
 unit, backend, the 30 slowest; `--max-total <s>` fails above a budget); fetch CI's with
 `gh run download <run-id> -p 'junit-*' -D junit`.
-CI's shards are balanced by those times: `scripts/ci/test-shards.sh` splits the selected
-tests by `scripts/ci/test-weights.tsv` (seconds per binary and unit; a unit missing there
-takes the mean) and checks the shards cover the selection exactly once, else CI falls back
-to `slice:`. Refresh the weights after changes that move test times a lot, from a green
-full run (main's nightly): `gh run download <run-id> -p 'junit-*' -D junit &&
-scripts/ci/test-shards.sh weights junit > scripts/ci/test-weights.tsv`; `test-shards.sh
-simulate 8 scripts/ci/test-weights.tsv junit` shows the old and new shard sums.
 
 nextest runs each test in its own process, four at a time (`[profile.default]` in
 `.config/nextest.toml`); on an otherwise idle machine, `cargo nextest run -j 8` runs eight
-at a time (keep the profile at four). CI runs the same suite with `--profile ci` in eight shards. Under
+at a time (keep the profile at four). CI runs the same suite with `--profile ci` in eight
+shards. Under
 nextest each slot's Postgres tests use their own database, `axl_nextest_<slot>`
 (created on first use, kept; a role without `CREATEDB` keeps the configured one), because
 the migrator's advisory lock is per database.

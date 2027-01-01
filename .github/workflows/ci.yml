@@ -61,8 +61,6 @@ jobs:
         run: bash scripts/ci/select-test-delta.test.sh
       - name: Test the test-times report
         run: bash scripts/ci/test-times.test.sh
-      - name: Test the weighted shard split
-        run: bash scripts/ci/test-shards.test.sh
       - name: Test the eval grader
         run: bash tests/eval/grade.test.sh
       - name: Shellcheck the CI scripts, harness checks and agent eval
@@ -238,8 +236,6 @@ jobs:
     needs: changes
     if: ${{ (needs.changes.outputs.code == 'true' || needs.changes.outputs.docker == 'true') && needs.changes.outputs.shards != '[1]' && (github.event_name != 'merge_group' || needs.changes.outputs.delta_empty != 'true') }}
     runs-on: ubuntu-24.04
-    outputs:
-      shard_filters: ${{ steps.split.outputs.filters }}
     env:
       # Every shard downloads the archive, so its size is the shards' start-up time. Strip
       # debug info (ours and the precompiled std's) from the ~100 test binaries; symbols
@@ -280,44 +276,6 @@ jobs:
           fi
           echo "cargo nextest archive --features pg-tests ${args[*]}"
           cargo nextest archive --features pg-tests "${args[@]}" --archive-file nextest.tar.zst
-      # One filterset per shard, balanced by scripts/ci/test-weights.tsv, and checked to cover
-      # the selection exactly once. Any failure leaves `filters` empty and the shards fall back
-      # to `slice:`, so a broken split never skips a test.
-      - name: Split the tests into weighted shards
-        id: split
-        if: ${{ needs.changes.outputs.code == 'true' }}
-        env:
-          TESTS: ${{ needs.changes.outputs.tests }}
-          FILTER: ${{ needs.changes.outputs.filter }}
-          SHARDS: ${{ needs.changes.outputs.shards }}
-        run: |
-          args=()
-          if [[ $TESTS != all ]]; then
-            args=(--lib --bins)
-            for t in $TESTS; do args+=(--test "$t"); done
-          fi
-          list() { cargo nextest list --features pg-tests "${args[@]}" --message-format json -E "$1"; }
-          # Inside `if` errexit is off, so every step returns on failure by hand.
-          split() {
-            local n dir shard i shards=()
-            n=$(jq length <<<"$SHARDS") || return
-            dir=$(mktemp -d) || return
-            list "$FILTER" > "$dir/all.json" || return
-            scripts/ci/test-shards.sh split "$n" scripts/ci/test-weights.tsv < "$dir/all.json" > "$dir/filters.json" || return
-            for ((i = 0; i < n; i++)); do
-              shard=$(jq -er ".[$i]" "$dir/filters.json") || return
-              list "($FILTER) & ($shard)" > "$dir/shard-$i.json" || return
-              shards+=("$dir/shard-$i.json")
-            done
-            scripts/ci/test-shards.sh check "$dir/all.json" "${shards[@]}" >&2 || return
-            jq -c . "$dir/filters.json"
-          }
-          if filters=$(split); then
-            jq -r 'to_entries[] | "shard \(.key + 1): \(.value)"' <<<"$filters"
-            echo "filters=$filters" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::weighted shard split failed; the shards use slice: partitioning"
-          fi
       # Integration tests use CARGO_BIN_EXE_axl, so the archive build above already leaves the
       # pg-tests `target/debug/axl` on disk; smoke uploads that one. A separate build after
       # the archive would recompile ~40 crates under different feature unification. Only a
@@ -396,29 +354,24 @@ jobs:
           name: nextest-archive
       # Extracting into the checkout puts the binaries at the same absolute paths as on the
       # build runner (target/debug/…), which tests that use env!("CARGO_BIN_EXE_axl") need.
-      # build-tests split the filter's tests by measured time (scripts/ci/test-shards.sh);
-      # without that split, `slice:` partitions after the filter instead.
+      # `slice:` partitions after the filter, so every shard gets a share of a subset too.
+      # Its shards already carry about equal work (1.05-1.3x once runner speed is factored
+      # out); their wall times differ up to ~1.9x because GitHub's runners differ in speed,
+      # which no static split fixes. A split weighted by JUnit times did no better (#958).
       - name: Run shard ${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           FILTER: ${{ needs.changes.outputs.filter }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-          SHARD_FILTERS: ${{ needs.build-tests.outputs.shard_filters }}
         run: |
-          part=(--partition "slice:$SHARD")
-          expr=$FILTER
-          if [[ -n $SHARD_FILTERS ]] && jq -e --argjson n "${SHARD#*/}" 'length == $n' <<<"$SHARD_FILTERS" >/dev/null; then
-            part=()
-            expr="($FILTER) & ($(jq -r --argjson k "${SHARD%/*}" '.[$k - 1]' <<<"$SHARD_FILTERS"))"
-          fi
-          echo "Filter: $expr ${part[*]}"
+          echo "Filter: $FILTER"
           cargo nextest run \
             --archive-file nextest.tar.zst \
             --extract-to "$GITHUB_WORKSPACE" --extract-overwrite \
             --workspace-remap "$GITHUB_WORKSPACE" \
-            "${part[@]}" \
+            --partition "slice:$SHARD" \
             --profile ci \
             --no-tests pass \
-            -E "$expr"
+            -E "$FILTER"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
