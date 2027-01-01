@@ -7,6 +7,26 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.5](https://github.com/ReyemTech/axle/compare/v0.4.4...v0.4.5) - 2027-01-01
+
+### Added
+
+- *(messages)* owner questions close themselves when settled
+
+### Fixed
+
+- *(node)* end runs without waiting on gone groups or dropping their marks
+- *(wake)* read release history back to the latest progress
+- *(wake)* keep routing a parent whose own PR is still open
+- *(chat)* refresh a settled question's bubble in an open chat
+- *(wake)* stop re-waking parents with no work and sessions that just released
+- *(store)* export the settlement note in archives
+
+### Other
+
+- cheaper Postgres per-test setup
+- Merge pull request #953 from ReyemTech/axl-bcbe4f10
+
 ## [0.4.4](https://github.com/ReyemTech/axle/compare/v0.4.3...v0.4.4) - 2027-01-01
 
 ### Added
