@@ -59,6 +59,8 @@ jobs:
         run: bash scripts/ci/release-only.test.sh
       - name: Test the merge-queue delta selector
         run: bash scripts/ci/select-test-delta.test.sh
+      - name: Test the test-times report
+        run: bash scripts/ci/test-times.test.sh
       - name: Test the eval grader
         run: bash tests/eval/grade.test.sh
       - name: Shellcheck the CI scripts, harness checks and agent eval

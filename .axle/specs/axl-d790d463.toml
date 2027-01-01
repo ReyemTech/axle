@@ -4,7 +4,6 @@
 [[spec]]
 name = "test-times-script-self-test"
 run = "bash scripts/ci/test-times.test.sh"
-expect = "fail"
 
 # given: the UI test app
 # when: tests/ui/main.rs and tests/common/mod.rs are searched
