@@ -887,15 +887,20 @@ pub mod pg {
             self.admin
                 .clone()
                 .application_name(self.label())
-                .options([("search_path", self.name.as_str())])
+                // Test data need not survive a crash; commits skip the WAL flush wait.
+                .options([
+                    ("search_path", self.name.as_str()),
+                    ("synchronous_commit", "off"),
+                ])
         }
 
         /// Connect options on this test's schema as `role` (`SET ROLE` at connect).
         pub fn options_as(&self, role: &str) -> PgConnectOptions {
-            self.admin
-                .clone()
-                .application_name(self.label())
-                .options([("search_path", self.name.as_str()), ("role", role)])
+            self.admin.clone().application_name(self.label()).options([
+                ("search_path", self.name.as_str()),
+                ("role", role),
+                ("synchronous_commit", "off"),
+            ])
         }
 
         fn label(&self) -> &str {
@@ -950,11 +955,14 @@ pub mod pg {
                     .await
                     .expect("connect to AXL_TEST_PG_URL");
                 let sql = format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)");
-                let dropping = sqlx::query(AssertSqlSafe(sql)).execute(&mut conn);
-                // DROP DATABASE waits for a checkpoint: seconds on a slow disk. Its connections
-                // are ended at once, and the server finishes the drop after this client hangs
-                // up, so the test stops waiting after a second.
-                match tokio::time::timeout(Duration::from_secs(1), dropping).await {
+                // The simple query protocol: one message, sent on the first poll (a prepared
+                // statement would wait a round trip before it sends the drop).
+                let dropping = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut conn);
+                // DROP DATABASE waits for a checkpoint and for every backend to absorb a
+                // barrier: most of a second while other tests run. Its connections are ended
+                // at once, and the server finishes the drop after this client hangs up, so the
+                // test waits only long enough to report an error that comes back at once.
+                match tokio::time::timeout(Duration::from_millis(20), dropping).await {
                     Ok(done) => {
                         done.unwrap_or_else(|e| panic!("drop test database {database}: {e}"));
                         let _ = conn.close().await;
@@ -1245,6 +1253,13 @@ pub mod pg {
         let Some(template) = PG_TEMPLATE.get_or_init(pg_template).await.clone() else {
             return pg_store_fresh().await;
         };
+        pg_store_timed(&template).await.0
+    }
+
+    /// `pg_store` from `template`, with how long creating the database, connecting the
+    /// pool and building the store took (`bench_pg_store` reads them).
+    pub async fn pg_store_timed(template: &str) -> ((Arc<dyn Store>, TestSchema), [Duration; 3]) {
+        let started = Instant::now();
         let database = format!("axl_test_{}", uuid::Uuid::now_v7().simple());
         let mut conn = PgConnection::connect(&base_pg_url())
             .await
@@ -1263,17 +1278,27 @@ pub mod pg {
             name: TEMPLATE_SCHEMA.to_owned(),
             database: Some(database),
         };
-        let admin = schema.admin_pool().await;
+        let created = Instant::now();
         let runtime = PgPoolOptions::new()
             .max_connections(8)
             .connect_with(schema.options_as(APP_ROLE))
             .await
             .expect("connect as the test app role");
-        let store = PostgresStore::from_pools(&admin, runtime)
+        let connected = Instant::now();
+        // The template is migrated and granted, and keyed by the migrations' hash.
+        let store = PostgresStore::from_migrated_pool(runtime)
             .await
-            .expect("check the test database's migrations");
-        admin.close().await;
-        (Arc::new(store), schema)
+            .expect("bind the test database's default scope");
+        let built = Instant::now();
+        (
+            (Arc::new(store), schema),
+            [created - started, connected - created, built - connected],
+        )
+    }
+
+    /// The template database `pg_store` copies, or `None` (see `pg_template_available`).
+    pub async fn pg_template_name() -> Option<String> {
+        PG_TEMPLATE.get_or_init(pg_template).await.clone()
     }
 
     /// A fresh, migrated schema whose store runs as `APP_ROLE`: migrated by the admin role,
