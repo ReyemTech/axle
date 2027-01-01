@@ -35,19 +35,21 @@ const BUSY_GRACE: time::Duration = time::Duration::seconds(60);
 
 /// Who a routed task is never offered to. The creator's agent only when it asked across
 /// projects (a work request, `request_depth > 0`, or its home project is not the task's);
-/// otherwise just the session that created it and the session that last released it, so a
-/// task an agent made for its own project can go to that agent's other sessions. Both session
-/// exclusions end once the task is unblocked or the human starts it from the backlog: a
-/// blocked step its creator queued is that session's own next step, and a started backlog task
-/// is the human's ask. A release after the latest of those excludes the releaser again.
+/// otherwise just the session that created it and every session that released it since its
+/// latest progress, so a task an agent made for its own project can go to that agent's other
+/// sessions. The creator exclusion ends once the task is unblocked or the human starts it from
+/// the backlog: a blocked step its creator queued is that session's own next step, and a
+/// started backlog task is the human's ask. The releasers' ends at any progress or reset
+/// event ([`super::fruitless::releasers`]: a start, edit, unblock, plan, PR, …); a release
+/// after it excludes the releaser again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Exclusion {
     pub agent: Option<AgentId>,
     pub sessions: Vec<SessionId>,
     /// Same-project creating session, kept separate so a held NewTask retry can rank it last.
     pub creator_session: Option<SessionId>,
-    /// Session excluded because it released the task after its latest unblock.
-    pub released_session: Option<SessionId>,
+    /// Sessions excluded because they released the task since its latest progress.
+    pub released_sessions: Vec<SessionId>,
 }
 
 /// Why each session in a task's projects was passed over, plus the live sessions elsewhere.
@@ -389,16 +391,9 @@ impl WakeService {
                 creator = Some(session);
             }
         }
-        let released = self
-            .store
-            .task_events_page(task.id, Some(TaskEventKind::Released), None, 1)
-            .await?
-            .into_iter()
-            .next();
-        // Both end at the latest unblock or human Start (a task its creator parked in the
-        // backlog is news to it once started), read only when there is a session to exclude.
-        // The store's own event order: `at`, then the v7 id when the clock ties.
-        let unblocked = if creator.is_some() || released.is_some() {
+        // The creator's ends at the latest unblock or human Start (a task its creator parked
+        // in the backlog is news to it once started), read only when there is a creator.
+        let unblocked = if creator.is_some() {
             let mut latest = None;
             for kind in [TaskEventKind::Unblocked, TaskEventKind::Started] {
                 let at = self
@@ -419,17 +414,37 @@ impl WakeService {
         {
             out.sessions.push(session);
         }
-        // The session that last gave it back, since the latest unblock: it let go of it.
-        if let Some(e) = released
-            && unblocked.is_none_or(|u| (e.at, e.id) > u)
-            && let Actor::Agent(_, session) = e.actor
-        {
-            out.released_session = Some(session);
-            if !out.sessions.contains(&session) {
-                out.sessions.push(session);
+        // The sessions that gave it back since its latest progress: they let go of it.
+        out.released_sessions = self.released_sessions(task.id).await?;
+        for session in &out.released_sessions {
+            if !out.sessions.contains(session) {
+                out.sessions.push(*session);
             }
         }
         Ok(out)
+    }
+
+    /// The sessions that released `task` since its latest progress
+    /// ([`super::fruitless::releasers`]), read newest first a page at a time until that
+    /// progress event or the start of its history.
+    pub async fn released_sessions(
+        &self,
+        task: crate::domain::TaskId,
+    ) -> StoreResult<Vec<SessionId>> {
+        let mut events: Vec<crate::domain::TaskEvent> = Vec::new();
+        loop {
+            let before = events.last().map(|e| e.id);
+            let page = self
+                .store
+                .task_events_page(task, None, before, EVENT_PAGE)
+                .await?;
+            let more = page.len() == EVENT_PAGE as usize;
+            events.extend(page);
+            let (sessions, settled) = super::fruitless::releasers(&events);
+            if settled || !more {
+                return Ok(sessions);
+            }
+        }
     }
 
     /// What this routing episode of `task` already recorded.

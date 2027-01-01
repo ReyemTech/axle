@@ -29,16 +29,18 @@ impl SqliteStore {
         .map(|row| Ok((parse_text(row.try_get("status")?)?, count(row)?)))
         .collect::<StoreResult<Vec<_>>>()?;
         let now_text = ts::enc(now);
-        // The same rule as `list_queued`.
-        let queued_tasks: i64 = sqlx::query_scalar(
+        // `list_queued`'s rule, without its blocker gate.
+        let queued_tasks: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM tasks
               WHERE scope_id = ?1 AND sanctioned = 1
                 AND (status = 'open'
                      OR (status IN ('claimed', 'planning') AND lease_expires_at <= ?2))
                 AND NOT EXISTS (SELECT 1 FROM sessions s
                                  WHERE s.scope_id = ?1 AND s.wake_task_id = tasks.id
-                                   AND s.wake_until > ?2)",
-        )
+                                   AND s.wake_until > ?2)
+                AND ",
+            queue_has_work!()
+        ))
         .bind(in_scope)
         .bind(&now_text)
         .fetch_one(&mut *c)

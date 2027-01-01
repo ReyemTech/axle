@@ -1168,9 +1168,17 @@ impl WakeService {
         if let Some((session, agent)) = self.reserved_for(task.id, now).await? {
             return Ok(RouteOutcome::Routed { session, agent });
         }
+        // Whatever the path (a reroute, the queue, autonomy, a creator-last fallback), never
+        // a session that released the task since its latest progress.
+        let mut excluded = opts.exclude_sessions.clone();
+        for session in self.released_sessions(task.id).await? {
+            if !excluded.contains(&session) {
+                excluded.push(session);
+            }
+        }
         let exclude = Exclusion {
             agent: requester,
-            sessions: opts.exclude_sessions.clone(),
+            sessions: excluded,
             ..Exclusion::default()
         };
         // Without an allow-list the router gates by subscription headroom (see below).
@@ -1248,7 +1256,7 @@ impl WakeService {
             .into_iter()
             .filter(|(agent, session)| {
                 requester != Some(agent.id)
-                    && !opts.exclude_sessions.contains(&session.id)
+                    && !exclude.sessions.contains(&session.id)
                     && opts
                         .allow
                         .as_ref()
@@ -2432,11 +2440,13 @@ impl WakeService {
                     .await?;
                     continue;
                 };
-                // A blocker added since the announcement gates the task again: the wake is
-                // dropped, and the task is announced afresh once its blockers are satisfied.
+                // A blocker added since the announcement gates the task again, and a session
+                // that released the task since its latest progress let go of it: the wake is
+                // dropped (the task is announced afresh once its blockers are satisfied).
                 if row.trigger == WakeTrigger::NewTask
-                    && !task.plan_only
-                    && !self.store.unsatisfied_blockers(task.id).await?.is_empty()
+                    && ((!task.plan_only
+                        && !self.store.unsatisfied_blockers(task.id).await?.is_empty())
+                        || self.released_sessions(task.id).await?.contains(&session))
                 {
                     self.settle_pending_wake_effect(
                         effect,
@@ -3831,7 +3841,7 @@ impl WakeService {
         let mut creator_last = None;
         if trigger == WakeTrigger::NewTask
             && let Some(creator) = exclude.creator_session
-            && exclude.released_session != Some(creator)
+            && !exclude.released_sessions.contains(&creator)
         {
             // A held project announcement retries with the same last-ranked creator fallback
             // as its initial fan-out. A separate release exclusion still takes precedence.
@@ -4033,7 +4043,8 @@ impl WakeService {
     }
 
     /// Routes queued tasks in FIFO order (`WakeTrigger::Queue`), never to the session that
-    /// created the task (until it is unblocked) or released it since, nor to the agent that
+    /// created the task (until it is unblocked; a held new-task retry ranks it last instead)
+    /// or any session that released it since its latest progress, nor to the agent that
     /// asked for it from another project (see [`Self::exclusion`]). Returns how many were routed. Does nothing while wake-ups are
     /// paused, and passes over (without logging) tasks whose project is in its quiet hours:
     /// they were logged `skipped` when they queued, and the ticker places them once the

@@ -1,0 +1,23 @@
+# Given a parent whose every child is merged, delivering or done, a leaf, and a parent with
+# an actionable child, on SQLite and Postgres.
+# When the queue lists, ticks, counts and reserves.
+# Then the idle parent is absent and cannot be reserved; the leaf and the busy parent stay
+# routable.
+[[spec]]
+name = "parent-queue-eligibility"
+run = "cargo test --test store parent_queue_eligibility"
+
+# Given two sessions that released the task in turn with no progress between.
+# When it is routed immediately, from the queue, with the creator-last fallback, by
+# automatic pickup, or from a deferred wake.
+# Then neither releaser is selected until progress resets it; a third eligible session is.
+[[spec]]
+name = "released-session-exclusion"
+run = "cargo test --test wake released_session_exclusion"
+
+# Given held, failed and refused wakes about a task.
+# When wake caps are aggregated on SQLite and Postgres.
+# Then only failed and refused wakes count toward task_gave_up.
+[[spec]]
+name = "held-wake-caps"
+run = "cargo test --test store wake_caps_count_each_session"

@@ -3216,8 +3216,8 @@ async fn a_sent_report_after_a_claim_leaves_the_wake_answered() {
     assert_eq!(unanswered(&env, s.session.id).await, 0);
 }
 
-// A held wake (the harness could not take it yet) passes the session over for the task only
-// for the task gap: then the queue offers it the task again.
+// A held wake (the harness could not take it yet) is not a give-up: the task gap alone passes
+// the session over for the task, then the queue offers it the task again.
 #[tokio::test]
 async fn held_wake_is_retried_on_that_session_after_five_minutes() {
     let env = Env::new().await;
@@ -3245,7 +3245,7 @@ async fn held_wake_is_retried_on_that_session_after_five_minutes() {
             .await
             .last()
             .map(String::as_str),
-        Some("task_gave_up")
+        Some("task gap: 1 wake per task per 5 minutes")
     );
 
     env.advance(Duration::minutes(2));
@@ -3952,4 +3952,121 @@ async fn a_submitted_plan_does_not_count_toward_the_plan_cap() {
             .iter()
             .any(|d| d.starts_with("live_plan_cap"))
     );
+}
+
+// Two sessions that released a task in turn with no progress between are both passed over
+// on every path (immediate, queued, creator-last, automatic pickup and a deferred wake) until
+// progress resets it; a third eligible session still gets it.
+#[tokio::test]
+async fn released_session_exclusion() {
+    let env = Env::new().await;
+    let (a, b, c) = (
+        env.session("a").await,
+        env.session("b").await,
+        env.session("c").await,
+    );
+    let task = env.task("keeps being released").await;
+    // Made by a, so a held new-task retry would rank a last rather than leave it out.
+    let made_by_a = env
+        .insert(Task {
+            id: TaskId::new(),
+            created_by: Actor::Agent(a.agent.id, a.session.id),
+            ..task.clone()
+        })
+        .await;
+    for t in [task.id, made_by_a.id] {
+        env.fruitless_round(&a, t, "a let go").await;
+        env.fruitless_round(&b, t, "b let go").await;
+    }
+    env.busy(&c).await;
+    env.idle(&a).await;
+    env.idle(&b).await;
+    let routed = |o: RouteOutcome| matches!(o, RouteOutcome::Routed { .. });
+    let task = env.get(task.id).await;
+    // Immediate (a plain route) and queued.
+    assert!(!routed(
+        env.wake
+            .route(&task, WakeTrigger::Queue, None)
+            .await
+            .unwrap()
+    ));
+    assert!(!routed(env.route_again(task.id).await));
+    assert_eq!(env.wake.place_queued().await.unwrap(), 0);
+    // Creator-last: a held new-task retry of a's task.
+    let made_by_a = env.get(made_by_a.id).await;
+    assert!(!routed(
+        env.wake
+            .route_queued(&made_by_a, WakeTrigger::NewTask)
+            .await
+            .unwrap()
+    ));
+    // Automatic pickup, offered to exactly the two releasers.
+    enable_pickup(&env, &task).await;
+    let opts = RouteOpts {
+        allow: Some(vec![a.session.id, b.session.id]),
+        idle_before: Some(env.now()),
+        ..pickup_opts(env.now())
+    };
+    assert!(!routed(env.route_with(&task, &opts).await));
+    assert_eq!(env.reserved_task(&a).await, None);
+    assert_eq!(env.reserved_task(&b).await, None);
+    // Deferred: a new-task wake a deferred before it let go is dropped; c's still goes.
+    let pending = |s: &Resolved| axle::store::PendingWake {
+        session: s.session.id,
+        task: Some(task.id),
+        trigger: WakeTrigger::NewTask,
+        from: None,
+        at: env.now(),
+    };
+    env.store
+        .defer_wakes(&[pending(&a), pending(&c)])
+        .await
+        .unwrap();
+    env.advance(Duration::seconds(6));
+    env.idle(&a).await;
+    env.idle(&b).await;
+    assert_eq!(env.wake.fire_pending(a.session.id).await.unwrap(), None);
+    assert!(
+        env.store
+            .pending_wakes(Some(a.session.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    env.idle(&c).await;
+    assert_eq!(
+        env.wake.fire_pending(c.session.id).await.unwrap(),
+        Some(c.session.id)
+    );
+    assert!(
+        env.store
+            .clear_session_reservation(c.session.id, None)
+            .await
+            .unwrap()
+    );
+    env.busy(&c).await;
+    // Progress (an edit) resets it: a releaser may take it again.
+    env.note_event(task.id, TaskEventKind::Edited, None).await;
+    env.idle(&a).await;
+    env.idle(&b).await;
+    let to = routed_to(env.route_again(task.id).await);
+    assert!(to == a.session.id || to == b.session.id);
+}
+
+// A third session that never released the task is still chosen over the two releasers.
+#[tokio::test]
+async fn released_session_exclusion_leaves_a_third_session() {
+    let env = Env::new().await;
+    let (a, b, c) = (
+        env.session("a").await,
+        env.session("b").await,
+        env.session("c").await,
+    );
+    let task = env.task("third").await;
+    env.fruitless_round(&a, task.id, "a let go").await;
+    env.fruitless_round(&b, task.id, "b let go").await;
+    for s in [&a, &b, &c] {
+        env.idle(s).await;
+    }
+    assert_eq!(routed_to(env.route_again(task.id).await), c.session.id);
 }

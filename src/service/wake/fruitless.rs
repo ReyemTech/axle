@@ -4,7 +4,7 @@
 
 use time::OffsetDateTime;
 
-use crate::domain::{Actor, TaskEvent, TaskEventKind};
+use crate::domain::{Actor, SessionId, TaskEvent, TaskEventKind};
 
 /// What a task's recent history says about its fruitless rounds.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -41,6 +41,25 @@ pub fn tally(events: &[TaskEvent], lapsed: bool, since: Option<OffsetDateTime>) 
         }
     }
     t
+}
+
+/// The sessions that released the task in `events` (newest first) since its latest progress
+/// or reset event ([`tally`]'s boundary), newest first without repeats, and whether that
+/// boundary was reached (otherwise the events ran out).
+pub fn releasers(events: &[TaskEvent]) -> (Vec<SessionId>, bool) {
+    let mut out = Vec::new();
+    for e in events {
+        if is_progress(e) {
+            return (out, true);
+        }
+        if e.kind == TaskEventKind::Released
+            && let Actor::Agent(_, session) = e.actor
+            && !out.contains(&session)
+        {
+            out.push(session);
+        }
+    }
+    (out, false)
 }
 
 /// Released by an agent, released by Axle (payload `by`: a stall or a fleet run), or taken
@@ -171,6 +190,29 @@ mod tests {
             released(30),
         ];
         assert_eq!(tally(&explicit, false, None).cycles, 1);
+    }
+
+    #[test]
+    fn releasers_since_progress_newest_first() {
+        let (a, b, c) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let by = |min, s| {
+            ev(
+                min,
+                TaskEventKind::Released,
+                Actor::Agent(AgentId::new(), s),
+                None,
+            )
+        };
+        let events = [
+            by(50, a),
+            ev(45, TaskEventKind::Claimed, agent(), None),
+            by(40, b),
+            by(30, a),
+            ev(20, TaskEventKind::Edited, Actor::Human, None),
+            by(10, c),
+        ];
+        assert_eq!(releasers(&events), (vec![a, b], true));
+        assert_eq!(releasers(&events[..2]), (vec![a], false));
     }
 
     #[test]

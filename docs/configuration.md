@@ -1036,7 +1036,7 @@ answers `200` with its last readings and `axl_scrape_errors_total` goes up by on
 | `axl_wakes_total` | counter | `trigger`, `outcome` | Wake attempts logged: what caused each (`human_post`, `peer_post`, `queue`, `ci_failing`, `autonomy_resume`, `handoff_continue`, …) and how it turned out (`sent`, `delivered`, `claimed`, `expired`, `failed`, `held`, `refused`, `skipped`, `deferred`). A pair appears after its first attempt. |
 | `axl_sse_subscribers` | gauge | `stream` (`ui`, `v1`) | Open event streams: web UI pages (`/ui/live`) and agent bridges (`/v1/events`). |
 | `axl_tasks` | gauge | `status` (`requested`, `open`, `planning`, `claimed`, `blocked`, `review`, `delivering`, `done`, `cancelled`) | Tasks by status, every project. |
-| `axl_wake_queue_depth` | gauge | | Tasks waiting for a wake to hand them to a session: sanctioned, open (or with an expired lease) and not already being offered. |
+| `axl_wake_queue_depth` | gauge | | Tasks waiting for a wake to hand them to a session: sanctioned, open (or with an expired lease), not already being offered, and not a parent whose every subtask is delivering, merged or done. |
 | `axl_pending_wakes` | gauge | | Wakes held back until their session can take them. |
 | `axl_sessions_live` | gauge | | Sessions with a heartbeat within the presence window (90 s). |
 | `axl_handoffs` | gauge | `state` (`requested`, `composing`, `saved`, `resetting`, `awaiting_clear`, `consumed`, `cancelled`, `expired`) | Session handoffs: every live one, plus finished ones (`consumed`, `cancelled`, `expired`) changed in the last 24 hours. |
