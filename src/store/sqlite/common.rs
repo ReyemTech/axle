@@ -431,14 +431,17 @@ macro_rules! claim_gate {
 
 /// The queue's "has work of its own" rule for task `$t` (scope `?1`): a leaf, or a parent with
 /// a child still actionable, i.e. not `delivering` or `done` and not at `merged` or later. A
-/// parent whose every child is delivered or done is not routed, ticked or reserved for.
+/// parent whose every child is delivered or done, with no open PR of its own (its own CI or
+/// conflict fix is work), is not routed, ticked or reserved for.
 macro_rules! queue_has_work {
     () => {
         queue_has_work!("tasks")
     };
     ($t:literal) => {
         concat!(
-            "(NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.scope_id = ?1 AND ch.parent_id = ",
+            "(EXISTS (SELECT 1 FROM task_prs pr WHERE pr.scope_id = ?1 AND pr.task_id = ",
+            $t,
+            ".id AND pr.state = 'open') OR NOT EXISTS (SELECT 1 FROM tasks ch WHERE ch.scope_id = ?1 AND ch.parent_id = ",
             $t,
             ".id) OR EXISTS (SELECT 1 FROM tasks ch WHERE ch.scope_id = ?1 AND ch.parent_id = ",
             $t,

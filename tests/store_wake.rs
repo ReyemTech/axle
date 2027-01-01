@@ -3118,8 +3118,8 @@ store_matrix!(
 );
 
 // A parent whose every child is delivering or done has no work of its own: the queue does
-// not list it, tick for it, count it or reserve a session for it. A leaf and a parent with
-// an actionable child stay routable.
+// not list it, tick for it, count it or reserve a session for it. A leaf, a parent with an
+// actionable child and a parent with an open PR of its own stay routable.
 store_matrix!(
     parent_queue_eligibility,
     |store: Arc<dyn Store>| async move {
@@ -3172,6 +3172,28 @@ store_matrix!(
         insert(&store, &busy).await;
         insert(&store, &child(&busy, "done", TaskStatus::Done)).await;
         insert(&store, &child(&busy, "open", TaskStatus::Open)).await;
+        // A parent whose children are done but whose own PR is still open has work: its
+        // own CI or conflict fix.
+        let mut own_pr = task_in(project, "parent with its own PR", T0);
+        own_pr.sanctioned = true;
+        insert(&store, &own_pr).await;
+        insert(&store, &child(&own_pr, "done", TaskStatus::Done)).await;
+        store
+            .link_pr(&axle::store::LinkPrRequest {
+                task: own_pr.id,
+                pr: axle::store::NewTaskPr {
+                    repo: "reyemtech/axle".into(),
+                    number: Some(7),
+                    url: "https://github.com/reyemtech/axle/pull/7".into(),
+                    linked_by: axle::domain::PrLinkedBy::Agent,
+                    project_id: None,
+                },
+                actor: Actor::Human,
+                token: None,
+                now: T0,
+            })
+            .await
+            .unwrap();
         let mut listed: Vec<TaskId> = store
             .list_queued(T0)
             .await
@@ -3180,11 +3202,11 @@ store_matrix!(
             .map(|t| t.id)
             .collect();
         listed.sort();
-        let mut want = vec![leaf.id, busy.id];
+        let mut want = vec![leaf.id, busy.id, own_pr.id];
         want.sort();
         assert_eq!(listed, want);
         assert!(store.wake_tick_due(T0).await.unwrap());
-        assert_eq!(store.metrics_counts(T0, T0).await.unwrap().queued_tasks, 2);
+        assert_eq!(store.metrics_counts(T0, T0).await.unwrap().queued_tasks, 3);
         assert!(store.reserve_session(&reserve(busy.id)).await.unwrap());
         assert!(
             store
@@ -3193,5 +3215,12 @@ store_matrix!(
                 .unwrap()
         );
         assert!(store.reserve_session(&reserve(leaf.id)).await.unwrap());
+        assert!(
+            store
+                .clear_session_reservation(session, Some(leaf.id))
+                .await
+                .unwrap()
+        );
+        assert!(store.reserve_session(&reserve(own_pr.id)).await.unwrap());
     }
 );
