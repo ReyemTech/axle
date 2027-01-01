@@ -102,6 +102,8 @@ pub struct BubbleView {
     /// A thread post answering the human's message `answers`.
     pub answers: Option<String>,
     pub options: Vec<String>,
+    /// The agent's question was settled without the human's reply: its note, cut short.
+    pub settled: Option<String>,
     /// The human's message, in words: sent, delivered, read, or queued.
     pub receipt: Option<&'static str>,
 }
@@ -200,11 +202,18 @@ async fn items(
             at: Stamp::new(now, m.at),
             task,
             answers: m.answers.map(|a| a.to_string()),
-            options: if answered {
+            options: if answered || m.settled.is_some() {
                 Vec::new()
             } else {
                 m.options.clone()
             },
+            settled: m.settled.as_deref().map(|n| {
+                let mut cut: String = n.chars().take(200).collect();
+                if cut.len() < n.len() {
+                    cut.push('…');
+                }
+                cut
+            }),
             receipt: m.receipt.map(|r| receipt_text(r, peer.queues)),
         })));
     }

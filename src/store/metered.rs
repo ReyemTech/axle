@@ -2199,6 +2199,19 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn settle_question(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Message>> {
+        self.timed(
+            "settle_question",
+            self.inner.settle_question(message, token, now),
+        )
+        .await
+    }
+
     async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
         self.timed("get_message", self.inner.get_message(id)).await
     }

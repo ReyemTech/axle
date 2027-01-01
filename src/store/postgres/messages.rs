@@ -534,6 +534,36 @@ impl PostgresStore {
         Ok(stored)
     }
 
+    pub(super) async fn settle_question(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Message>> {
+        let Some(original) = message.reply_to else {
+            return Ok(None);
+        };
+        let mut tx = begin(&self.db).await?;
+        let archived = sqlx::query(
+            "UPDATE message_recipients
+                SET acked_at = $1, delivered_at = COALESCE(delivered_at, $1), settled_note = $3
+              WHERE message_id = $2 AND recipient_agent_id IS NULL
+                AND recipient_session_id IS NULL AND acked_at IS NULL",
+        )
+        .bind(now)
+        .bind(original.as_uuid())
+        .bind(&message.body)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if archived == 0 {
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, message, token).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(super) async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
         sqlx::query(concat!(
             "SELECT ",
@@ -927,7 +957,11 @@ impl PostgresStore {
                           AND r.delivered_at IS NOT NULL) AS delivered,
                EXISTS (SELECT 1 FROM message_recipients r
                         WHERE r.message_id = m.id AND r.recipient_agent_id IS NOT NULL
-                          AND r.acked_at IS NOT NULL) AS acked
+                          AND r.acked_at IS NOT NULL) AS acked,
+               (SELECT r.settled_note FROM message_recipients r
+                 WHERE r.message_id = m.id
+                   AND r.recipient_agent_id IS NULL AND r.recipient_session_id IS NULL
+                 LIMIT 1) AS settled
              FROM messages m
              WHERE ((m.to_kind = 'human' AND m.from_agent_id IS NOT NULL
                      AND ($1::uuid IS NULL OR m.from_agent_id = $1))
@@ -949,6 +983,7 @@ impl PostgresStore {
                     unread: row.try_get("unread")?,
                     delivered: row.try_get("delivered")?,
                     acked: row.try_get("acked")?,
+                    settled: row.try_get("settled")?,
                 })
             })
             .collect()

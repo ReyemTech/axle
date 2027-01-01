@@ -13,6 +13,7 @@
       {% if let Some((tid, sid, title)) = b.task %}{% call ui::chip_nav("task", sid ~ " " ~ title, "/ui/tasks/" ~ tid, "Posted about this task") %}{% endcall %}{% endif %}
       {% if let Some(a) = b.answers %}<a href="#msg-{{ a }}">Posted in the task's thread, answering your message</a>{% endif %}
     </p>{% endif %}
+    {% if let Some(n) = b.settled %}<p class="chat-settled muted">Settled without your reply: {{ n }}</p>{% endif %}
     {% if let Some(r) = b.receipt %}<p class="chat-receipt muted" id="receipt-{{ b.id }}" data-receipt="{{ r }}">{{ r }}</p>{% endif %}
   </div>
   {% if !b.options.is_empty() %}{% if let Some(token) = shell_token %}

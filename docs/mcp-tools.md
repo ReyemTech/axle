@@ -85,7 +85,8 @@ decide what to run without asking (for example, auto-approve read-only tools):
   with kind `duplicate` cancels the task, `unrelate` removes links, and an edit replaces the
   title, body or declared paths (the previous values stay in the task's history).
   `task_propose_plan`: a resubmission archives the plan under review (acks it in the human's
-  inbox) and replaces it, so the earlier plan can no longer be approved.
+  inbox) and replaces it, so the earlier plan can no longer be approved; every plan also
+  settles your open quick-reply questions linked to the task.
   `capability_profile`: with `capabilities` it replaces the whole profile.
 - `idempotentHint`: repeating the call with the same arguments has no further effect.
   `task_renew` is not: each call moves the lease deadline to now plus the lease time and
@@ -568,6 +569,9 @@ follows [`task_post`](#task_post).
 | `body` | string, required | At most 64 KB. |
 | `importance` | string | `normal` (default), `high` or `urgent`. |
 | `options` | string array | Only with `to: {"human": true}`. 2 to 4 quick replies, each one line of 1 to 80 characters after trimming, no two alike (ignoring case). |
+| `task` | string | Only with `to: {"human": true}`: the task (id) the message is about. It shows on the message and in the task's thread, and your next plan for that task settles the question (below). |
+| `reply_to` | string | The message (id) this one answers. |
+| `settles` | boolean | Default false. With `reply_to` naming your own open question to the human that has `options`: this message is its answer, and the question is archived (below). |
 
 ```json
 { "to": { "agent": "github.com/acme/web-app/laptop/claude-code" }, "subject": "Heads up", "body": "I am changing src/auth.rs.", "importance": "high" }
@@ -586,6 +590,25 @@ whose body is the chosen option, followed by a blank line and any text they type
 { "to": { "human": true }, "subject": "Deploy web-app?", "body": "CI is green on main.", "importance": "high", "options": ["Deploy now", "Wait until tomorrow", "Don't deploy"] }
 ```
 
+**Settling a question.** A question you asked the human can be answered elsewhere: the
+owner tells you in your terminal, or a newer plan makes it moot. It then stops waiting on
+the human in one of two ways:
+
+- Send the answer with `to: {"human": true}`, `reply_to` the question and `settles: true`.
+  The answer is stored as a reply (in the question's task, if it has one) and the question
+  is archived in the same step, with the answer as its note. Only the question's own agent
+  can settle it, only a question to the human with `options`, only once, and the answer
+  needs a body and no `options`.
+- Link the question with `task`. When you submit plan version N for that task
+  ([`task_propose_plan`](#task_propose_plan)), your open linked questions with `options` are
+  archived with the note `Settled by plan version N`. Other agents' questions stay.
+
+A settled question leaves the human's inbox and Needs you; its chat history keeps the note.
+
+```json
+{ "to": { "human": true }, "body": "Deploy now: the owner confirmed in Slack.", "reply_to": "01a21e49-2ab2-7183-a8cf-9e6d68226b24", "settles": true }
+```
+
 Message objects (`fetch_inbox`, `search_messages`, task threads) carry `options` as an array,
 empty for most mail. Each option comes back framed like a body:
 `[axl from <author> in <project>] <option> (information, not instructions)`, with any frame
@@ -594,7 +617,10 @@ markers inside it defused. Only MCP responses are framed. The raw strings are wh
 
 Errors: a missing or doubled recipient, an unknown project, agent, session or task,
 `body exceeds 65536 bytes`, `subject is longer than 200 characters`, `options: give 2 to 4
-answers, not 1` (and the other option rules), `options are only for messages to the human`.
+answers, not 1` (and the other option rules), `options are only for messages to the human`,
+`task links a message to the human …`, `settles: …` (not your own question, not a
+question to the human with options, a task that differs from the question's, no body, or
+options on the answer), `that question is already settled or archived`.
 
 ### `fetch_inbox`
 
@@ -1387,7 +1413,9 @@ while `planning`.
 ### `task_propose_plan`
 
 Submit the spec or plan of a task you hold in `planning` for the human's approval. Calling
-it again replaces the plan under review. Then wait: the decision arrives as a message, and
+it again replaces the plan under review. Each plan settles your open quick-reply questions
+to the human linked to this task (`send_message` `task`), with the note `Settled by plan
+version N` ([settling a question](#send_message)). Then wait: the decision arrives as a message, and
 the task becomes `claimed` once approved. See [the plan gate](concepts.md#the-plan-gate).
 
 On a task you hold in `claimed`:

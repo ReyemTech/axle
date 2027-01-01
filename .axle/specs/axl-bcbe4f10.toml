@@ -7,7 +7,6 @@
 [[spec]]
 name = "settle-refuses-wrong-targets"
 run = "cargo nextest run -E 'binary(=store_work) & test(/^question_settlement::settle_refusals/)'"
-expect = "fail"
 
 # given: an agent's open question to the human
 # when: the agent settles it with an answer, then tries to settle it again
@@ -16,7 +15,6 @@ expect = "fail"
 [[spec]]
 name = "settle-is-atomic-and-once"
 run = "cargo nextest run -E 'binary(=store_work) & test(/^question_settlement::settle_is_atomic_and_once/)'"
-expect = "fail"
 
 # given: a planning task with a plan and task-linked quick-reply questions from its holder
 #   and from another agent
@@ -26,7 +24,6 @@ expect = "fail"
 [[spec]]
 name = "new-plan-version-settles-own-questions"
 run = "cargo nextest run -E 'binary(=store_work) & test(/^question_settlement::new_plan_version_settles_own_questions/)'"
-expect = "fail"
 
 # given: a question to the human shown in Needs you
 # when: its agent settles it
@@ -34,4 +31,3 @@ expect = "fail"
 [[spec]]
 name = "settled-question-leaves-needs-you"
 run = "cargo nextest run -E 'binary(=ui) & test(/^needs::settled_question_leaves_needs_you/)'"
-expect = "fail"

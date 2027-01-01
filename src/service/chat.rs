@@ -98,6 +98,9 @@ pub struct ChatMessage {
     pub receipt: Option<Receipt>,
     /// A post in a task thread: the human's message it answers.
     pub answers: Option<MessageId>,
+    /// The agent's question was settled without the human: why (its own answer, or
+    /// "Settled by plan version N").
+    pub settled: Option<String>,
 }
 
 /// What an agent is doing, in words (never by colour alone).
@@ -445,6 +448,7 @@ impl ChatService {
             unread: false,
             delivered: false,
             acked: false,
+            settled: None,
         }))
     }
 
@@ -617,6 +621,7 @@ impl ChatService {
                     unread: false,
                     delivered: false,
                     acked: false,
+                    settled: None,
                 });
                 answer.answers = Some(m.id);
                 out.push(answer);
@@ -659,5 +664,6 @@ fn chat_message(i: &ConversationItem) -> ChatMessage {
             Receipt::Sent
         }),
         answers: None,
+        settled: i.settled.clone(),
     }
 }

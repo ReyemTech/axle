@@ -2364,6 +2364,16 @@ pub trait Store: Send + Sync {
         message: &Message,
         now: OffsetDateTime,
     ) -> StoreResult<Message>;
+    /// An agent settles its own question: in one transaction, archives the human's open copy
+    /// of `message.reply_to` with `message.body` as its `settled_note`, then inserts
+    /// `message`. `None` (nothing written) when that copy is already archived or missing, so
+    /// of two racing settles exactly one wins.
+    async fn settle_question(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Message>>;
     async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>>;
     /// The recipient's unacked messages matching `filter`, oldest first. In one write
     /// transaction: first gives the recipient a row for every project / task message now

@@ -73,6 +73,9 @@ pub struct ConversationItem {
     pub delivered: bool,
     /// The human's message: the agent acked it.
     pub acked: bool,
+    /// The agent's question was archived as settled (`settled_note`): by its own answer or
+    /// by a newer plan version.
+    pub settled: Option<String>,
 }
 
 /// A direct chat message and the identity of its agent, with no delivery or session data.

@@ -68,6 +68,18 @@ pub enum MessageError {
     /// longer pending.
     #[error("this request changed: review it again")]
     RequestChanged,
+    /// A task link says which task a question to the human is about; other mail has its
+    /// own address.
+    #[error(
+        "task links a message to the human (to: {{\"human\": true}}) to a task; use to: {{\"task\": …}} for a thread post"
+    )]
+    TaskNeedsHuman,
+    /// `settles` breaks a rule: it answers the caller's own open question to the human.
+    #[error("settles: {0}")]
+    BadSettle(&'static str),
+    /// The question was settled or archived already; nothing was written.
+    #[error("that question is already settled or archived")]
+    AlreadySettled,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -335,6 +347,9 @@ enum Insert {
     /// The human's reply in a work request's thread, only while it is pending at this
     /// version.
     RequestAt(i64),
+    /// An agent's answer to its own question: the original is archived with the answer as
+    /// its settlement note, once.
+    Settle,
 }
 
 pub struct MessageService {
@@ -370,7 +385,7 @@ impl MessageService {
     }
 
     pub async fn send(&self, caller: &Actor, new: NewMessage) -> Result<Message, MessageError> {
-        self.send_inner(caller, new, Vec::new(), Insert::Plain)
+        self.send_inner(caller, new, Vec::new(), None, Insert::Plain)
             .await
     }
 
@@ -386,7 +401,84 @@ impl MessageService {
         if !options.is_empty() && new.to != Address::Human {
             return Err(MessageError::OptionsNeedHuman);
         }
-        self.send_inner(caller, new, options, Insert::Plain).await
+        self.send_inner(caller, new, options, None, Insert::Plain)
+            .await
+    }
+
+    /// An agent's `send_message`: `send_with_options`, plus an optional `task` link for a
+    /// message to the human, and `settles` to answer the agent's own earlier question
+    /// (`new.reply_to`) and archive it in the same transaction. A settling reply goes to the
+    /// human, has a body and no options, and targets an open quick-reply question (kind
+    /// `message`, to the human) that this agent wrote; it inherits the question's task.
+    pub async fn send_from_agent(
+        &self,
+        caller: &Actor,
+        new: NewMessage,
+        options: &[String],
+        task: Option<TaskId>,
+        settles: bool,
+    ) -> Result<Message, MessageError> {
+        let options = check_options(options)?;
+        if !options.is_empty() && new.to != Address::Human {
+            return Err(MessageError::OptionsNeedHuman);
+        }
+        if task.is_some() && new.to != Address::Human {
+            return Err(MessageError::TaskNeedsHuman);
+        }
+        if let Some(t) = task
+            && self.store.get_task(t).await?.is_none()
+        {
+            return Err(MessageError::NotFound("task"));
+        }
+        if !settles {
+            return self
+                .send_inner(caller, new, options, task, Insert::Plain)
+                .await;
+        }
+        if new.to != Address::Human {
+            return Err(MessageError::BadSettle(
+                "a settling answer goes to the human",
+            ));
+        }
+        if !options.is_empty() {
+            return Err(MessageError::BadSettle("a settling answer has no options"));
+        }
+        if new.body.trim().is_empty() {
+            return Err(MessageError::BadSettle("a settling answer needs a body"));
+        }
+        let Some(id) = new.reply_to else {
+            return Err(MessageError::BadSettle("name the question in reply_to"));
+        };
+        let original = self
+            .store
+            .get_message(id)
+            .await?
+            .ok_or(MessageError::NotFound("message"))?;
+        let own =
+            matches!((original.from, *caller), (Actor::Agent(a, _), Actor::Agent(b, _)) if a == b);
+        if !own {
+            return Err(MessageError::BadSettle(
+                "only your own question can be settled",
+            ));
+        }
+        if original.to != Address::Human
+            || original.kind != crate::domain::MessageKind::Message
+            || original.options.is_empty()
+        {
+            return Err(MessageError::BadSettle(
+                "reply_to is not a question to the human with quick replies",
+            ));
+        }
+        if task.is_some_and(|t| original.task_id != Some(t)) {
+            return Err(MessageError::BadSettle(
+                "task differs from the question's task",
+            ));
+        }
+        let message = self
+            .send_inner(caller, new, Vec::new(), original.task_id, Insert::Settle)
+            .await?;
+        self.archived(vec![id]).await;
+        Ok(message)
     }
 
     /// The human sends a message. When it replies to a message addressed to the human, it
@@ -427,7 +519,7 @@ impl MessageService {
             Insert::Plain
         };
         let message = self
-            .send_inner(&Actor::Human, new, Vec::new(), insert)
+            .send_inner(&Actor::Human, new, Vec::new(), None, insert)
             .await?;
         if answers_human {
             self.archived(message.reply_to.into_iter().collect()).await;
@@ -448,6 +540,7 @@ impl MessageService {
         caller: &Actor,
         new: NewMessage,
         options: Vec<String>,
+        task: Option<TaskId>,
         insert: Insert,
     ) -> Result<Message, MessageError> {
         check_body(&new.body)?;
@@ -460,7 +553,8 @@ impl MessageService {
         {
             return Err(MessageError::NotFound("message"));
         }
-        let (to, project_id, task_id) = self.place(&new.to, sender_project).await?;
+        let (to, project_id, placed_task) = self.place(&new.to, sender_project).await?;
+        let task_id = placed_task.or(task);
         let message = Message {
             id: MessageId::new(),
             project_id,
@@ -488,6 +582,11 @@ impl MessageService {
                 .insert_request_reply(&message, version)
                 .await?
                 .ok_or(MessageError::RequestChanged)?,
+            Insert::Settle => self
+                .store
+                .settle_question(&message, token, self.clock.now())
+                .await?
+                .ok_or(MessageError::AlreadySettled)?,
             Insert::Plain => self.store.insert_message(&message, token).await?,
         };
         if let Some(bus) = &self.events {
@@ -718,6 +817,7 @@ impl MessageService {
                     reply_to: None,
                 },
                 Vec::new(),
+                None,
                 Insert::RequestAt(version),
             )
             .await?;

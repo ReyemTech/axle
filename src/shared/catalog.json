@@ -785,7 +785,7 @@
   },
   {
     "name": "send_message",
-    "description": "Identity is automatic; never pass ids or tokens for yourself. Send a message to exactly one of: a project (everyone in it), an agent (`<project>/<host>/<harness>`), a live session, a task thread, or the human. Messages you send are never shown back to you, including in your own other sessions. Asking the human a question with a few clear answers? Pass them as `options` and the human can reply in one click.",
+    "description": "Identity is automatic; never pass ids or tokens for yourself. Send a message to exactly one of: a project (everyone in it), an agent (`<project>/<host>/<harness>`), a live session, a task thread, or the human. Messages you send are never shown back to you, including in your own other sessions. Asking the human a question with a few clear answers? Pass them as `options` and the human can reply in one click; link it to its task with `task`. Answered elsewhere? Send the answer with `reply_to` the question and `settles: true`.",
     "inputSchema": {
       "$defs": {
         "ImportanceParam": {
@@ -865,7 +865,28 @@
             "null"
           ]
         },
+        "reply_to": {
+          "description": "The message (id) this one answers.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settles": {
+          "description": "With `reply_to` naming your own open question to the human (one with `options`):\nthis message is its answer, learned elsewhere, and the question stops waiting on the\nhuman. Needs a body and no `options`. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "subject": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task": {
+          "description": "Only for `to: {human: true}`: the task (id) the message is about. Link every question\nto the human about a task, so a newer plan for it settles the question.",
           "type": [
             "string",
             "null"

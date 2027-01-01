@@ -503,6 +503,38 @@ impl SqliteStore {
         Ok(stored)
     }
 
+    pub(super) async fn settle_question(
+        &self,
+        message: &Message,
+        token: Option<TokenId>,
+        now: OffsetDateTime,
+    ) -> StoreResult<Option<Message>> {
+        let Some(original) = message.reply_to else {
+            return Ok(None);
+        };
+        let in_scope = self.db.scope();
+        let mut tx = self.db.write().await?;
+        let archived = sqlx::query(
+            "UPDATE message_recipients
+                SET acked_at = ?2, delivered_at = COALESCE(delivered_at, ?2), settled_note = ?4
+              WHERE scope_id = ?1 AND message_id = ?3 AND recipient_agent_id IS NULL
+                AND recipient_session_id IS NULL AND acked_at IS NULL",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(now))
+        .bind(original.to_string())
+        .bind(&message.body)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if archived == 0 {
+            return Ok(None);
+        }
+        let stored = insert_message(&mut tx, in_scope, message, token).await?;
+        tx.commit().await?;
+        Ok(Some(stored))
+    }
+
     pub(super) async fn get_message(&self, id: MessageId) -> StoreResult<Option<Message>> {
         let in_scope = self.db.scope();
         sqlx::query(concat!(
@@ -920,7 +952,11 @@ impl SqliteStore {
                EXISTS (SELECT 1 FROM message_recipients r
                         WHERE r.scope_id = ?1 AND r.message_id = m.id
                           AND r.recipient_agent_id IS NOT NULL
-                          AND r.acked_at IS NOT NULL) AS acked
+                          AND r.acked_at IS NOT NULL) AS acked,
+               (SELECT r.settled_note FROM message_recipients r
+                 WHERE r.scope_id = ?1 AND r.message_id = m.id
+                   AND r.recipient_agent_id IS NULL AND r.recipient_session_id IS NULL
+                 LIMIT 1) AS settled
              FROM messages m
              WHERE m.scope_id = ?1
                AND ((m.to_kind = 'human' AND m.from_agent_id IS NOT NULL
@@ -945,6 +981,7 @@ impl SqliteStore {
                     unread: row.try_get::<i64, _>("unread")? != 0,
                     delivered: row.try_get::<i64, _>("delivered")? != 0,
                     acked: row.try_get::<i64, _>("acked")? != 0,
+                    settled: row.try_get("settled")?,
                 })
             })
             .collect()

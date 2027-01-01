@@ -11,8 +11,8 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 use crate::delivery::stages::{ChildState, STAGE_RANK_SQL};
 use crate::domain::{
     Actor, Address, Agent, AgentId, BlockDetail, DeliveryStage, DependUntil, Eligibility, Message,
-    ProjectDelivery, ProjectId, Session, Task, TaskEvent, TaskId, TaskPr, TaskStatus, TokenId,
-    WaitingOn,
+    MessageKind, ProjectDelivery, ProjectId, Session, Task, TaskEvent, TaskId, TaskPr, TaskStatus,
+    TokenId, WaitingOn,
 };
 use crate::store::{
     AutoFinish, Blocker, LeaseUpdate, MAX_LINKS, NoticeKind, ParentMove, ParentState, ParentStep,
@@ -1998,6 +1998,30 @@ pub(super) async fn transition_in(
         .bind(in_scope)
         .bind(ts::enc(req.now))
         .bind(req.task.to_string())
+        .execute(&mut *conn)
+        .await?;
+    }
+    // A new plan version settles its submitter's open quick-reply questions on the task.
+    if let Some(m) = req.message.as_ref().filter(|m| m.kind == MessageKind::Plan)
+        && let Actor::Agent(agent, _) = m.from
+    {
+        sqlx::query(
+            "UPDATE message_recipients
+                SET acked_at = ?2, delivered_at = COALESCE(delivered_at, ?2),
+                    settled_note = 'Settled by plan version ' || (
+                        SELECT COUNT(*) + 1 FROM messages
+                         WHERE scope_id = ?1 AND task_id = ?3 AND kind = 'plan')
+              WHERE scope_id = ?1 AND recipient_agent_id IS NULL AND recipient_session_id IS NULL
+                AND acked_at IS NULL
+                AND message_id IN (SELECT id FROM messages
+                                    WHERE scope_id = ?1 AND task_id = ?3 AND kind = 'message'
+                                      AND to_kind = 'human' AND from_agent_id = ?4
+                                      AND options IS NOT NULL)",
+        )
+        .bind(in_scope)
+        .bind(ts::enc(req.now))
+        .bind(req.task.to_string())
+        .bind(agent.to_string())
         .execute(&mut *conn)
         .await?;
     }
