@@ -17,7 +17,6 @@ use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use scraper::{Html, Selector};
 use serde_json::json;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::macros::datetime;
 use tower::ServiceExt;
 
@@ -67,15 +66,7 @@ impl Page {
 }
 
 async fn app() -> App {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let clock = Arc::new(TestClock::new(datetime!(2026-11-28 9:00 UTC)));
     let config = ServerConfig::from_lookup(|k| match k {

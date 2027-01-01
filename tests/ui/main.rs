@@ -14,14 +14,12 @@ use axle::http::{AppState, router};
 use axle::service::identity::{IdentityInput, IdentityService, Resolved};
 use axle::service::messages::NewMessage;
 use axle::service::tasks::{BlockInput, Caller, ClaimOutcome, Completion, NewTask};
-use axle::store::sqlite::SqliteStore;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use scraper::{Html, Selector};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::macros::datetime;
 use tower::ServiceExt;
 
@@ -84,16 +82,11 @@ mod ui_settings;
 #[path = "../ui_usage.rs"]
 mod ui_usage;
 
-#[path = "../common/pausing_store.rs"]
-mod pausing_store;
-
-#[path = "../common/app_key.rs"]
-#[allow(dead_code)]
-mod app_key;
-
-#[path = "../common/github_stub.rs"]
-#[allow(dead_code)]
-mod github_stub;
+#[macro_use]
+#[allow(unused_macros)]
+#[path = "../common/mod.rs"]
+mod common;
+use common::{app_key, github_stub, pausing_store};
 
 const SECRET: &str = "test-secret-0123456789";
 const INFRA: &str = "github.com/acme/platform-infra";
@@ -128,18 +121,8 @@ async fn app_on(
     configure: impl FnOnce(&mut ServerConfig),
     wrap: impl FnOnce(Arc<dyn axle::store::Store>) -> Arc<dyn axle::store::Store>,
 ) -> App {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
-    let store = wrap(Arc::new(
-        SqliteStore::from_pool(pool.clone()).await.unwrap(),
-    ));
+    let (pool, store) = crate::common::sqlite_pool_store().await;
+    let store = wrap(Arc::new(store));
     let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
     let mut config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),

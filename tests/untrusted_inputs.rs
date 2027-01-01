@@ -243,7 +243,11 @@ struct HttpApp {
 }
 
 async fn http_app() -> HttpApp {
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    let store: Arc<dyn Store> = Arc::new(
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    );
     let state = AppState::new(
         store,
         Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC))),
@@ -289,7 +293,11 @@ struct McpApp {
 }
 
 async fn mcp_app() -> McpApp {
-    let store: Arc<dyn Store> = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    let store: Arc<dyn Store> = Arc::new(
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    );
     let state = AppState::new(
         store,
         Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC))),

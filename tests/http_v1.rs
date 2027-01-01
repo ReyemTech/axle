@@ -24,7 +24,6 @@ use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::macros::datetime;
 use tower::ServiceExt;
 
@@ -36,15 +35,7 @@ struct App {
 }
 
 async fn app() -> App {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store = Arc::new(SqliteStore::from_pool(pool.clone()).await.unwrap());
     let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
     let config = ServerConfig::from_lookup(|k| match k {
@@ -1573,15 +1564,7 @@ async fn events_wait_for_relay_startup_before_subscribing() {
     use axle::store::Store;
     use common::pausing_store::PausingStore;
 
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let raw_store: Arc<dyn Store> = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
     let token_service = AuthService::new(raw_store.clone(), clock.clone());

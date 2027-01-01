@@ -81,7 +81,8 @@ with `--features pg-tests`, a fresh database per test). New store behaviour gets
 `store_matrix!` test, never a SQLite-only one.
 
 Test stores come from template databases, so a test does not run the migrations itself.
-`sqlite_store()` copies `<temp>/axle-test-template-<hash>.db`, and `pg_store()` creates a
+`sqlite_store()` copies `<temp>/axle-test-template-<hash>.db`, `sqlite_pool()` loads it
+into an in-memory pool (for fixtures that need the raw `SqlitePool`), and `pg_store()` creates a
 database of its own `TEMPLATE axl_tmpl_<hash>` (dropped `WITH (FORCE)` afterwards; a role
 without `CREATEDB` falls back to a schema per test). `<hash>` covers every migration's
 version, checksum and SQL (`common::template_hash`), so a changed migration builds a new

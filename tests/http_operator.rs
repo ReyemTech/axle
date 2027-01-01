@@ -17,7 +17,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use time::Duration;
 use time::macros::datetime;
 use tower::ServiceExt;
@@ -35,15 +34,7 @@ async fn app() -> App {
 }
 
 async fn app_with(tune: impl FnOnce(&mut ServerConfig)) -> App {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store = Arc::new(SqliteStore::from_pool(pool.clone()).await.unwrap());
     serve(store, Some(pool), "sqlite::memory:", tune)
 }

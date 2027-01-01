@@ -124,7 +124,9 @@ struct App {
 
 async fn app(with_host: bool) -> App {
     app_on(
-        SqliteStore::connect("sqlite::memory:").await.unwrap(),
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
         with_host,
     )
 }

@@ -92,7 +92,11 @@ async fn serve_store(store: Arc<dyn Store>, listener: tokio::net::TcpListener) -
 }
 
 async fn server() -> Server {
-    let store = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
+    let store = Arc::new(
+        SqliteStore::from_pool(crate::common::sqlite_pool().await)
+            .await
+            .unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     serve_store(store, listener).await
 }

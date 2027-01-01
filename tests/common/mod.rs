@@ -639,6 +639,51 @@ pub async fn sqlite_store() -> (Arc<dyn Store>, TempDb) {
     (Arc::new(store), file)
 }
 
+/// An in-memory SQLite pool (one connection, never recycled) that starts as a copy of the
+/// migrated template (see `sqlite_template`), so `SqliteStore::from_pool` finds no pending
+/// migration. Nothing on disk to keep alive.
+pub async fn sqlite_pool() -> sqlx::SqlitePool {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteOwnedBuf, SqlitePoolOptions};
+
+    static BYTES: tokio::sync::OnceCell<Arc<Vec<u8>>> = tokio::sync::OnceCell::const_new();
+    let bytes = BYTES
+        .get_or_init(|| async {
+            let mut bytes =
+                std::fs::read(sqlite_template().await).expect("read the sqlite template");
+            // sqlite3_deserialize refuses a WAL-mode header; 1/1 marks rollback journaling.
+            bytes[18] = 1;
+            bytes[19] = 1;
+            Arc::new(bytes)
+        })
+        .await
+        .clone();
+    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
+    SqlitePoolOptions::new()
+        .max_connections(1)
+        .min_connections(1)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .after_connect(move |conn, _| {
+            let bytes = bytes.clone();
+            Box::pin(async move {
+                let buf = SqliteOwnedBuf::try_from(bytes.as_slice())?;
+                conn.deserialize(None, buf, false).await
+            })
+        })
+        .connect_with(opts.foreign_keys(true))
+        .await
+        .expect("open the in-memory sqlite pool")
+}
+
+/// `sqlite_pool` and a `SqliteStore` opened on it.
+pub async fn sqlite_pool_store() -> (sqlx::SqlitePool, SqliteStore) {
+    let pool = sqlite_pool().await;
+    let store = SqliteStore::from_pool(pool.clone())
+        .await
+        .expect("open the in-memory sqlite store");
+    (pool, store)
+}
+
 /// A fresh SQLite store that runs every migration itself, with a default scope id of its
 /// own.
 pub async fn sqlite_store_fresh() -> (Arc<dyn Store>, TempDb) {

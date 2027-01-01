@@ -195,7 +195,7 @@ fn counts(pairs: &[(&str, u64)]) -> BTreeMap<String, u64> {
 #[tokio::test]
 async fn live_workspace_renews_until_cap() {
     let store = Arc::new(
-        axle::store::sqlite::SqliteStore::connect("sqlite::memory:")
+        axle::store::sqlite::SqliteStore::from_pool(crate::common::sqlite_pool().await)
             .await
             .unwrap(),
     );

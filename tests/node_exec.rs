@@ -20,7 +20,6 @@ use axle::service::identity::{IdentityInput, IdentityService};
 use axle::service::tasks::{Caller, NewTask};
 use axle::store::sqlite::SqliteStore;
 use axle::store::{FleetRun, RunStatus};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 struct TempDir(PathBuf);
 
@@ -185,15 +184,7 @@ impl Node {
 
     /// [`Node::new`], with `AXL_SECRET_KEY` set (`sealed`): vault keys are usable.
     async fn build(sealed: bool) -> Self {
-        let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .min_connections(1)
-            .idle_timeout(None)
-            .max_lifetime(None)
-            .connect_with(opts.foreign_keys(true))
-            .await
-            .unwrap();
+        let pool = crate::common::sqlite_pool().await;
         let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
         // A GitHub that takes connections and never answers: a source read never finishes
         // (or leaves this machine) unless a test fills the skill cache itself.

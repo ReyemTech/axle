@@ -11,7 +11,6 @@ use axle::clock::SystemClock;
 use axle::config::ServerConfig;
 use axle::http::AppState;
 use axle::store::sqlite::SqliteStore;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 struct TempHome(PathBuf);
 
@@ -38,15 +37,7 @@ struct Server {
 }
 
 async fn server() -> Server {
-    let opts: SqliteConnectOptions = "sqlite::memory:".parse().unwrap();
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .min_connections(1)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_with(opts.foreign_keys(true))
-        .await
-        .unwrap();
+    let pool = crate::common::sqlite_pool().await;
     let store = Arc::new(SqliteStore::from_pool(pool).await.unwrap());
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
