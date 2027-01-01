@@ -862,6 +862,12 @@ pub async fn exec_run(home: &Path, run: uuid::Uuid) -> i32 {
     // A lost run has nothing to report.
     let mut code = 0;
     if let Some(mut report) = report {
+        // The harness has ended; what is left is the report and the cleanup. The server ends
+        // the run as soon as it takes the report, so the daemon's next heartbeat may be told
+        // to stop it: that `SIGTERM` must not cut this executor off before its marks and
+        // wipe (the daemon's `SIGKILL` after its grace still ends it).
+        // SAFETY: plain signal call.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
         log.close().await;
         report.log_tail = Some(log.tail(FINISH_TAIL_BYTES));
         let mut reported = false;

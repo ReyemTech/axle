@@ -1700,11 +1700,13 @@ async fn deliveries_are_counted_in_one_write_per_flush() {
 async fn the_limit_answers_429_before_the_signature() {
     let a = app().await;
     let body = serde_json::to_vec(&pr_body(7, Some(77))).unwrap();
+    // One router for every request: building one per request was most of this test's time.
+    let router = a.router();
     for _ in 0..axle::http::forge::FORGE_HOOK_PER_MINUTE {
-        let r = send_to(a.router(), URL, "pull_request", None, &body, None).await;
+        let r = send_to(router.clone(), URL, "pull_request", None, &body, None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
     }
-    let r = send_to(a.router(), URL, "pull_request", None, &body, None).await;
+    let r = send_to(router.clone(), URL, "pull_request", None, &body, None).await;
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(a.counted.calls("take_rate_token"), 0, "no database bucket");
     a.clock.advance(time::Duration::seconds(1));
