@@ -355,6 +355,9 @@ jobs:
       # Extracting into the checkout puts the binaries at the same absolute paths as on the
       # build runner (target/debug/…), which tests that use env!("CARGO_BIN_EXE_axl") need.
       # `slice:` partitions after the filter, so every shard gets a share of a subset too.
+      # Its shards already carry about equal work (1.05-1.3x once runner speed is factored
+      # out); their wall times differ up to ~1.9x because GitHub's runners differ in speed,
+      # which no static split fixes. A split weighted by JUnit times did no better (#958).
       - name: Run shard ${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           FILTER: ${{ needs.changes.outputs.filter }}

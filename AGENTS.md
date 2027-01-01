@@ -52,7 +52,9 @@ unit, backend, the 30 slowest; `--max-total <s>` fails above a budget); fetch CI
 `gh run download <run-id> -p 'junit-*' -D junit`.
 
 nextest runs each test in its own process, four at a time (`[profile.default]` in
-`.config/nextest.toml`); CI runs the same suite with `--profile ci` in eight shards. Under
+`.config/nextest.toml`); on an otherwise idle machine, `cargo nextest run -j 8` runs eight
+at a time (keep the profile at four). CI runs the same suite with `--profile ci` in eight
+shards. Under
 nextest each slot's Postgres tests use their own database, `axl_nextest_<slot>`
 (created on first use, kept; a role without `CREATEDB` keeps the configured one), because
 the migrator's advisory lock is per database.
