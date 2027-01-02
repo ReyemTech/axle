@@ -29,6 +29,7 @@ pub mod github_app_checklist;
 pub mod github_app_sync;
 pub mod guardrails;
 pub mod handoff;
+pub mod home;
 pub mod hosts;
 pub mod identity;
 pub mod knowledge;

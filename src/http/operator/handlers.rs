@@ -746,6 +746,121 @@ pub(super) async fn stats(State(state): State<AppState>) -> ApiResult<Stats> {
     Ok(Json(Stats { tasks, unread }))
 }
 
+/// The project a Home read is scoped to: `?project=` (id or key), else every project.
+async fn scope_of(state: &AppState, q: &ProjectQuery) -> Result<Option<ProjectId>, ApiError> {
+    match q.project.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(p) => Ok(Some(project(state, p).await?.id)),
+        None => Ok(None),
+    }
+}
+
+pub(super) async fn agents(
+    State(state): State<AppState>,
+    Query(q): Query<ProjectQuery>,
+) -> ApiResult<Agents> {
+    use crate::service::home;
+    let scope = scope_of(&state, &q).await?;
+    let now = state.clock.now();
+    let store = &*state.store;
+    let stale = state.config.presence_stale;
+    let sessions = home::sessions(store, now, stale)
+        .await
+        .map_err(ApiError::internal)?;
+    let seen = home::agents_seen(store, &sessions, scope, now, stale)
+        .await
+        .map_err(ApiError::internal)?;
+    let held = home::held_tasks(store).await.map_err(ApiError::internal)?;
+    let held = home::held_by(&held);
+    let wake_tasks: Vec<TaskId> = seen
+        .iter()
+        .filter_map(|a| a.wake.as_ref()?.task_id)
+        .collect();
+    let titles: std::collections::HashMap<TaskId, String> = if wake_tasks.is_empty() {
+        Default::default()
+    } else {
+        store
+            .task_titles(&wake_tasks)
+            .await
+            .map_err(ApiError::internal)?
+            .into_iter()
+            .collect()
+    };
+    let agents = seen
+        .into_iter()
+        .map(|a| AgentView {
+            id: a.agent.id.to_string(),
+            harness: a.agent.harness.clone(),
+            host: a.agent.host.clone(),
+            project_id: a.agent.project_id.map(|p| p.to_string()),
+            session_id: a.session.id.to_string(),
+            account: a.session.account_name.clone(),
+            live: a.live,
+            last_seen_at: ts(a.session.last_heartbeat_at),
+            last_activity_at: ts(a.session.last_tool_call_at),
+            last_tool: a.tool,
+            current_task: held.get(&a.agent.id).map(|t| TaskRef {
+                id: t.id.to_string(),
+                title: t.title.clone(),
+            }),
+            woken_at: a.wake.as_ref().map(|w| ts(w.at)),
+            woken_task: a.wake.as_ref().and_then(|w| {
+                let id = w.task_id?;
+                Some(TaskRef {
+                    id: id.to_string(),
+                    title: titles.get(&id)?.clone(),
+                })
+            }),
+            skills: a.skills,
+        })
+        .collect();
+    Ok(Json(Agents { agents }))
+}
+
+pub(super) async fn recent(
+    State(state): State<AppState>,
+    Query(q): Query<ProjectQuery>,
+) -> ApiResult<Recent> {
+    use crate::service::home;
+    let scope = scope_of(&state, &q).await?;
+    let now = state.clock.now();
+    let store = &*state.store;
+    let done = home::recently_finished(store, scope, now)
+        .await
+        .map_err(ApiError::internal)?;
+    let ids: Vec<TaskId> = done.iter().map(|t| t.id).collect();
+    let prs = if ids.is_empty() {
+        Vec::new()
+    } else {
+        store.task_prs(&ids).await.map_err(ApiError::internal)?
+    };
+    let mut tasks = Vec::with_capacity(done.len());
+    for t in &done {
+        let owner = match t.owner_agent_id {
+            Some(a) => store
+                .get_agent(a)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|a| format!("{}@{}", a.harness, a.host)),
+            None => None,
+        };
+        let stack: Vec<_> = prs.iter().filter(|p| p.task_id == t.id).cloned().collect();
+        let pr = crate::store::current_pr(&stack);
+        tasks.push(FinishedView {
+            id: t.id.to_string(),
+            title: t.title.clone(),
+            project_id: t.project_id.to_string(),
+            done_at: t.done_at.map(ts).unwrap_or_default(),
+            owner,
+            pr: pr.map(home::pr_words),
+            pr_url: pr.map(|p| p.url.clone()),
+        });
+    }
+    Ok(Json(Recent {
+        since: ts(now - home::RECENT_WINDOW),
+        tasks,
+    }))
+}
+
 // ---------------------------------------------------------------- tasks
 
 pub(super) async fn create_task(

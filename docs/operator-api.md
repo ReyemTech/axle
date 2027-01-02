@@ -81,6 +81,8 @@ RFC 3339.
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
 | `GET /v1/operator/usage` | `teammate` | query `days` (default 7) | `Usage`: the total and by project |
 | `GET /v1/operator/usage/breakdown` | `teammate` | query `days` (default 7, at most 366), `group` (`day` default, `project`, `model`, `harness`, `host`) | `UsageBreakdown`: one row per UTC day (oldest first) or per value (most expensive first); each row's `estimated_cost_micros` is the subscription estimate |
+| `GET /v1/operator/agents` | `teammate` | query `project` (id or key; absent: every project) | `Agents`: agents seen in the last 24 hours, most recently seen first, each through its latest session: `harness`, `host`, `project_id`, `account`, `live`, `last_seen_at`, `last_activity_at`, `last_tool`, `current_task` (the newest it holds), `woken_at` and `woken_task`, `skills` |
+| `GET /v1/operator/recent` | `teammate` | query `project` (id or key) | `Recent`: tasks done in the last two hours, newest first (at most 8), with `owner` (`harness@host`), `pr` in words (`PR #312 merged`) and `pr_url` |
 | `GET /v1/operator/stats` | `teammate` | | `Stats`: tasks by status, unread mail |
 | `GET /v1/operator/wake-pause` | `teammate` | | `WakePauseState` (`paused`): whether wake-ups are paused, for every project in the scope |
 | `GET /v1/operator/events` | `teammate` | header `Last-Event-ID` | `text/event-stream` of `PublicEvent`; see [Events](#events) |
