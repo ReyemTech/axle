@@ -52,7 +52,10 @@ export function useConversation(agent: string | null) {
 export function conversationLog(pages: { messages: ChatEntry[] }[]): ChatEntry[] {
   const seen = new Map<string, ChatEntry>();
   for (const page of [...pages].reverse()) for (const m of page.messages) seen.set(m.id, m);
-  return [...seen.values()].sort((a, b) => a.created_at.localeCompare(b.created_at));
+  // By time, not by text: RFC 3339 fractions vary in length. Ties go by id (UUIDv7, time-ordered).
+  return [...seen.values()].sort(
+    (a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id)
+  );
 }
 
 /** Marks the agent's newest messages read; the counts and the list follow. */
