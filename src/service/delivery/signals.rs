@@ -61,19 +61,27 @@ impl DeliveryService {
             crate::delivery::signal::check_tag_pattern(p).map_err(DeliveryError::BadField)?;
         }
         let project = self.live_project(project.id).await?;
-        let mut d = self.settings(&project).await?;
-        d.release_source = release;
-        d.deploy_source = deploy;
-        d.tag_pattern = tag_pattern.map(str::to_string);
-        d.required_environment = required_environment.to_string();
-        d.updated_at = self.clock.now();
-        // Dual write for one release: the settings first, then the row a rolled-back binary
-        // reads (see `release_settings`).
-        self.write_release_settings(&project, &d).await?;
-        // The stages are unchanged, so the recompute moves nothing.
-        self.store
-            .set_project_delivery(&d, None, Some(self.unblock_rule()))
-            .await?;
+        // Only these four change: the stages keep what is in force (`release_settings`).
+        self.set_release_fields(
+            &project,
+            &[
+                (
+                    "delivery.release_source",
+                    serde_json::json!(release.as_str()),
+                ),
+                ("delivery.deploy_source", serde_json::json!(deploy.as_str())),
+                (
+                    "delivery.tag_pattern",
+                    serde_json::json!(tag_pattern.unwrap_or_default()),
+                ),
+                (
+                    "delivery.required_environment",
+                    serde_json::json!(required_environment),
+                ),
+            ],
+        )
+        .await?;
+        let d = self.settings(&project).await?;
         Ok(d)
     }
 

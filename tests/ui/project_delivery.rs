@@ -380,7 +380,17 @@ async fn delivery_save_keeps_inherited_values() {
     )
     .await
     .unwrap();
-    // No sync yet: the row still holds GitHub releases.
+    axle::service::settings::write(
+        store,
+        &app.state.bus,
+        now,
+        SettingScope::User,
+        "delivery.stages",
+        Some(&serde_json::json!(["in_pr", "merged"])),
+    )
+    .await
+    .unwrap();
+    // No sync yet: the row still holds GitHub releases and no stages.
     let project = store.get_project(id).await.unwrap().unwrap();
     app.state
         .delivery
@@ -401,4 +411,9 @@ async fn delivery_save_keeps_inherited_values() {
         .map(|r| r.key)
         .collect();
     assert_eq!(keys, ["delivery.required_environment"]);
+    // The row took the inherited stages, not the stale row's.
+    let row = store.get_project_delivery(id).await.unwrap().unwrap();
+    assert_eq!(row.stages, [InPr, Merged]);
+    assert_eq!(row.release_source, ReleaseSource::GithubTags);
+    assert_eq!(row.required_environment, "staging");
 }

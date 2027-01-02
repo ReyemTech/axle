@@ -14,7 +14,8 @@
 //!   `Store::sync_project_delivery`, which resolves the settings again inside its own
 //!   transaction, so a value computed from settings a later save replaced is never written;
 //! - table to settings: `set_stages` and `set_sources` (the Project page form, the CLI and
-//!   `/v1`) write the project's own settings first, then the row.
+//!   `/v1`) write the fields they change as the project's own settings, then the row the
+//!   same way.
 //!
 //! A rolled-back binary reads only the table, which stays correct. The contract step, at
 //! least one release later: move those SQL readers to the settings, then drop the five
@@ -29,8 +30,8 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::domain::{Project, ProjectDelivery, ProjectId};
 use crate::events::{Event, EventBus};
 use crate::service::settings;
-use crate::settings::{SettingError, SettingScope};
-use crate::store::StoreError;
+use crate::settings::{SettingError, SettingScope, check};
+use crate::store::{StagesApplied, StoreError};
 
 use super::{DeliveryError, DeliveryService};
 
@@ -58,32 +59,37 @@ fn values(d: &ProjectDelivery) -> [(&'static str, Value); 5] {
 }
 
 impl DeliveryService {
-    /// Writes the keys where `next` differs from the project's effective settings as its
-    /// own settings, so a save on the Project page becomes this project's override and an
-    /// unchanged field keeps inheriting (compared with the settings, not the row, so a row
-    /// the sync has not caught up with yet never turns an inherited value into an override).
-    /// Refused, before anything is written, when the workspace config repo locks one of them.
-    pub(super) async fn write_release_settings(
+    /// Sets `changes` (key and value, the keys of [`KEYS`]) for `project` and rewrites its
+    /// row. Only the changed fields are written, as the project's own settings, and only those
+    /// whose value differs from the one in force, so every other field keeps inheriting.
+    /// Refused before anything is written when a value is invalid. Then the row is
+    /// rewritten from the settings (`force`: the delivering tasks are recomputed even when it
+    /// holds them already, as a save always did).
+    pub(super) async fn set_release_fields(
         &self,
         project: &Project,
-        next: &ProjectDelivery,
-    ) -> Result<(), DeliveryError> {
+        changes: &[(&'static str, Value)],
+    ) -> Result<StagesApplied, DeliveryError> {
         let scope = SettingScope::Project(project.id);
-        let current = settings::effective(&*self.store, Some(project.id))
-            .await?
-            .delivery(&project.key, next.clone());
-        let changes: Vec<_> = values(next)
-            .into_iter()
-            .zip(values(&current))
-            .filter(|((_, a), (_, b))| a != b)
-            .map(|(change, _)| change)
-            .collect();
-        for (key, value) in &changes {
-            crate::settings::check(scope, key, value).map_err(bad_field)?;
+        let effective = settings::effective(&*self.store, Some(project.id)).await?;
+        let row = match self.store.get_project_delivery(project.id).await? {
+            Some(d) => d,
+            None => ProjectDelivery::defaults(project, self.clock.now()),
+        };
+        let current = values(&effective.delivery(&project.key, row));
+        let mut writes = Vec::new();
+        for (key, value) in changes {
+            let (spec, value) = check(scope, key, value).map_err(bad_field)?;
+            if current.iter().any(|(k, v)| k == key && *v == value) {
+                continue;
+            }
+            let entry = effective
+                .get(spec.key)
+                .ok_or_else(|| StoreError::Corrupt(format!("{key} is not registered")))?;
+            writes.push((spec.key, value, entry));
         }
-        let now = self.clock.now();
-        for (key, value) in &changes {
-            match settings::set(&*self.store, now, scope, key, value).await {
+        for (key, value, _) in &writes {
+            match settings::set(&*self.store, self.clock.now(), scope, key, value).await {
                 Ok(_) => {}
                 Err(settings::SettingsError::Invalid(e)) => return Err(bad_field(e)),
                 Err(settings::SettingsError::Store(e)) => return Err(e.into()),
@@ -92,7 +98,18 @@ impl DeliveryService {
                 bus.emit(Event::settings_changed(scope, key)).await;
             }
         }
-        Ok(())
+        let applied = self
+            .store
+            .sync_project_delivery(
+                project.id,
+                self.clock.now(),
+                true,
+                Some(self.unblock_rule()),
+            )
+            .await?
+            .unwrap_or_default();
+        self.notify_stages_applied(&applied).await;
+        Ok(applied)
     }
 
     /// Rewrites each project's `project_delivery` row whose five fields differ from its

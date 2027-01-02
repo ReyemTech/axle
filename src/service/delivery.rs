@@ -294,17 +294,11 @@ impl DeliveryService {
         let project = &project;
         stages.sort();
         stages.dedup();
-        let mut d = self.settings(project).await?;
-        d.stages = stages;
-        d.updated_at = self.clock.now();
-        // Dual write for one release: the settings first, then the row a rolled-back binary
-        // reads (see `release_settings`).
-        self.write_release_settings(project, &d).await?;
+        let stages = serde_json::json!(stages.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+        // The settings, then the row a rolled-back binary reads (`release_settings`).
         let applied = self
-            .store
-            .set_project_delivery(&d, None, Some(self.unblock_rule()))
+            .set_release_fields(project, &[("delivery.stages", stages)])
             .await?;
-        self.notify_stages_applied(&applied).await;
         Ok(applied.moved)
     }
 
