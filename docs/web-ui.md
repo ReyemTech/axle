@@ -653,8 +653,8 @@ change in both themes. It is off by default.
 
 The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
 binary embeds its bundle; a page it has taken over serves the React page, the rest stay
-classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`) and the **task page**
-(`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)).
+classic. Today that is **Home** (`/ui/`), **Usage** (`/ui/usage`), **Chat** (`/ui/chat`) and the
+**task page** (`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)).
 
 - **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
   migrated URL's classic page again; `?classic=1` does it for one request (each React
@@ -1834,7 +1834,35 @@ is sent to the sign-in page first and comes back to this page afterwards.
 
 ## Home
 
-Home (`/ui/`) is the attention-first glance view. It answers, in order: is anything waiting
+Home (`/ui/`) is a [React UI](#react-ui) page; `?classic=1` (or `AXL_UI_REACT=off`) opens the
+classic Home described under [Classic Home](#classic-home). It follows the project scope and
+shows, in one column:
+
+- **Attention**: how many decisions wait on you and how many problems agents are on (from
+  Needs you, in the same scope), the first five decisions (their kind in words, the title
+  linking to the task, how long they have waited), then "… N more" and **Open Needs you (N in
+  all)**. With none: **Nothing waits on you.**
+- **Agents**: the live agents, then the ones seen in the last 24 hours behind **Show N
+  stale**. Each row says live or stale in words, the agent (`claude-code@mac`), its account
+  (`· work`), its project, **Message this agent** and when it was seen; then its current task
+  (the newest one it holds: planning, claimed, blocked or in review) linking to the task, or
+  "No task"; then its last activity and tool, its last wake and the skills it was served. A
+  row wraps between its parts and gives the task and the details lines of their own, so a
+  long task or skill list adds lines and never squeezes a column.
+- **Recent**: tasks done in the last two hours, with who finished them, their PR (opens in a
+  new tab) and how long ago; **Open Activity** lists every finished task.
+
+The head offers **Open Needs you** (the primary action while a decision waits), **Refresh**
+and **Open the classic page**; on a phone the primary action and **More actions**. It
+updates live on every task change, and re-reads the agents every 30 seconds (presence sends
+no event). It reads the operator API's `needs`, `agents` and `recent`
+([operator API](operator-api.md)). The Projects strip, the delivery-health line, the Stuck
+list's other sources (blocked on another task, lease expired, autonomy held) and the
+handoff state and **Hand off** action per agent are on the classic Home for now.
+
+### Classic Home
+
+The classic Home (`/ui/?classic=1`) is the attention-first glance view. It answers, in order: is anything waiting
 on me, is anything stuck that is not on me, which project is healthy, who is working on what,
 and what just finished. It follows the [project scope](#the-top-bar); `?project=` (blank for
 All projects) overrides it for one view. The scope is named under the heading.

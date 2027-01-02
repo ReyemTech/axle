@@ -117,6 +117,8 @@ async fn seed_n(projects: usize) -> (Board, common::TempDb) {
     let clock = Arc::new(axle::clock::TestClock::new(T0));
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
+        // The classic Home: these tests read its HTML.
+        "AXL_UI_REACT" => Some("off".into()),
         "AXL_UI_AUTH" => Some("none".into()),
         _ => None,
     })
@@ -1374,6 +1376,8 @@ async fn wake_routing_calls() {
     let clock = Arc::new(axle::clock::TestClock::new(T0));
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
+        // The classic Home: these tests read its HTML.
+        "AXL_UI_REACT" => Some("off".into()),
         "AXL_UI_AUTH" => Some("none".into()),
         _ => None,
     })

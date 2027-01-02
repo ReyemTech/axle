@@ -519,6 +519,8 @@ React components (`ui/src/components/`; primitives in `ui/`, the named rules onc
 |---|---|---|
 | `PageHead`, `HeadActions` | `patterns/page-head.tsx`, `patterns/head-actions.tsx` | The one h1 and lede; the actions valid now, the primary plus **More actions** on a phone (State-Driven Actions, Small Screens) |
 | `DataTable` | `patterns/data-table.tsx` | A table with caption and numeric columns and its loading and empty lines; one card per row under 640px |
+| `RowList`, `HiddenRows` | `patterns/row-list.tsx` | A bordered list whose rows are wrapping lines of parts, never fixed columns (a long part adds a line); stale or rarer rows behind a labelled toggle ("Show 3 stale") |
+| `AgentRow` | `patterns/agent-row.tsx` | One agent: presence in words, `harness@host`, account, project, **Message this agent**, seen; its current task and detail phrases each on a full-width line |
 | `StatGrid` | `patterns/stat-grid.tsx` | Labelled figures (the counters), exact values written under them; two columns on a phone |
 | `BarChart` | `patterns/bar-chart.tsx` | Bars against the largest value in SVG that stretches to its container, named with its sum; the figures are on the page beside it |
 | `Composer`, `QuickReplies` | `patterns/composer.tsx` | The one inline input (Chat, later the Task page's thread): a growing multi-line box and its verb button; `Ctrl`/`⌘` + `Enter` sends, `Enter` adds a line, the draft kept per conversation in `localStorage`, **Sending…** and a locked box in flight, a failed send keeps the text and says why. Quick replies: a labelled group of small secondary buttons under the question |

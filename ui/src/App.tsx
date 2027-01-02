@@ -11,6 +11,7 @@ import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ChatPage } from "@/pages/chat/chat-page";
 import { TaskPage } from "@/pages/task/task-page";
+import { HomePage } from "@/pages/home/home-page";
 import { UsagePage } from "@/pages/usage/usage-page";
 
 // The gallery is a development page: in the dev server, the tests and a VITE_GALLERY=1 build
@@ -34,16 +35,20 @@ function Page({ path }: { path: string }) {
         <Gallery />
       </Suspense>
     );
+  if (route === "/ui") return <HomePage />;
   if (route === "/ui/usage") return <UsagePage />;
   if (route === "/ui/chat" || route.startsWith("/ui/chat/")) return <ChatPage />;
   const task = /^\/ui\/tasks\/([0-9a-fA-F-]{36})$/.exec(route);
   if (task?.[1]) return <TaskPage key={task[1]} id={task[1]} />;
   return (
     <Shell>
-      <PageHead title="Axle" meta="The React UI has two pages so far." />
+      <PageHead
+        title="Axle"
+        meta="The React UI has taken over Home, Usage, Chat and the task pages so far."
+      />
       <EmptyState
         title="This page is not in the React UI yet"
-        body="Usage, Chat and the task pages are the pages it has taken over."
+        body="Home, Usage, Chat and the task pages are the pages it has taken over."
         action={
           <a className="font-semibold text-accent-text underline" href="/ui/usage">
             Open Usage

@@ -148,6 +148,8 @@ bench_matrix!(
         let clock = Arc::new(axle::clock::TestClock::new(seeder.now));
         let config = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
+            // The classic Home: these tests read its HTML.
+            "AXL_UI_REACT" => Some("off".into()),
             "AXL_UI_AUTH" => Some("none".into()),
             _ => None,
         })
@@ -211,6 +213,8 @@ bench_matrix!(for_you, |store: Arc<dyn axle::store::Store>,
     let clock = Arc::new(axle::clock::TestClock::new(seeder.now));
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
+        // The classic Home: these tests read its HTML.
+        "AXL_UI_REACT" => Some("off".into()),
         "AXL_UI_AUTH" => Some("none".into()),
         _ => None,
     })
@@ -748,6 +752,8 @@ bench_matrix!(
         let clock = Arc::new(axle::clock::TestClock::new(seeder.now));
         let config = ServerConfig::from_lookup(|k| match k {
             "DATABASE_URL" => Some("sqlite::memory:".into()),
+            // The classic Home: these tests read its HTML.
+            "AXL_UI_REACT" => Some("off".into()),
             "AXL_UI_AUTH" => Some("none".into()),
             _ => None,
         })

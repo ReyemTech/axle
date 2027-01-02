@@ -14,6 +14,8 @@ describe("invalidationsFor", () => {
       queryKeys.board(),
       queryKeys.needs(),
       queryKeys.stats(),
+      queryKeys.agents(),
+      queryKeys.recent(),
     ]);
     expect(invalidationsFor({ type: "message.created", data: { message: "m" } })).toEqual([
       queryKeys.inbox(),

@@ -37,3 +37,9 @@ for (const theme of ["Light", "Dark"]) {
     expect(await scan(page)).toEqual([]);
   });
 }
+
+test("Home has no axe violations @axe", async ({ page }) => {
+  await open(page, "/ui/");
+  await expect(page.getByRole("status")).toHaveCount(0);
+  expect(await scan(page)).toEqual([]);
+});

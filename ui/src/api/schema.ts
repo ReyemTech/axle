@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/v1/operator/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Agents seen in the last 24 hours with their latest session */
+        get: operations["get_operator_agents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/autonomy": {
         parameters: {
             query?: never;
@@ -441,6 +458,23 @@ export interface paths {
         put?: never;
         /** Move an open task within its priority, or clear its rank */
         post: operations["post_operator_queue_rank"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/recent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Tasks finished in the last two hours */
+        get: operations["get_operator_recent"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1328,6 +1362,34 @@ export interface components {
             host: string;
             id: string;
         };
+        /** @description One agent seen in the last 24 hours, through its latest session. */
+        AgentView: {
+            /** @description The session's machine account (`AXL_ACCOUNT`); absent for the normal login. */
+            account?: string | null;
+            /** @description The task it holds (planning, claimed, blocked or in review), the newest if several. */
+            current_task?: components["schemas"]["TaskRef"] | (null);
+            harness: string;
+            host: string;
+            id: string;
+            /** @description Its last Axle tool call or hook event. */
+            last_activity_at: string;
+            last_seen_at: string;
+            /** @description The last tool its hooks reported (`Bash`). */
+            last_tool?: string | null;
+            /** @description Heard from within the presence window; otherwise stale. */
+            live: boolean;
+            project_id?: string | null;
+            session_id: string;
+            /** @description The skills it was served: "review 1a2b3c4d5e6f from acme/skills@b1c2d3e". */
+            skills: string[];
+            /** @description When a wake was last sent to the session, and for which task. */
+            woken_at?: string | null;
+            woken_task?: components["schemas"]["TaskRef"] | (null);
+        };
+        /** @description `GET /v1/operator/agents`: agents seen in the last 24 hours, most recently seen first. */
+        Agents: {
+            agents: components["schemas"]["AgentView"][];
+        };
         /**
          * @description `POST /v1/operator/tasks/{id}/auto-merge/approval`: approve one high-risk PR for
          *     auto-merge, or withdraw the approval.
@@ -1801,6 +1863,18 @@ export interface components {
             /** @description The `before` of the next (older) page; absent on the last. */
             next?: string | null;
         };
+        /** @description A task finished lately. */
+        FinishedView: {
+            done_at: string;
+            id: string;
+            /** @description Who finished it (its last holder, `harness@host`), when known. */
+            owner?: string | null;
+            /** @description Its current PR in words ("PR #312 merged") and its URL. */
+            pr?: string | null;
+            pr_url?: string | null;
+            project_id: string;
+            title: string;
+        };
         /** @description A forced wake Axle sent, or holds for its session. */
         ForceWakeAccepted: {
             /** @description The agent woken. */
@@ -2246,6 +2320,11 @@ export interface components {
             position?: number | null;
             task: components["schemas"]["TaskView"];
         };
+        /** @description `GET /v1/operator/recent`: tasks done in the last two hours, newest first (at most 8). */
+        Recent: {
+            since: string;
+            tasks: components["schemas"]["FinishedView"][];
+        };
         /** @description One link between the task and another. */
         RelatedView: {
             /** @description `relates`, `follow-up`, `duplicate` or `blocked-by`, as stored. */
@@ -2447,6 +2526,11 @@ export interface components {
             state: string;
             url: string;
         };
+        /** @description A task named by id and title. */
+        TaskRef: {
+            id: string;
+            title: string;
+        };
         TaskView: {
             acked_at?: string | null;
             ask?: string | null;
@@ -2556,6 +2640,42 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    get_operator_agents: {
+        parameters: {
+            query?: {
+                project?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agents"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_operator_autonomy: {
         parameters: {
             query?: {
@@ -3551,6 +3671,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["QueueRanked"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_recent: {
+        parameters: {
+            query?: {
+                project?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Recent"];
                 };
             };
             /** @description No live operator token */

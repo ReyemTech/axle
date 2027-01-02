@@ -59,8 +59,13 @@ describe("gallery", () => {
     expect(document.querySelectorAll("style")).toHaveLength(0);
   });
 
-  it("the root shows the placeholder page with a link to Usage", () => {
+  it("the root is Home", () => {
     render(<App path="/ui/" />);
+    expect(screen.getByRole("heading", { level: 1, name: "Home" })).toBeInTheDocument();
+  });
+
+  it("a page not in the React UI shows the placeholder", () => {
+    render(<App path="/ui/elsewhere" />);
     expect(screen.getByRole("link", { name: "Open Usage" })).toHaveAttribute("href", "/ui/usage");
   });
 });
