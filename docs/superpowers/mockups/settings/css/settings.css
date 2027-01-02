@@ -182,3 +182,26 @@
   .s-act { grid-column: 2; grid-row: 1 / span 3; }
   .s-head-top .p-page-actions { margin-left: 0; }
 }
+
+/* Round 2: groups in the nav, a section's group crumb, moved editors, the job modal. */
+.s-nav-group { margin-top: 8px; display: flex; justify-content: space-between; }
+.s-nav-group.is-current { color: var(--text); }
+.s-nav li a { padding: 3px 8px 3px 14px; }
+.s-moved { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: auto; margin-right: 6px; white-space: nowrap; }
+.s-nav .icon { margin-left: 6px; }
+.s-crumb { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+.s-section-head { align-items: center; padding-top: 0; }
+.s-add { margin-left: auto; text-transform: none; letter-spacing: 0; font-weight: 600; }
+.s-form-grid { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 8px 12px; align-items: center; }
+.s-input-wide { width: 100%; }
+.s-select-wide { width: max-content; min-width: 260px; }
+.s-textarea { height: auto; padding: 6px 8px; font: 13px/1.45 var(--font); resize: vertical; }
+.s-form-stack { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
+@media (max-width: 900px) { .s-form-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 900px) {
+  /* Narrow: the group heads wrap on one line; only the current group's sections show. */
+  .s-nav { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+  .s-nav-group { margin: 0; padding: 0; gap: 4px; }
+  .s-nav ul { display: none; }
+  .s-nav-group.is-current + ul { display: flex; flex-basis: 100%; order: 99; }
+}
