@@ -4666,6 +4666,8 @@ async fn ready_to_merge(boosted: bool) {
             // These tests read the classic pages.
             "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
+            // The classic page under test.
+            "AXL_UI_REACT" => Some("off".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_TOKEN" => Some("r0k".into()),
             "AXL_GITHUB_MERGE_TOKEN" => Some("w0k".into()),
@@ -4965,6 +4967,8 @@ async fn admission_card(hostile: bool) {
             // These tests read the classic pages.
             "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
+            // The classic page under test.
+            "AXL_UI_REACT" => Some("off".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_TOKEN" => Some("r0k".into()),
             "AXL_GITHUB_MERGE_TOKEN" => Some("w0k".into()),
