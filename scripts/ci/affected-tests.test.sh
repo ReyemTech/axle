@@ -45,9 +45,9 @@ SLOW='(binary(=server) & test(=leader_lease::postgres::two_replicas_share_the_re
 NOPG="(test(/::postgres\$/)) | (kind(test) & test(/^[^:]+::postgres::/)) | (test(/^pg_[^:]*::/)) | $SLOW"
 UNIT='kind(lib) | kind(bin)'
 # A pull request that falls back to everything, without and with the Postgres variants.
-ALL=(code=true "filter=all() - ($NOPG)" tests=all units=all pg=false 'shards=[1,2,3,4,5,6,7,8]' helm=true docker=true site=true)
-ALL_PG=(code=true "filter=all() - ($SLOW)" tests=all units=all pg=true 'shards=[1,2,3,4,5,6,7,8]' helm=true docker=true site=true)
-NONE=(code=false filter= tests= units= pg=false 'shards=[]' helm=false docker=false site=false)
+ALL=(code=true "filter=all() - ($NOPG)" tests=all units=all pg=false 'shards=[1,2,3,4,5,6,7,8]' helm=true docker=true site=true ui=true)
+ALL_PG=(code=true "filter=all() - ($SLOW)" tests=all units=all pg=true 'shards=[1,2,3,4,5,6,7,8]' helm=true docker=true site=true ui=true)
+NONE=(code=false filter= tests= units= pg=false 'shards=[]' helm=false docker=false site=false ui=false)
 
 # Docs only: nothing runs, and ci-ok still passes.
 check "markdown only" "${NONE[@]}" -- README.md CONTRIBUTING.md
@@ -61,6 +61,16 @@ check "nested markdown" "${NONE[@]}" -- deploy/README.md scripts/README.md
 check "chart readme is part of the chart" code=false 'shards=[]' helm=true docker=false -- \
   deploy/helm/axle/README.md
 check "no paths" "${NONE[@]}" --
+
+# The React UI runs its own job; no Rust unless its OpenAPI snapshot changed.
+check "react ui only" code=false 'shards=[]' docker=false site=false ui=true -- \
+  ui/src/App.tsx ui/package.json ui/package-lock.json
+check "react ui openapi snapshot" code=true ui=true \
+  "filter=($UNIT | (binary(=misc) & test(/^http_openapi_snapshot::/))) - ($NOPG)" -- ui/openapi.json
+check "design tokens run the ui job" code=false ui=true -- DESIGN.md
+check "the page csp runs the ui job" code=true ui=true -- src/ui/mod.rs
+check "operator api runs its snapshot" code=true ui=false \
+  "tests=misc server" -- src/http/operator/mod.rs
 
 # Markdown the binary embeds is code, not docs.
 check "embedded markdown in install" code=true \
@@ -106,7 +116,7 @@ check "hook" "filter=($UNIT | (binary(=client) & test(/^hook[^:]*::/))) - ($NOPG
 check "install" "filter=($UNIT | (binary(=client) & test(/^install_[^:]*::/)) | (binary(=client) & test(/^hook::/))) - ($NOPG)" -- src/install/codex.rs
 check "mcp" "filter=($UNIT | (binary(=misc) & test(/^mcp_[^:]*::/)) | (binary(=server) & test(/^mcp_[^:]*::/))) - ($NOPG)" "units=mcp_annotations mcp_catalog mcp_proxy mcp_stateless mcp_tools" 'shards=[1]' -- \
   src/mcp/tools.rs
-check "http area" "filter=($UNIT | (binary(=server) & test(/^http_[^:]*::/))) - ($NOPG)" -- src/http/ui_auth.rs
+check "http area" "filter=($UNIT | (binary(=misc) & test(/^http_[^:]*::/)) | (binary(=server) & test(/^http_[^:]*::/))) - ($NOPG)" -- src/http/ui_auth.rs
 check "embed" "tests=delivery server" "units=engine_extend server_builder" -- src/embed/builder.rs
 check "cli" "filter=($UNIT | (binary(=cli) & test(/^cli::/)) | (binary(=cli) & test(/^cli_[^:]*::/))) - ($NOPG)" -- src/cli/mod.rs
 check "served installer script" "units=install_script" -- templates/install.sh
@@ -184,7 +194,7 @@ check "unmapped first, mapped after" "${ALL[@]}" -- src/cli/mod.rs src/service/t
 
 # --all ignores stdin and runs everything, Postgres and the slow tests included.
 got=$(echo docs/x.md | bash "$script" --all | paste -sd ';' -)
-want_all='code=true;filter=all();tests=all;units=all;pg=true;shards=[1,2,3,4,5,6,7,8];helm=true;docker=true;site=true'
+want_all='code=true;filter=all();tests=all;units=all;pg=true;shards=[1,2,3,4,5,6,7,8];helm=true;docker=true;site=true;ui=true'
 if [[ $got == "$want_all" ]]; then
   echo "ok   --all"
 else
