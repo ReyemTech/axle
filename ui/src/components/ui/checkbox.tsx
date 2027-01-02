@@ -1,5 +1,4 @@
 import { Checkbox as BaseCheckbox } from "@base-ui/react/checkbox";
-import { Check } from "lucide-react";
 import type { ComponentProps } from "react";
 import { cn, type Styled } from "@/lib/utils";
 
@@ -17,7 +16,11 @@ export function Checkbox({
       {...props}
     >
       <BaseCheckbox.Indicator>
-        <Check aria-hidden className="size-3" strokeWidth={3} />
+        {/* The control's own tick, drawn in CSS: a lucide icon only ever sits beside a word. */}
+        <span
+          aria-hidden
+          className="-mt-0.5 block h-2 w-1 rotate-45 border-r-2 border-b-2 border-current"
+        />
       </BaseCheckbox.Indicator>
     </BaseCheckbox.Root>
   );

@@ -19,7 +19,26 @@ interface FrontMatter {
   typography: Record<string, Typography>;
   rounded: Record<string, string>;
   spacing: Record<string, string>;
+  elevation: Record<string, string>;
+  motion: Record<string, string>;
 }
+
+/** shadcn's role names and the Axle token each maps to (DESIGN.md, React roles). */
+const ROLES: Record<string, string> = {
+  background: "ground",
+  foreground: "ink",
+  popover: "overlay",
+  "popover-foreground": "ink",
+  primary: "ink",
+  "primary-foreground": "ground",
+  secondary: "card",
+  "muted-foreground": "muted",
+  accent: "surface-2",
+  destructive: "danger",
+  border: "card-border",
+  input: "rule-strong",
+  ring: "focus",
+};
 
 const design = parse(read("../../../DESIGN.md").split(/^---$/m)[1] ?? "") as FrontMatter;
 const css = read("./tokens.css");
@@ -45,8 +64,16 @@ describe("tokens.css matches DESIGN.md", () => {
     }
   });
 
+  it("maps shadcn's role names onto the tokens", () => {
+    for (const [role, token] of Object.entries(ROLES)) {
+      expect(vars.get(`--color-${role}`), role).toBe(`var(--${token})`);
+    }
+  });
+
   it("defines no colour DESIGN.md lacks", () => {
-    const known = new Set(Object.keys(design.colors).map((n) => `--color-${n}`));
+    const known = new Set(
+      [...Object.keys(design.colors), ...Object.keys(ROLES)].map((n) => `--color-${n}`)
+    );
     const extra = [...vars.keys()].filter(
       (k) =>
         k.startsWith("--color-") && !known.has(k) && !/^--color-(\*|transparent|current)$/.test(k)
@@ -73,6 +100,27 @@ describe("tokens.css matches DESIGN.md", () => {
       expect(vars.get(`--radius-${name}`)).toBe(v);
     for (const [name, v] of Object.entries(design.spacing))
       expect(vars.get(`--spacing-${name}`)).toBe(v);
+  });
+
+  it("has the overlay elevation, dark on both dark themes", () => {
+    expect(vars.get("--elevation-overlay")).toBe(design.elevation.overlay);
+    expect(vars.get("--elevation-overlay-dark")).toBe(design.elevation["overlay-dark"]);
+    const dark = css.match(/--overlay-shadow: var\(--elevation-overlay-dark\);/g) ?? [];
+    expect(dark).toHaveLength(2);
+    expect(css).toMatch(
+      /:root\[data-theme="dark"\] \{[^}]*--overlay-shadow: var\(--elevation-overlay-dark\)/
+    );
+    expect(css).toMatch(
+      /prefers-color-scheme: dark\)[^@]*--overlay-shadow: var\(--elevation-overlay-dark\)/
+    );
+  });
+
+  it("has the two motion tokens, still under reduced motion", () => {
+    expect(css).toContain(`--motion-fast: ${design.motion.fast ?? ""};`);
+    expect(css).toContain(`--motion-state: ${design.motion.state ?? ""};`);
+    expect(css).toMatch(
+      /prefers-reduced-motion: reduce\)\s*\{\s*:root\s*\{\s*--motion-fast: 0ms;\s*--motion-state: 0ms;/
+    );
   });
 
   it("turns off Tailwind's shadows", () => {

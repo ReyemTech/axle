@@ -4,3 +4,5 @@ node_modules
 package-lock.json
 openapi.json
 src/api/schema.ts
+# Copied from DESIGN.md byte for byte (tokens.test.ts); Prettier would rewrite 0.10 as 0.1.
+src/styles/tokens.css

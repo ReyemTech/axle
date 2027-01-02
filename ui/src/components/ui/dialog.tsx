@@ -1,6 +1,7 @@
 import { Dialog as BaseDialog } from "@base-ui/react/dialog";
 import type { ReactElement, ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { Button } from "./button";
 import { backdropClass, popupClass } from "./surface";
 
 export interface DialogProps {
@@ -41,7 +42,11 @@ export function Dialog({
               : "top-0 right-0 h-full w-[min(28rem,100vw)] rounded-none border-y-0 border-r-0"
           )}
         >
-          <BaseDialog.Title className="font-display text-headline">{title}</BaseDialog.Title>
+          <div className="flex items-start justify-between gap-md">
+            <BaseDialog.Title className="font-display text-headline">{title}</BaseDialog.Title>
+            {/* A labelled Close, never a bare X (DESIGN.md, Iconography). */}
+            <BaseDialog.Close render={<Button size="sm">Close</Button>} />
+          </div>
           {description ? (
             <BaseDialog.Description className="text-body text-muted">
               {description}
