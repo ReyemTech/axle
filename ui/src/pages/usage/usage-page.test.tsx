@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
-import { json, renderApp, shellData } from "@/test/render";
+import { json, oneProject, renderApp, shellData } from "@/test/render";
 import { UsagePage } from "./usage-page";
 
 const row = (key: string | null, cost: number, extra: object = {}) => ({
@@ -29,13 +29,7 @@ function serve(failing = false, unpriced = 0) {
     const shell = shellData(path);
     if (shell) return Promise.resolve(shell);
     if (failing) return Promise.resolve({ error: { error: "boom" }, response: json({}, 404) });
-    if (path === "/v1/operator/projects")
-      return Promise.resolve({
-        data: {
-          projects: [{ id: "p1", key: "github.com/acme/api", display_name: "api", hidden: false }],
-        },
-        response: json({}),
-      });
+    if (path === "/v1/operator/projects") return Promise.resolve(oneProject);
     const rows =
       query?.group === "day"
         ? [

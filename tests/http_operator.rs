@@ -918,6 +918,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/tasks/{id}/checks", "teammate"),
     ("get", "/v1/operator/tasks/{id}/dispatch-targets", "device"),
     ("get", "/v1/operator/tasks/{id}/merge", "teammate"),
+    ("get", "/v1/operator/backlog", "teammate"),
     ("get", "/v1/operator/backlog/bulk", "teammate"),
     ("get", "/v1/operator/board", "teammate"),
     ("get", "/v1/operator/queue", "teammate"),
@@ -951,6 +952,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/backlog/bulk", "device"),
     ("post", "/v1/operator/tasks/{id}/plan-this", "device"),
     ("post", "/v1/operator/tasks/{id}/backlog", "device"),
+    ("post", "/v1/operator/tasks/{id}/rank", "device"),
     ("post", "/v1/operator/tasks/{id}/priority", "device"),
     ("post", "/v1/operator/tasks/{id}/cancel", "device"),
     ("post", "/v1/operator/tasks/{id}/ack", "device"),
@@ -2778,6 +2780,104 @@ fn csv(ids: &[TaskId]) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
+
+stream_matrix!(
+    backlog_reads_the_classic_rows_and_ranks_them,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await;
+        let device = app.paired("pixel").await;
+        let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+        let a = app.parked(&infra, "first a", None, false).await;
+        let e = app.parked(&infra, "epic e", None, false).await;
+        let e1 = app.parked(&infra, "child e1", Some(e), false).await;
+        let b = app.approved_in_backlog(&infra, "approved b").await;
+        app.open_task(&infra, "open c").await;
+
+        let read = || async {
+            let (status, body) = app
+                .call("GET", "/v1/operator/backlog", Some(&viewer), None)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        };
+        let body = read().await;
+        let sections = body["sections"].as_array().unwrap();
+        assert_eq!(sections.len(), 1, "{body}");
+        let rows = sections[0]["rows"].as_array().unwrap();
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|r| r["task"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [a.to_string(), e.to_string(), b.to_string()],
+            "oldest first"
+        );
+        assert_eq!(rows[0]["plan"], "No plan");
+        assert_eq!(rows[0]["created_by"], "you");
+        assert_eq!(rows[0]["starts"], 1);
+        assert_eq!(rows[0]["can_plan"], true);
+        assert!(rows[0]["up"].is_null());
+        assert_eq!(rows[0]["down"]["after"], e.to_string());
+        assert_eq!(rows[1]["starts"], 2, "an epic starts its subtask too");
+        assert_eq!(rows[1]["epic"], json!({"started": 0, "total": 1}));
+        assert_eq!(rows[1]["children"][0]["task"]["id"], e1.to_string());
+        assert_eq!(rows[2]["plan"], "Plan approved");
+        assert_eq!(rows[2]["can_plan"], false);
+
+        // A teammate only reads; the device moves the last row to the top.
+        let top = json!({"before": a.to_string()});
+        let path = format!("/v1/operator/tasks/{b}/rank");
+        let (status, body) = app
+            .call("POST", &path, Some(&viewer), Some(top.clone()))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = app.call("POST", &path, Some(&device), Some(top)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = read().await;
+        let rows = body["sections"][0]["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["task"]["id"], b.to_string());
+        assert_eq!(rows[0]["ranked"], true);
+
+        let clear = json!({"clear": true});
+        let (status, body) = app.call("POST", &path, Some(&device), Some(clear)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let body = read().await;
+        assert_eq!(body["sections"][0]["rows"][2]["task"]["id"], b.to_string());
+
+        let (status, body) = app
+            .call(
+                "GET",
+                "/v1/operator/backlog?project=no-such-project",
+                Some(&viewer),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let open = app.open_task(&infra, "open d").await;
+        let (status, body) = app
+            .call(
+                "POST",
+                &format!("/v1/operator/tasks/{open}/rank"),
+                Some(&device),
+                Some(json!({"clear": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "not_in_backlog");
+        let unknown = format!("/v1/operator/tasks/{}/rank", TaskId::new());
+        let (status, body) = app
+            .call(
+                "POST",
+                &unknown,
+                Some(&device),
+                Some(json!({"clear": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+);
 
 stream_matrix!(
     bulk_preview_is_a_teammates_read,

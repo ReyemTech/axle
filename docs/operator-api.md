@@ -72,6 +72,7 @@ RFC 3339.
 | `GET /v1/operator/tasks/{id}/checks` | `teammate` | | `Checks`: the newest `axl check` run and its rules; `state` is `current`, `stale` (of another head), `none` (a push, no check), `unpushed` or `absent` |
 | `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
 | `GET /v1/operator/tasks/{id}/merge` | `teammate` | | `MergeStatusView`: whether the stack holding the task's PR is ready to merge, and a run's progress |
+| `GET /v1/operator/backlog` | `teammate` | query `project` (id or key; absent: every project) | `Backlog`: the [Backlog page's](web-ui.md#backlog) rows, a section per project (see [The backlog](#the-backlog)) |
 | `GET /v1/operator/backlog/bulk` | `teammate` | query `action` (`start` or `plan`), `ids` (comma-separated, at most 50) | `BulkPreview`: what the action would do to each task; changes nothing |
 | `GET /v1/operator/board` | `teammate` | query `project` (id or key), `priority` | `Board`: every column with all its cards; see [Board and Queue](#board-and-queue) |
 | `GET /v1/operator/queue` | `teammate` | query `project` (id or key) | `Queue`: open tasks by priority, in pick order |
@@ -106,6 +107,7 @@ RFC 3339.
 | `POST /v1/operator/backlog/bulk` | `device` | `BulkRequest` (`request_id`, `action`, `ids`) | `BulkResult`: each task's outcome and the counts |
 | `POST /v1/operator/tasks/{id}/plan-this` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/backlog` | `device` | none | `TaskView` |
+| `POST /v1/operator/tasks/{id}/rank` | `device` | `SetRank` (`after`, `before`, `clear`, `project`) | `TaskView`: a backlog task moved among its siblings, or its rank cleared; 409 `rank_changed` when the list moved meanwhile, `not_in_backlog` for any other task |
 | `POST /v1/operator/tasks/{id}/priority` | `device` | `SetPriority` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/cancel` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/ack` | `device` | none | `TaskView` |
@@ -347,6 +349,23 @@ when retrying, and the same `MergeAccepted` comes back, even after a cancel. Axl
 run's high-risk PRs for auto-merge (on) to take them, as **Approve merge** on the task page.
 `POST …/merge/cancel` withdraws the run; a request GitHub already accepted is still followed.
 History records each merge as `merged_from_ui` (or `queued_from_ui`), by you via the device.
+
+## The backlog
+
+`GET /v1/operator/backlog` answers what the Backlog page shows, every row (no page size).
+Each `BacklogSection` (a project, by name) has `active` (started epics with subtasks still
+parked, and tasks being planned from the backlog) and `rows` (the parked top-level items in
+backlog order: ranked first, then oldest first). A `BacklogRow` holds the `task`, its `plan`
+in words, `blockers` (each with `in_backlog`), `docs`, `created_by` (`you` or
+`harness@host`), `epic` (`started` of `total` subtasks), `parked_by_axle`, what the actions
+would do (`can_plan`; `starts`, the tasks Start moves, 0 when it does not apply; `gated`,
+those waiting on a blocker still parked), `rankable`, `ranked`, the `up` and `down` places
+for `POST …/rank` (absent at an end) and an epic's `children`, the parked ones first.
+
+`POST /v1/operator/tasks/{id}/rank` is Move up, Move down and Clear rank: send `up` or
+`down`'s `after` and `before` (and the page's `project` for a backlog task, so it moves in
+that section), or `{"clear": true}`. It takes backlog tasks only (409 `not_in_backlog`);
+an open task ranks through `POST /v1/operator/queue/rank`.
 
 ## Several backlog tasks at once
 

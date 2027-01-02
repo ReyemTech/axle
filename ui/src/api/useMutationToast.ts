@@ -4,8 +4,8 @@ import { ApiError } from "./client";
 
 export interface MutationToast<In, Out> {
   run: (input: In) => Promise<Out>;
-  /** The success toast's words ("Task started"). */
-  success: string;
+  /** The success toast's words ("Task started"), or words from the answer ("3 started"). */
+  success: string | ((out: Out) => string);
   /** The error toast's title ("Could not start the task"). */
   failure: string;
   /** Queries to re-read once it settled, either way. */
@@ -30,10 +30,10 @@ export function useMutationToast<In, Out>({
     Promise.all(invalidates.map((queryKey) => client.invalidateQueries({ queryKey })));
   return useMutation({
     mutationFn: run,
-    onSuccess: (_out, input) =>
+    onSuccess: (out, input) =>
       toast(
         "success",
-        success,
+        typeof success === "string" ? success : success(out),
         undefined,
         undo
           ? {

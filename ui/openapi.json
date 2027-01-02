@@ -119,6 +119,212 @@
         ],
         "type": "object"
       },
+      "Backlog": {
+        "description": "The backlog: a section per project, in the order of the projects' names.",
+        "properties": {
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/BacklogSection"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sections"
+        ],
+        "type": "object"
+      },
+      "BacklogBlocker": {
+        "description": "A blocker of a backlog row.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "in_backlog": {
+            "description": "The blocker is itself still in the backlog.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "in_backlog"
+        ],
+        "type": "object"
+      },
+      "BacklogEpic": {
+        "description": "An epic's progress: how many of its subtasks left the backlog.",
+        "properties": {
+          "started": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "started",
+          "total"
+        ],
+        "type": "object"
+      },
+      "BacklogRow": {
+        "description": "One row of the backlog, as the classic page shows it.",
+        "properties": {
+          "blockers": {
+            "items": {
+              "$ref": "#/components/schemas/BacklogBlocker"
+            },
+            "type": "array"
+          },
+          "can_plan": {
+            "description": "Plan this applies (in the backlog, no approved plan).",
+            "type": "boolean"
+          },
+          "children": {
+            "description": "An epic's subtasks, the parked ones first in backlog order.",
+            "items": {
+              "$ref": "#/components/schemas/BacklogRow"
+            },
+            "type": "array"
+          },
+          "created_by": {
+            "description": "Who created it: `you` or `harness@host`.",
+            "type": "string"
+          },
+          "docs": {
+            "description": "The doc names it links.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "down": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RankMove"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "Move down's place; absent at the bottom."
+          },
+          "epic": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BacklogEpic"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "For a task with subtasks."
+          },
+          "gated": {
+            "description": "Of those, how many wait on a blocker still in the backlog.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "parked_by_axle": {
+            "description": "Axle parked it here: agents kept releasing it with no work.",
+            "type": "boolean"
+          },
+          "plan": {
+            "description": "The plan in words (\"No plan\", \"Plan approved\", \"Plan waiting for you\", …).",
+            "type": "string"
+          },
+          "plan_only": {
+            "description": "Sent to be planned only (a plan-first request from the backlog).",
+            "type": "boolean"
+          },
+          "rankable": {
+            "description": "In the backlog: it may be ranked, started or planned (and selected for bulk).",
+            "type": "boolean"
+          },
+          "ranked": {
+            "description": "It has a rank the owner set (Clear rank applies).",
+            "type": "boolean"
+          },
+          "starts": {
+            "description": "How many tasks Start moves (0: Start does not apply).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskView"
+          },
+          "up": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RankMove"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "Move up's place; absent at the top."
+          }
+        },
+        "required": [
+          "task",
+          "plan",
+          "plan_only",
+          "blockers",
+          "docs",
+          "created_by",
+          "parked_by_axle",
+          "can_plan",
+          "starts",
+          "gated",
+          "rankable",
+          "ranked",
+          "children"
+        ],
+        "type": "object"
+      },
+      "BacklogSection": {
+        "description": "One project's backlog.",
+        "properties": {
+          "active": {
+            "description": "Started epics with subtasks still parked, and tasks being planned from the backlog.",
+            "items": {
+              "$ref": "#/components/schemas/BacklogRow"
+            },
+            "type": "array"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "rows": {
+            "description": "The parked top-level items, in backlog order (ranked first, then oldest first).",
+            "items": {
+              "$ref": "#/components/schemas/BacklogRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "project_id",
+          "active",
+          "rows"
+        ],
+        "type": "object"
+      },
       "BlockView": {
         "description": "A blocked task's block (`TaskView::block`).",
         "properties": {
@@ -2353,6 +2559,20 @@
         ],
         "type": "object"
       },
+      "RankMove": {
+        "description": "Where Move up or Move down puts a row: between these two tasks (`None`: an end).",
+        "properties": {
+          "after": {
+            "nullable": true,
+            "type": "string"
+          },
+          "before": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "RelatedView": {
         "description": "One link between the task and another.",
         "properties": {
@@ -2524,6 +2744,35 @@
         "required": [
           "priority"
         ],
+        "type": "object"
+      },
+      "SetRank": {
+        "description": "`POST /v1/operator/tasks/{id}/rank`: Move up, Move down or Clear rank.",
+        "properties": {
+          "after": {
+            "default": null,
+            "description": "Put it after this task (`None`: at the top).",
+            "nullable": true,
+            "type": "string"
+          },
+          "before": {
+            "default": null,
+            "description": "Put it before this task (`None`: at the end).",
+            "nullable": true,
+            "type": "string"
+          },
+          "clear": {
+            "default": false,
+            "description": "Clear its rank instead (it falls back to oldest-first order).",
+            "type": "boolean"
+          },
+          "project": {
+            "default": null,
+            "description": "A backlog task: the project whose section it is ranked in (the page's filter);\nabsent: its top-level task's home project.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
         "type": "object"
       },
       "SettingReset": {
@@ -3187,6 +3436,51 @@
           }
         ],
         "summary": "Each project's autonomy",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/backlog": {
+      "get": {
+        "operationId": "get_operator_backlog",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project id or key; absent: every project, a section each.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Backlog"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The backlog in sections, rows and subtasks, in backlog order",
         "x-axl-min-role": "teammate"
       }
     },
@@ -6238,6 +6532,56 @@
           }
         ],
         "summary": "Add a participating project",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/rank": {
+      "post": {
+        "operationId": "post_operator_tasks__id__rank",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetRank"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Move a backlog task among its siblings, or clear its rank",
         "x-axl-min-role": "device"
       }
     },

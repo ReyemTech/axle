@@ -4,6 +4,7 @@ import { useScope } from "@/app/scope";
 import type { OptionGroup } from "@/components/ui/combobox";
 import { CommandDialog } from "@/components/ui/command";
 import type { Option } from "@/components/ui/select";
+import { shortId } from "@/lib/format";
 import { matchesQuery } from "@/lib/project";
 import { NAV } from "./nav";
 import { ALL_PROJECTS, scopeOptions, type ScopeProject } from "./scope-picker";
@@ -14,10 +15,7 @@ export interface PaletteTask {
   status: string;
 }
 
-/** A task's short id (`axl-` and the last 8 hex digits), as agents and the classic UI name it. */
-export function shortId(id: string): string {
-  return `axl-${id.replace(/-/g, "").slice(-8).toLowerCase()}`;
-}
+export { shortId };
 
 const SHORT_ID = /^(?:axl-)?([0-9a-f]{8})$/i;
 

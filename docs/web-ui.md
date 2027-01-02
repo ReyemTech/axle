@@ -512,6 +512,30 @@ An approved [reprioritize plan](#a-projects-page) reorders the parked items too:
 names first, in its order, then the rest in their order. Priority still does not order the
 backlog; a priority the plan gives a parked task is set all the same.
 
+**The React Backlog** (served at `/ui/backlog` with the [React UI](#react-ui) on; the above is
+the classic page, `?classic=1`). The same rows in two dense tables: **Started or being
+planned**, then **Parked** with its order (`3`, and `3.1` for an epic's first subtask, listed
+under it), the task with its short id and facts in words, its plan, priority, project (with
+All projects) and who created it when. **#**, **Task**, **Priority** and **Created** sort on a
+click (again reverses); **Filter** narrows the rows by title, id or fact. Every row has the
+whole backlog (no **Show all**), and the page re-reads as tasks change.
+
+Tick rows to act on them; the actions are in the page head, only those the selection allows:
+
+- **One task:** **Start** (a confirm naming how many tasks it moves when it starts subtasks
+  too, "Start 3 tasks…"), **Plan this** when no plan is approved, **Move up**, **Move down**,
+  **Clear rank** when it has one, and **Open the task**.
+- **Several:** **Start N tasks…** and **Request N plans…** open a confirm listing what each
+  will do and what is skipped and why, from the same preview as the classic review page;
+  confirming runs it and one notice gives the count ("3 started, 1 skipped"). **Clear
+  selection** unticks all. **Select all shown** (the header's box) ticks the filtered rows.
+- Nothing ticked: **Refresh** and **Open the classic page**.
+
+A change someone made meanwhile answers "it changed meanwhile" and the list re-reads. On a
+phone each row is a card; **Select** (or a long press on a card) shows their checkboxes, and
+while any is ticked a bar at the bottom says "2 selected" with the same actions. Drag to
+reorder stays on the classic page.
+
 **Cancel task** and **Move to backlog** are on the [task page](#task-page): Move to backlog
 takes an open task nobody holds, or one being planned from the backlog. A backlog task's page
 shows the status **backlog**, its approved plan as "Approved plan · kept for when you start
@@ -653,8 +677,9 @@ change in both themes. It is off by default.
 
 The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
 binary embeds its bundle; a page it has taken over serves the React page, the rest stay
-classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`) and the **task page**
-(`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)).
+classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`), the
+**[Backlog](#backlog)** (`/ui/backlog`) and the **task page** (`/ui/tasks/{id}`, see
+[The React task page](#the-react-task-page)).
 
 - **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
   migrated URL's classic page again; `?classic=1` does it for one request (each React

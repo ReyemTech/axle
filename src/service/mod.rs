@@ -3,6 +3,7 @@
 pub(crate) mod announce;
 pub mod auth;
 pub mod autonomy;
+pub mod backlog;
 pub mod board;
 pub mod capacity;
 pub mod chat;

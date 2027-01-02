@@ -128,3 +128,8 @@ export function left(at: string, now: number = Date.now()): string {
   if (Number.isNaN(t)) return at;
   return t <= now ? "expired" : `${span(t - now)} left`;
 }
+
+/** A task's short id (`axl-` and the last 8 hex digits), as agents and the classic UI name it. */
+export function shortId(id: string): string {
+  return `axl-${id.replace(/-/g, "").slice(-8).toLowerCase()}`;
+}

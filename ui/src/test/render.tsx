@@ -41,3 +41,11 @@ export function shellData(path: string): { data: unknown; response: Response } |
   };
   return path in data ? { data: data[path], response: json({}) } : undefined;
 }
+
+/** `GET projects` with one project, `acme › api`. */
+export const oneProject = {
+  data: {
+    projects: [{ id: "p1", key: "github.com/acme/api", display_name: "api", hidden: false }],
+  },
+  response: json({}),
+};

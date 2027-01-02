@@ -1416,6 +1416,146 @@ impl From<&crate::service::delivery::owner_merge::MergeStatus> for MergeStatusVi
     }
 }
 
+// ---------------------------------------------------------------- backlog
+
+/// `GET /v1/operator/backlog`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct BacklogQuery {
+    /// A project id or key; absent: every project, a section each.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
+/// A blocker of a backlog row.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BacklogBlocker {
+    pub id: String,
+    /// The blocker is itself still in the backlog.
+    pub in_backlog: bool,
+}
+
+/// An epic's progress: how many of its subtasks left the backlog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BacklogEpic {
+    pub started: usize,
+    pub total: usize,
+}
+
+/// Where Move up or Move down puts a row: between these two tasks (`None`: an end).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RankMove {
+    pub after: Option<String>,
+    pub before: Option<String>,
+}
+
+/// One row of the backlog, as the classic page shows it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BacklogRow {
+    pub task: TaskView,
+    /// The plan in words ("No plan", "Plan approved", "Plan waiting for you", …).
+    pub plan: String,
+    /// Sent to be planned only (a plan-first request from the backlog).
+    pub plan_only: bool,
+    pub blockers: Vec<BacklogBlocker>,
+    /// The doc names it links.
+    pub docs: Vec<String>,
+    /// Who created it: `you` or `harness@host`.
+    pub created_by: String,
+    /// For a task with subtasks.
+    pub epic: Option<BacklogEpic>,
+    /// Axle parked it here: agents kept releasing it with no work.
+    pub parked_by_axle: bool,
+    /// Plan this applies (in the backlog, no approved plan).
+    pub can_plan: bool,
+    /// How many tasks Start moves (0: Start does not apply).
+    pub starts: usize,
+    /// Of those, how many wait on a blocker still in the backlog.
+    pub gated: usize,
+    /// In the backlog: it may be ranked, started or planned (and selected for bulk).
+    pub rankable: bool,
+    /// It has a rank the owner set (Clear rank applies).
+    pub ranked: bool,
+    /// Move up's place; absent at the top.
+    pub up: Option<RankMove>,
+    /// Move down's place; absent at the bottom.
+    pub down: Option<RankMove>,
+    /// An epic's subtasks, the parked ones first in backlog order.
+    pub children: Vec<BacklogRow>,
+}
+
+impl From<crate::service::backlog::Row> for BacklogRow {
+    fn from(r: crate::service::backlog::Row) -> Self {
+        let id = |v: Option<crate::domain::TaskId>| v.map(|i| i.to_string());
+        let place = |p: Option<(Option<crate::domain::TaskId>, Option<crate::domain::TaskId>)>| {
+            p.map(|(a, b)| RankMove {
+                after: id(a),
+                before: id(b),
+            })
+        };
+        Self {
+            task: TaskView::from(&r.task),
+            plan: r.plan.clone(),
+            plan_only: r.task.plan_only,
+            blockers: r
+                .blockers
+                .iter()
+                .map(|(b, parked)| BacklogBlocker {
+                    id: b.to_string(),
+                    in_backlog: *parked,
+                })
+                .collect(),
+            docs: r.task.docs.clone(),
+            created_by: r.by.clone(),
+            epic: r
+                .epic
+                .map(|(started, total)| BacklogEpic { started, total }),
+            parked_by_axle: r.parked_by_axle,
+            can_plan: r.can_plan,
+            starts: r.starts,
+            gated: r.gated,
+            rankable: r.rankable,
+            ranked: r.ranked(),
+            up: place(r.up),
+            down: place(r.down),
+            children: r.children.into_iter().map(Self::from).collect(),
+        }
+    }
+}
+
+/// One project's backlog.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BacklogSection {
+    pub project_id: String,
+    /// Started epics with subtasks still parked, and tasks being planned from the backlog.
+    pub active: Vec<BacklogRow>,
+    /// The parked top-level items, in backlog order (ranked first, then oldest first).
+    pub rows: Vec<BacklogRow>,
+}
+
+/// The backlog: a section per project, in the order of the projects' names.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Backlog {
+    pub sections: Vec<BacklogSection>,
+}
+
+/// `POST /v1/operator/tasks/{id}/rank`: Move up, Move down or Clear rank.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SetRank {
+    /// Put it after this task (`None`: at the top).
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Put it before this task (`None`: at the end).
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Clear its rank instead (it falls back to oldest-first order).
+    #[serde(default)]
+    pub clear: bool,
+    /// A backlog task: the project whose section it is ranked in (the page's filter);
+    /// absent: its top-level task's home project.
+    #[serde(default)]
+    pub project: Option<String>,
+}
+
 // ---------------------------------------------------------------- backlog, several at once
 
 /// `GET /v1/operator/backlog/bulk`: what Start or Plan this would do to each task.

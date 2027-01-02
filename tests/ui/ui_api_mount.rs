@@ -270,6 +270,20 @@ async fn ui_api_mount_kill_switch_serves_the_classic_page() {
 }
 
 #[tokio::test]
+async fn ui_api_mount_serves_the_react_backlog() {
+    let app = react_app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(r#"<div id="root">"#));
+    assert!(page.body.contains("<title>Backlog"), "{}", page.body);
+    let classic = app.get("/ui/backlog?classic=1", Some(&cookie)).await;
+    assert_eq!(classic.status, StatusCode::OK);
+    assert!(!classic.body.contains(r#"<div id="root">"#));
+    assert!(classic.text().contains("Work parked until you press Start"));
+}
+
+#[tokio::test]
 async fn ui_api_mount_shell_names_the_remembered_scope() {
     let app = react_app().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
