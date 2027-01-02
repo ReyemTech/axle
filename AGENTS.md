@@ -22,6 +22,8 @@ cargo check -p axl --all-targets                                # the thin axl (
 cargo test -p axl                                               # its tests (forwarding to axl-server)
 cargo test                                                      # fallback without nextest; SQLite backend only
 AXL_TEST_PG_URL=postgres://postgres:x@localhost:5432/postgres cargo test --features pg-tests   # fallback, full
+just ui-check         # the React UI (ui/): format, lint, types, vitest, duplication, build
+just ui-e2e           # its Playwright specs (@csp, @axe, @popups) against a real axl serve
 bash tests/helm.sh     # Helm chart: lint, render and assert every mode (needs helm)
 bash tests/smoke.sh    # Docker image end to end (needs docker; AXL_SMOKE_IMAGE reuses an image)
 AXL_BENCH_SCALE=1 cargo test --test misc bench_stats:: -- --ignored --nocapture   # stats read timings (default scale 0.1)

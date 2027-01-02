@@ -337,6 +337,8 @@ Every row's More actions also holds Copy task id and, below the divider, Cancel 
 
 Spacing rhythm is 4, 8, 12, 16, 24. Card stacks use 8px gaps; sections separate by 24px. Density is a requirement: a change may not fit fewer items per screen or add clicks to an intervention.
 
+**The Small Screens Rule** (React pages; 360 to 430px phones are a supported size). A page is one column. Its PageHead actions collapse to the primary action plus **More actions** (`HeadActions`) under 640px of its container. Every Dialog and Sheet becomes a bottom sheet below 640px of viewport: full width from the bottom edge, at most 85% of the screen tall, scrolling inside, with its labelled **Close**. A touch pointer (`@media (pointer: coarse)`) gets 44px targets, whatever the density; a mouse keeps the dense sizes, so desktop density does not change. Nothing is hover-only: a Tooltip also opens on a tap and on focus, and exact figures are written on the page, not in a `title`. A `DataTable` under 640px of container reflows into one card per row (the first column as its title, the rest as label and value); charts stretch to their container. Container queries, not the viewport, decide the table and the head actions, so the gallery can show both at 390px beside the desktop ones.
+
 ## Elevation & Depth
 
 Flat pages. Depth on the page is tonal: ground, then the band (a darker or lighter wash for a column), then the card sitting on it with a 1px border. Layers that float over other content (the board Key popover, picker and combobox lists, menus, tooltips, dialogs, toasts, the command palette) use the Overlay surface, a 1px Rule Strong border and the one `overlay` elevation (light: `0 6px 20px rgb(16 36 59 / 0.14), 0 1px 3px rgb(16 36 59 / 0.10)`; dark: `0 6px 20px rgb(0 0 0 / 0.40)` on the lighter Overlay tone). State changes show as border or background shifts (card hover darkens the border; a blocked card turns soft red), not lift.
@@ -505,6 +507,17 @@ state.
 | `ConfirmDialog` | `src/ui/components/dialog.rs` | A native `<dialog>` naming the act and its consequence before a destructive POST |
 | `Composer` | `src/ui/components/composer.rs` | A reply or post box with quick replies and importance |
 | Settings list editor | `templates/_setting_row.html` (`lines` fields), `static/settings.js` | A list-valued setting edited one entry per line, checked per line; see Settings list editor |
+
+React components (`ui/src/components/`; primitives in `ui/`, the named rules once each in `patterns/`, shown in every state at `/ui/dev/gallery`):
+
+| Component | Where | Use for |
+|---|---|---|
+| `PageHead`, `HeadActions` | `patterns/page-head.tsx`, `patterns/head-actions.tsx` | The one h1 and lede; the actions valid now, the primary plus **More actions** on a phone (State-Driven Actions, Small Screens) |
+| `DataTable` | `patterns/data-table.tsx` | A table with caption and numeric columns and its loading and empty lines; one card per row under 640px |
+| `StatGrid` | `patterns/stat-grid.tsx` | Labelled figures (the counters), exact values written under them; two columns on a phone |
+| `BarChart` | `patterns/bar-chart.tsx` | Bars against the largest value in SVG that stretches to its container, named with its sum; the figures are on the page beside it |
+| `SelectField` | `patterns/select-field.tsx` | A labelled choice of a few fixed options (a page's filter) |
+| `Dialog`, `Sheet`, `Tooltip`, `Button` | `ui/dialog.tsx`, `ui/tooltip.tsx`, `ui/button.tsx` | Modals that are bottom sheets on a phone; tooltips on hover, focus and tap; 44px on a touch pointer |
 
 Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is a
 `.callout` (Warn Soft fill) and carries its glyph and words.
