@@ -3628,3 +3628,111 @@ stream_matrix!(
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
     }
 );
+
+fn spec(then: &str) -> axle::service::specs::Spec {
+    axle::service::specs::Spec {
+        name: "keys-rotate".into(),
+        given: "an old key".into(),
+        when: "the job runs".into(),
+        then: then.into(),
+        run: "true".into(),
+    }
+}
+
+// A spec change the holder proposes is on the task and its Needs you card, with both sets
+// of specs; approving the proposal read replaces the approved specs.
+stream_matrix!(
+    a_pending_spec_change_is_read_then_approved,
+    untuned,
+    |app: App| async move {
+        let agent = app.agent(INFRA, "mac").await;
+        let device = app.paired("pixel").await;
+        let id = app
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: agent.agent.project_id.unwrap(),
+                    title: "Rotate the keys".into(),
+                    requires_plan: Some(true),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        app.state.tasks.claim(&agent, id).await.unwrap();
+        let (_, plan) = app
+            .state
+            .tasks
+            .propose_plan_on(
+                &agent,
+                id,
+                "1. rotate".into(),
+                None,
+                None,
+                vec![spec("a new key")],
+            )
+            .await
+            .unwrap();
+        let task = format!("/v1/operator/tasks/{id}");
+        let (status, body) = app
+            .call(
+                "POST",
+                &format!("{task}/plan/approve"),
+                Some(&device),
+                Some(json!({"plan": plan.id.to_string()})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, detail) = app.call("GET", &task, Some(&device), None).await;
+        assert_eq!(detail["pending_spec_change"], Value::Null, "{detail}");
+
+        app.state
+            .tasks
+            .propose_spec_change(
+                &agent,
+                id,
+                "the key lives in the vault".into(),
+                vec![spec("a vault key")],
+            )
+            .await
+            .unwrap();
+        let (status, detail) = app.call("GET", &task, Some(&device), None).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let change = &detail["pending_spec_change"];
+        assert_eq!(change["reason"], "the key lives in the vault", "{change}");
+        assert_eq!(change["proposer_agent_id"], agent.agent.id.to_string());
+        assert_eq!(change["proposed"][0]["then"], "a vault key");
+        assert_eq!(change["current"][0]["then"], "a new key");
+        let proposal = change["proposal"].as_str().unwrap().to_string();
+        let (_, needs) = app
+            .call("GET", "/v1/operator/needs", Some(&device), None)
+            .await;
+        let card = needs["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["need"] == "spec-change")
+            .unwrap_or_else(|| panic!("a spec-change card: {needs}"));
+        assert_eq!(card["pending_spec_change"]["proposal"], proposal.as_str());
+
+        let (status, body) = app
+            .call(
+                "POST",
+                &format!("{task}/spec-change/approve"),
+                Some(&device),
+                Some(json!({"proposal": proposal})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, detail) = app.call("GET", &task, Some(&device), None).await;
+        assert_eq!(detail["pending_spec_change"], Value::Null, "{detail}");
+        let events = app.state.store.task_events(id).await.unwrap();
+        let approved = axle::service::specs::approved(&events)
+            .map(axle::service::specs::of)
+            .unwrap();
+        assert_eq!(approved[0].then, "a vault key");
+    }
+);

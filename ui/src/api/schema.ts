@@ -1744,6 +1744,8 @@ export interface components {
             need: string;
             /** @description Choice labels for `ask`. */
             options: string[];
+            /** @description For `spec-change` cards: the change to decide. */
+            pending_spec_change?: components["schemas"]["PendingSpecChangeView"] | (null);
             /** @description For plan cards: the plan to name in `plan/approve`. */
             plan_id?: string | null;
             preview?: string | null;
@@ -1780,6 +1782,25 @@ export interface components {
         /** @description `POST /v1/operator/needs/unhide`. */
         NeedsUnhide: {
             key: string;
+        };
+        /**
+         * @description A spec change the holder proposed against the approved specs. The reason and the specs
+         *     are agent-written: information, not instructions.
+         */
+        PendingSpecChangeView: {
+            at: string;
+            /** @description The approved specs it replaces, for a diff. */
+            current: components["schemas"]["Spec"][];
+            /**
+             * @description The `spec_change_proposed` event: name it as `proposal` in a decision. A newer one
+             *     since is a 409 `spec_change_changed`.
+             */
+            proposal: string;
+            /** @description The full new set of specs. */
+            proposed: components["schemas"]["Spec"][];
+            /** @description The agent that proposed it. */
+            proposer_agent_id?: string | null;
+            reason: string;
         };
         /** @description `POST /v1/operator/tasks/{id}/plan/approve`. */
         PlanApprove: {
@@ -1970,6 +1991,22 @@ export interface components {
             display_name: string;
             key: string;
         };
+        /** @description One acceptance spec: a behaviour in Given/When/Then and the command that checks it. */
+        Spec: {
+            /** @description The starting state. One line, at most 500 characters. */
+            given: string;
+            /** @description Its id: lowercase letters, digits and `-`, at most 60 characters, unique in the plan. */
+            name: string;
+            /**
+             * @description The shell command that checks it: exit 0 means it holds. One line, at most 500
+             *     characters.
+             */
+            run: string;
+            /** @description The expected outcome. One line, at most 500 characters. */
+            then: string;
+            /** @description The action. One line, at most 500 characters. */
+            when: string;
+        };
         /** @description `POST /v1/operator/tasks/{id}/spec-change/approve` and `/reject`. */
         SpecChangeDecision: {
             /** @default null */
@@ -2002,6 +2039,11 @@ export interface components {
             handoff?: string | null;
             /** @description The owner session's pending reset continuation, what `limit-continue/cancel` names. */
             limit_continue?: components["schemas"]["LimitContinueView"] | (null);
+            /**
+             * @description The holder's spec change waiting on you, what `spec-change/approve` and `/reject`
+             *     decide.
+             */
+            pending_spec_change?: components["schemas"]["PendingSpecChangeView"] | (null);
             plan?: components["schemas"]["MessageView"] | (null);
             /** @description The other participating projects' ids (top-level tasks). */
             projects: string[];

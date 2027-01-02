@@ -358,3 +358,46 @@ pub async fn checks(store: &dyn Store, task: TaskId) -> StoreResult<Option<Check
         check: shown.map(check_run),
     }))
 }
+
+// ---------------------------------------------------------------- a pending spec change
+
+/// The holder's spec change that waits on the human, against the approved specs.
+pub struct PendingSpecChange {
+    /// The `spec_change_proposed` event: what a decision names.
+    pub proposal: uuid::Uuid,
+    pub at: OffsetDateTime,
+    /// Agent-written.
+    pub reason: String,
+    /// The agent that proposed it.
+    pub proposer: Option<crate::domain::AgentId>,
+    /// The full new set of specs.
+    pub proposed: Vec<crate::service::specs::Spec>,
+    /// The approved specs it would replace.
+    pub current: Vec<crate::service::specs::Spec>,
+}
+
+/// The claimed task's pending spec change, as the task page shows it: the full history is
+/// read only when a proposal was ever recorded.
+pub async fn pending_spec_change(
+    store: &dyn Store,
+    task: &Task,
+) -> StoreResult<Option<PendingSpecChange>> {
+    use crate::service::specs;
+    if task.status != crate::domain::TaskStatus::Claimed
+        || store
+            .latest_task_events(&[task.id], TaskEventKind::SpecChangeProposed)
+            .await?
+            .is_empty()
+    {
+        return Ok(None);
+    }
+    let events = store.task_events(task.id).await?;
+    Ok(specs::pending_change(&events).map(|p| PendingSpecChange {
+        proposal: p.id,
+        at: p.at,
+        reason: specs::reason_of(p),
+        proposer: p.actor.ids().0,
+        proposed: specs::of(p),
+        current: specs::approved(&events).map(specs::of).unwrap_or_default(),
+    }))
+}

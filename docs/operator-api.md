@@ -63,14 +63,14 @@ RFC 3339.
 | `GET /v1/operator/me` | `teammate` | | `Me`: token id, label, role, scope |
 | `GET /v1/operator/projects` | `teammate` | | `Projects` |
 | `GET /v1/operator/tasks` | `teammate` | query `project`, `status`, `priority`, `title`, `after`, `limit` | `Tasks`, with `next` for the next page |
-| `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task (with `size`, `requirements`, `owner_session_id`), its latest plan, its last 100 events, its thread, its other `projects`, its `related` links, its `prs` (each with `auto_merge_paused`), the owner session's pending `limit_continue` (`wait_id`, `continue_at`) and live `handoff` id |
+| `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task (with `size`, `requirements`, `owner_session_id`), its latest plan, its last 100 events, its thread, its other `projects`, its `related` links, its `prs` (each with `auto_merge_paused`), the owner session's pending `limit_continue` (`wait_id`, `continue_at`) and live `handoff` id, and a claimed task's `pending_spec_change` (`proposal`, `at`, `reason`, `proposer_agent_id`, the `proposed` specs and the approved `current` ones) |
 | `GET /v1/operator/tasks/{id}/children` | `teammate` | | `Tasks`: its subtasks |
 | `GET /v1/operator/tasks/{id}/events` | `teammate` | query `before` (the previous page's `next`), `limit` (default 100, at most 500) | `Events`: its history, newest first, with `next` for the older page; a `before` that is no event id is a 422 |
 | `GET /v1/operator/tasks/{id}/checks` | `teammate` | | `Checks`: the newest `axl check` run and its rules; `state` is `current`, `stale` (of another head), `none` (a push, no check), `unpushed` or `absent` |
 | `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
 | `GET /v1/operator/tasks/{id}/merge` | `teammate` | | `MergeStatusView`: whether the stack holding the task's PR is ready to merge, and a run's progress |
 | `GET /v1/operator/backlog/bulk` | `teammate` | query `action` (`start` or `plan`), `ids` (comma-separated, at most 50) | `BulkPreview`: what the action would do to each task; changes nothing |
-| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge` |
+| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge`, a `spec-change` card `pending_spec_change` |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
@@ -110,7 +110,7 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/related` | `device` | `AddRelated` (`task`, `kind`: `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`, optional `until`) | `TaskView` |
 | `POST /v1/operator/tasks/{id}/related/{other}/remove` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/parent` | `device` | `SetParent` (`parent`) | `TaskView` |
-| `POST /v1/operator/tasks/{id}/spec-change/approve` | `device` | `SpecChangeDecision` (`proposal`: the `spec_change_proposed` event you read, `note`) | `TaskView`; 409 `spec_change_changed` if stale |
+| `POST /v1/operator/tasks/{id}/spec-change/approve` | `device` | `SpecChangeDecision` (`proposal`: `pending_spec_change.proposal` as you read it, `note`) | `TaskView`; 409 `spec_change_changed` if stale |
 | `POST /v1/operator/tasks/{id}/spec-change/reject` | `device` | `SpecChangeDecision` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/plan/stop` | `device` | `PlanStop` (`plan`) | `PlanStopped`: `outcome` `stopped`, `already_approved` or `nothing_pending` |
 | `POST /v1/operator/tasks/{id}/limit-continue/cancel` | `device` | `LimitContinueCancel` (`wait_id`) | `Done`; 409 if it already ended |

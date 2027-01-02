@@ -275,6 +275,10 @@ pub(super) async fn task(
         prs: task_prs(&state, id).await?,
         limit_continue,
         handoff,
+        pending_spec_change: crate::service::task_page::pending_spec_change(&*state.store, &task)
+            .await
+            .map_err(ApiError::internal)?
+            .map(PendingSpecChangeView::from),
     }))
 }
 
@@ -438,38 +442,51 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
     let cards = crate::ui::needs::shown(&state)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(Needs {
-        needs: cards
-            .into_iter()
-            .map(|c| {
-                let stale = c.question.as_ref().is_some_and(|q| q.stale);
-                let question = c.question;
-                NeedView {
-                    need: c.need.key().into(),
-                    label: c.need.label().into(),
-                    decision: c.class == crate::ui::needs::Class::Decision,
-                    task_id: c.subject.or(c.about).map(|t| t.to_string()),
-                    project_key: c.project.map(|p| p.key),
-                    key: c.key,
-                    fingerprint: c.fingerprint,
-                    title: c.title,
-                    plan_id: c.plan_id,
-                    message_id: c.message_id,
-                    request_version: c.request_version,
-                    preview: c.preview,
-                    since: c.since,
-                    ask: question.as_ref().map(|q| q.ask.clone()),
-                    options: question
-                        .as_ref()
-                        .map_or_else(Vec::new, |q| q.options.clone()),
-                    question_revision: question.as_ref().map(|q| q.revision),
-                    stale_at: question.and_then(|q| q.stale_at),
-                    stale,
-                    merge: c.merge.as_ref().map(MergeStatusView::from),
+    let mut needs = Vec::with_capacity(cards.len());
+    for c in cards {
+        let pending_spec_change = match (c.need, c.subject.or(c.about)) {
+            (crate::ui::needs::Need::ApproveSpecChange, Some(id)) => {
+                match state.store.get_task(id).await.map_err(ApiError::internal)? {
+                    Some(task) => {
+                        crate::service::task_page::pending_spec_change(&*state.store, &task)
+                            .await
+                            .map_err(ApiError::internal)?
+                    }
+                    None => None,
                 }
-            })
-            .collect(),
-    }))
+            }
+            _ => None,
+        };
+        needs.push({
+            let stale = c.question.as_ref().is_some_and(|q| q.stale);
+            let question = c.question;
+            NeedView {
+                need: c.need.key().into(),
+                label: c.need.label().into(),
+                decision: c.class == crate::ui::needs::Class::Decision,
+                task_id: c.subject.or(c.about).map(|t| t.to_string()),
+                project_key: c.project.map(|p| p.key),
+                key: c.key,
+                fingerprint: c.fingerprint,
+                title: c.title,
+                plan_id: c.plan_id,
+                message_id: c.message_id,
+                request_version: c.request_version,
+                preview: c.preview,
+                since: c.since,
+                ask: question.as_ref().map(|q| q.ask.clone()),
+                options: question
+                    .as_ref()
+                    .map_or_else(Vec::new, |q| q.options.clone()),
+                question_revision: question.as_ref().map(|q| q.revision),
+                stale_at: question.and_then(|q| q.stale_at),
+                stale,
+                merge: c.merge.as_ref().map(MergeStatusView::from),
+                pending_spec_change: pending_spec_change.map(PendingSpecChangeView::from),
+            }
+        });
+    }
+    Ok(Json(Needs { needs }))
 }
 
 pub(super) async fn inbox(

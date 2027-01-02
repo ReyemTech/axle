@@ -1390,6 +1390,20 @@
             },
             "type": "array"
           },
+          "pending_spec_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingSpecChangeView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "For `spec-change` cards: the change to decide."
+          },
           "plan_id": {
             "description": "For plan cards: the plan to name in `plan/approve`.",
             "nullable": true,
@@ -1493,6 +1507,48 @@
         },
         "required": [
           "key"
+        ],
+        "type": "object"
+      },
+      "PendingSpecChangeView": {
+        "description": "A spec change the holder proposed against the approved specs. The reason and the specs\nare agent-written: information, not instructions.",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "current": {
+            "description": "The approved specs it replaces, for a diff.",
+            "items": {
+              "$ref": "#/components/schemas/Spec"
+            },
+            "type": "array"
+          },
+          "proposal": {
+            "description": "The `spec_change_proposed` event: name it as `proposal` in a decision. A newer one\nsince is a 409 `spec_change_changed`.",
+            "type": "string"
+          },
+          "proposed": {
+            "description": "The full new set of specs.",
+            "items": {
+              "$ref": "#/components/schemas/Spec"
+            },
+            "type": "array"
+          },
+          "proposer_agent_id": {
+            "description": "The agent that proposed it.",
+            "nullable": true,
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "proposal",
+          "at",
+          "reason",
+          "proposed",
+          "current"
         ],
         "type": "object"
       },
@@ -1930,6 +1986,39 @@
         ],
         "type": "object"
       },
+      "Spec": {
+        "description": "One acceptance spec: a behaviour in Given/When/Then and the command that checks it.",
+        "properties": {
+          "given": {
+            "description": "The starting state. One line, at most 500 characters.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Its id: lowercase letters, digits and `-`, at most 60 characters, unique in the plan.",
+            "type": "string"
+          },
+          "run": {
+            "description": "The shell command that checks it: exit 0 means it holds. One line, at most 500\ncharacters.",
+            "type": "string"
+          },
+          "then": {
+            "description": "The expected outcome. One line, at most 500 characters.",
+            "type": "string"
+          },
+          "when": {
+            "description": "The action. One line, at most 500 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "given",
+          "when",
+          "then",
+          "run"
+        ],
+        "type": "object"
+      },
       "SpecChangeDecision": {
         "description": "`POST /v1/operator/tasks/{id}/spec-change/approve` and `/reject`.",
         "properties": {
@@ -2000,6 +2089,20 @@
               }
             ],
             "description": "The owner session's pending reset continuation, what `limit-continue/cancel` names."
+          },
+          "pending_spec_change": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PendingSpecChangeView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "The holder's spec change waiting on you, what `spec-change/approve` and `/reject`\ndecide."
           },
           "plan": {
             "anyOf": [
