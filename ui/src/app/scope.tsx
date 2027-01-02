@@ -38,6 +38,13 @@ export function ScopeProvider({ children }: { children: ReactNode }) {
       return;
     }
     setProject(next);
+    // A `?project=` the page opened with would bring the old scope back on reload.
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("project")) {
+      if (next === null) url.searchParams.delete("project");
+      else url.searchParams.set("project", next);
+      window.history.replaceState(window.history.state, "", url);
+    }
     await client.invalidateQueries({ queryKey: queryKeys.all });
   };
   return <ScopeContext.Provider value={{ project, choose }}>{children}</ScopeContext.Provider>;
