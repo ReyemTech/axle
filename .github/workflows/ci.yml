@@ -247,12 +247,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        id: rust-cache
         with:
           # Keys cover the stable toolchain, lockfile, test features, and stripped dev profile.
           key: pg-tests-dev-debug-false
           env-vars: CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_DEV_STRIP
           # PR caches are scoped to their merge ref and cannot write to main's cache.
           save-if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+      - name: Show whether the Rust cache hit
+        env:
+          CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+        run: echo "rust-cache cache-hit=${CACHE_HIT:-<unset>}"
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         if: ${{ needs.changes.outputs.code == 'true' }}
         env:
@@ -275,8 +280,16 @@ jobs:
             args=(--lib --bins)
             for t in $TESTS; do args+=(--test "$t"); done
           fi
-          echo "cargo nextest archive --features pg-tests ${args[*]}"
-          cargo nextest archive --features pg-tests "${args[@]}" --archive-file nextest.tar.zst
+          echo "cargo nextest archive --features pg-tests ${args[*]} --timings"
+          # --timings writes target/cargo-timings/cargo-timing.html, to see where the build time goes.
+          cargo nextest archive --features pg-tests "${args[@]}" --timings --archive-file nextest.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && needs.changes.outputs.code == 'true' }}
+        with:
+          name: cargo-timings
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 7
+          if-no-files-found: warn
       # Integration tests use CARGO_BIN_EXE_axl, so the archive build above already leaves the
       # pg-tests `target/debug/axl` on disk; smoke uploads that one. A separate build after
       # the archive would recompile ~40 crates under different feature unification. Only a
