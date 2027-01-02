@@ -890,6 +890,12 @@ impl AppState {
                                     .run_pending_merge_checks(state.merger.clone(), term.clone())
                             ),
                             Box::pin(
+                                state
+                                    .delivery
+                                    .clone()
+                                    .run_release_settings_sync(state.bus.clone(), term.clone())
+                            ),
+                            Box::pin(
                                 Arc::new(crate::service::schedules::ScheduleService::new(
                                     state.store.clone(),
                                     state.clock.clone(),
@@ -942,9 +948,9 @@ impl AppState {
     }
 
     /// One pass of every per-scope loop `axl serve` runs on a timer: wake, handoff,
-    /// autonomy, the pending merge check, recurring tasks and due automatic plan approvals,
-    /// in that order. Every loop runs even when an earlier one fails; the first
-    /// error is returned. For an embedder that drives a scope's loops itself instead of
+    /// autonomy, the pending merge check, recurring tasks, due automatic plan approvals and
+    /// the delivery settings sync (`service::delivery::release_settings`), in that order.
+    /// Every loop runs even when an earlier one fails; the first error is returned. For an embedder that drives a scope's loops itself instead of
     /// spawning their tickers: call it at `WakeService::next_due`, and at least every
     /// `service::wake::TICK`. The handoff bus subscriber (`HandoffService::spawn_subscriber`)
     /// and the settings cache's (`service::settings::spawn_cache_subscriber`) are
@@ -966,11 +972,13 @@ impl AppState {
         .await
         .map(|_| ());
         let plans = self.tasks.tick_plan_auto().await.map(|_| ());
+        let release = self.delivery.sync_release_settings().await.map(|_| ());
         wake.and(handoff)
             .and(autonomy)
             .and(merges)
             .and(schedules)
             .and(plans)
+            .and(release)
     }
 
     /// The owner's "Move tasks and history to it" (see `IdentityService::adopt`). A merge

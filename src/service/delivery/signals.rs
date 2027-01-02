@@ -67,6 +67,9 @@ impl DeliveryService {
         d.tag_pattern = tag_pattern.map(str::to_string);
         d.required_environment = required_environment.to_string();
         d.updated_at = self.clock.now();
+        // Dual write for one release: the settings first, then the row a rolled-back binary
+        // reads (see `release_settings`).
+        self.write_release_settings(&project, &d).await?;
         // The stages are unchanged, so the recompute moves nothing.
         self.store
             .set_project_delivery(&d, None, Some(self.unblock_rule()))

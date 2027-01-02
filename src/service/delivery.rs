@@ -15,6 +15,7 @@ pub mod merge;
 pub mod merge_guard;
 pub mod owner_merge;
 pub mod readiness;
+pub mod release_settings;
 pub mod review_rounds;
 pub mod signals;
 pub mod stack_order;
@@ -268,7 +269,10 @@ impl DeliveryService {
         self
     }
 
-    /// The project's settings: its stored row, or the defaults (no stages).
+    /// The project's settings: its stored row, or the defaults (no stages). The row is the
+    /// copy of the project's effective Release and deploy settings that `release_settings`
+    /// keeps in step, and the one the store's guarded SQL reads, so every reader sees the same
+    /// values.
     pub async fn settings(&self, project: &Project) -> Result<ProjectDelivery, DeliveryError> {
         Ok(match self.store.get_project_delivery(project.id).await? {
             Some(d) => d,
@@ -293,6 +297,9 @@ impl DeliveryService {
         let mut d = self.settings(project).await?;
         d.stages = stages;
         d.updated_at = self.clock.now();
+        // Dual write for one release: the settings first, then the row a rolled-back binary
+        // reads (see `release_settings`).
+        self.write_release_settings(project, &d).await?;
         let applied = self
             .store
             .set_project_delivery(&d, None, Some(self.unblock_rule()))

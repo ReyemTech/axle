@@ -3918,3 +3918,205 @@ async fn manual_send_max_attempts_caps_migrated_manual_sends_postgres() {
     schema.drop().await;
     common::resume(outcome);
 }
+
+/// The Release and deploy settings backfill's version.
+const DELIVERY_SETTINGS_BACKFILL: i64 = 202701020435;
+
+/// A project with every field off its default, one at the defaults on a `github.com` key, one
+/// at the defaults elsewhere, and a setting the first already has of its own.
+const DELIVERY_SETTINGS_SEED: &str = "
+    INSERT INTO projects (scope_id, id, key, display_name, created_at)
+    VALUES ('{scope}', '0190b3a0-0000-7000-8000-00000000000a', 'github.com/acme/web', 'web',
+            '2026-12-20T00:00:00.000000Z'),
+           ('{scope}', '0190b3a0-0000-7000-8000-00000000000b', 'github.com/acme/api', 'api',
+            '2026-12-20T00:00:00.000000Z'),
+           ('{scope}', '0190b3a0-0000-7000-8000-00000000000c', 'local/mac/notes', 'notes',
+            '2026-12-20T00:00:00.000000Z');
+    INSERT INTO project_delivery (scope_id, project_id, stages, repo, github_enabled,
+                                  release_source, tag_pattern, deploy_source,
+                                  required_environment, updated_at)
+    VALUES ('{scope}', '0190b3a0-0000-7000-8000-00000000000a', '[\"in_pr\",\"merged\"]',
+            'acme/web', TRUE, 'github_tags', 'v*', 'none', 'staging',
+            '2026-12-21T00:00:00.000000Z'),
+           ('{scope}', '0190b3a0-0000-7000-8000-00000000000b', '[]', 'acme/api', TRUE,
+            'github_releases', NULL, 'github_deployments', 'production',
+            '2026-12-21T00:00:00.000000Z'),
+           ('{scope}', '0190b3a0-0000-7000-8000-00000000000c', '[]', NULL, FALSE,
+            'generic', NULL, 'generic', 'production', '2026-12-21T00:00:00.000000Z');
+    INSERT INTO settings (scope_id, scope, key, value, updated_at, updated_by)
+    VALUES ('{scope}', '0190b3a0-0000-7000-8000-00000000000a',
+            'delivery.required_environment', '\"qa\"', '2026-12-22T00:00:00.000000Z', 'human');
+";
+
+const DELIVERY_SETTINGS_ROWS: &str =
+    "SELECT scope, key, CAST(value AS TEXT) FROM settings ORDER BY scope, key";
+
+/// Only the first project's values that differ from the defaults, and its own setting kept.
+fn delivery_settings_want() -> Vec<(String, String, serde_json::Value)> {
+    let a = "0190b3a0-0000-7000-8000-00000000000a".to_string();
+    vec![
+        (
+            a.clone(),
+            "delivery.deploy_source".into(),
+            serde_json::json!("none"),
+        ),
+        (
+            a.clone(),
+            "delivery.release_source".into(),
+            serde_json::json!("github_tags"),
+        ),
+        (
+            a.clone(),
+            "delivery.required_environment".into(),
+            serde_json::json!("qa"),
+        ),
+        (
+            a.clone(),
+            "delivery.stages".into(),
+            serde_json::json!(["in_pr", "merged"]),
+        ),
+        (a, "delivery.tag_pattern".into(), serde_json::json!("v*")),
+    ]
+}
+
+fn delivery_settings_rows(
+    rows: Vec<(String, String, String)>,
+) -> Vec<(String, String, serde_json::Value)> {
+    rows.into_iter()
+        .map(|(s, k, v)| (s, k, serde_json::from_str(&v).expect("json value")))
+        .collect()
+}
+
+/// The backfill's own SQL, to run it a second time.
+fn delivery_settings_sql(backend: &str) -> String {
+    let name = versions(&format!("migrations/{backend}"))
+        .remove(&DELIVERY_SETTINGS_BACKFILL)
+        .expect("migration exists");
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("migrations")
+            .join(backend)
+            .join(name),
+    )
+    .expect("read migration")
+}
+
+#[tokio::test]
+async fn delivery_settings_backfill_sqlite() {
+    let dir = migrations_below("sqlite", DELIVERY_SETTINGS_BACKFILL);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("sqlite");
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("previous migrations")
+        .run(&pool)
+        .await
+        .expect("previous schema");
+    let scope: String = sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+        .fetch_one(&pool)
+        .await
+        .expect("default scope");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(
+        DELIVERY_SETTINGS_SEED.replace("{scope}", &scope),
+    ))
+    .execute(&pool)
+    .await
+    .expect("seed");
+    add_migration(&dir, "sqlite", DELIVERY_SETTINGS_BACKFILL);
+    Migrator::new(dir.0.as_path())
+        .await
+        .expect("backfill migration")
+        .run(&pool)
+        .await
+        .expect("backfill applies");
+    let read = async || {
+        delivery_settings_rows(
+            sqlx::query_as(DELIVERY_SETTINGS_ROWS)
+                .fetch_all(&pool)
+                .await
+                .expect("rows"),
+        )
+    };
+    assert_eq!(read().await, delivery_settings_want());
+    let rerun = sqlx::raw_sql(sqlx::AssertSqlSafe(delivery_settings_sql("sqlite")))
+        .execute(&pool)
+        .await
+        .expect("rerun");
+    assert_eq!(rerun.rows_affected(), 0, "a rerun writes nothing");
+    assert_eq!(read().await, delivery_settings_want());
+}
+
+#[cfg(feature = "pg-tests")]
+#[tokio::test]
+async fn delivery_settings_backfill_postgres() {
+    let schema = common::pg_bare_schema().await;
+    let pool = schema.pool().await;
+    let dir = migrations_below("postgres", DELIVERY_SETTINGS_BACKFILL);
+    let path = dir.0.clone();
+    let outcome = common::catch_body({
+        let pool = pool.clone();
+        async move {
+            Migrator::new(path.as_path())
+                .await
+                .expect("previous migrations")
+                .run(&pool)
+                .await
+                .expect("previous schema");
+            let scope: uuid::Uuid =
+                sqlx::query_scalar("SELECT id FROM scopes WHERE name = 'default'")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("default scope");
+            let bind = "SELECT set_config('axl.scope_id', $1, true)";
+            let mut tx = pool.begin().await.expect("seed transaction");
+            sqlx::query(bind)
+                .bind(scope.to_string())
+                .execute(&mut *tx)
+                .await
+                .expect("bind scope");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(
+                DELIVERY_SETTINGS_SEED.replace("{scope}", &scope.to_string()),
+            ))
+            .execute(&mut *tx)
+            .await
+            .expect("seed");
+            tx.commit().await.expect("seed commit");
+            add_migration(&dir, "postgres", DELIVERY_SETTINGS_BACKFILL);
+            Migrator::new(dir.0.as_path())
+                .await
+                .expect("backfill migration")
+                .run(&pool)
+                .await
+                .expect("backfill applies");
+            let read = async || {
+                let mut tx = pool.begin().await.expect("read transaction");
+                sqlx::query(bind)
+                    .bind(scope.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .expect("bind scope");
+                delivery_settings_rows(
+                    sqlx::query_as(DELIVERY_SETTINGS_ROWS)
+                        .fetch_all(&mut *tx)
+                        .await
+                        .expect("rows"),
+                )
+            };
+            assert_eq!(read().await, delivery_settings_want());
+            let mut tx = pool.begin().await.expect("rerun transaction");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(delivery_settings_sql("postgres")))
+                .execute(&mut *tx)
+                .await
+                .expect("rerun");
+            tx.commit().await.expect("rerun commit");
+            assert_eq!(read().await, delivery_settings_want());
+        }
+    })
+    .await;
+    pool.close().await;
+    schema.drop().await;
+    common::resume(outcome);
+}

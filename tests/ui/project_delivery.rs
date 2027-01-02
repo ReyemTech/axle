@@ -259,3 +259,146 @@ async fn released_off_moves_merged_tasks_and_is_idempotent() {
     assert_eq!(stored(&app, &web).await, [InPr, Merged]);
     assert_eq!(status(open.id).await, TaskStatus::Delivering);
 }
+
+/// Dual write, form to settings: a Project page save writes the keys it changes as the
+/// project's own settings, beside the `project_delivery` row.
+#[tokio::test]
+async fn delivery_form_writes_settings() {
+    use axle::settings::SettingScope;
+    let (app, cookie, csrf, web, path) = setup().await;
+    let project = web.agent.project_id.unwrap();
+    let body = format!(
+        "csrf={csrf}&stage=in_pr&stage=merged&release_source=github_tags&deploy_source=github_deployments&tag_pattern=v*&required_environment=production"
+    );
+    let r = app.post_form(&path, Some(&cookie), &body).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", r.body);
+    let mut rows: Vec<(String, serde_json::Value)> = app
+        .state
+        .store
+        .list_settings(SettingScope::Project(project))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.key, r.value))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        rows,
+        [
+            (
+                "delivery.release_source".into(),
+                serde_json::json!("github_tags")
+            ),
+            (
+                "delivery.stages".into(),
+                serde_json::json!(["in_pr", "merged"])
+            ),
+            ("delivery.tag_pattern".into(), serde_json::json!("v*")),
+        ],
+        "only the changed keys"
+    );
+    let row = app
+        .state
+        .store
+        .get_project_delivery(project)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.stages, [InPr, Merged]);
+    assert_eq!(row.tag_pattern.as_deref(), Some("v*"));
+}
+
+/// Dual write, settings to table: an All projects default reaches every project's
+/// `project_delivery` row on the next sync, `auto` resolved by each key, and a project's own
+/// override wins.
+#[tokio::test]
+async fn delivery_settings_sync_rows() {
+    use axle::domain::{DeploySource, ReleaseSource};
+    use axle::settings::SettingScope;
+    let (app, _cookie, _csrf, web, _path) = setup().await;
+    let local = app.agent("local/mac/notes", "mac", "claude-code").await;
+    let (web, local) = (
+        web.agent.project_id.unwrap(),
+        local.agent.project_id.unwrap(),
+    );
+    let store = &*app.state.store;
+    assert_eq!(app.state.delivery.sync_release_settings().await.unwrap(), 0);
+    assert!(store.get_project_delivery(web).await.unwrap().is_none());
+    let now = app.state.clock.now();
+    let write = |scope, key: &'static str, v: serde_json::Value| {
+        let bus = app.state.bus.clone();
+        async move {
+            axle::service::settings::write(store, &bus, now, scope, key, Some(&v))
+                .await
+                .unwrap();
+        }
+    };
+    write(
+        SettingScope::User,
+        "delivery.stages",
+        serde_json::json!(["merged"]),
+    )
+    .await;
+    write(
+        SettingScope::Project(local),
+        "delivery.required_environment",
+        serde_json::json!("prod"),
+    )
+    .await;
+    assert_eq!(app.state.delivery.sync_release_settings().await.unwrap(), 2);
+    let web_row = store.get_project_delivery(web).await.unwrap().unwrap();
+    assert_eq!(web_row.stages, [Merged]);
+    assert_eq!(web_row.release_source, ReleaseSource::GithubReleases);
+    assert_eq!(web_row.deploy_source, DeploySource::GithubDeployments);
+    assert_eq!(web_row.required_environment, "production");
+    let local_row = store.get_project_delivery(local).await.unwrap().unwrap();
+    assert_eq!(local_row.stages, [Merged]);
+    assert_eq!(local_row.release_source, ReleaseSource::Generic);
+    assert_eq!(local_row.deploy_source, DeploySource::Generic);
+    assert_eq!(local_row.required_environment, "prod");
+    // In step: a second sync writes nothing.
+    assert_eq!(app.state.delivery.sync_release_settings().await.unwrap(), 0);
+}
+
+/// A save before the sync caught up with an All projects value leaves that value inherited:
+/// only the field the save changes becomes the project's own.
+#[tokio::test]
+async fn delivery_save_keeps_inherited_values() {
+    use axle::domain::{DeploySource, ReleaseSource};
+    use axle::settings::SettingScope;
+    let (app, _cookie, _csrf, web, _path) = setup().await;
+    let id = web.agent.project_id.unwrap();
+    let store = &*app.state.store;
+    let now = app.state.clock.now();
+    axle::service::settings::write(
+        store,
+        &app.state.bus,
+        now,
+        SettingScope::User,
+        "delivery.release_source",
+        Some(&serde_json::json!("github_tags")),
+    )
+    .await
+    .unwrap();
+    // No sync yet: the row still holds GitHub releases.
+    let project = store.get_project(id).await.unwrap().unwrap();
+    app.state
+        .delivery
+        .set_sources(
+            &project,
+            ReleaseSource::GithubTags,
+            DeploySource::GithubDeployments,
+            None,
+            "staging",
+        )
+        .await
+        .unwrap();
+    let keys: Vec<String> = store
+        .list_settings(SettingScope::Project(id))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(keys, ["delivery.required_environment"]);
+}

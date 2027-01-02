@@ -411,6 +411,25 @@ decisions look right. See [Auto-merge](delivery.md#auto-merge).
 | `delivery.auto_merge_guard_rate` | per project | 1–1000 | 200 | Follow-ups per 1,000 merges above which the guard acts. |
 | `delivery.auto_merge_guard_min_merges` | per project | 5–1000 | 20 | The fewest merges in the guard's window before it judges the rate at all. |
 
+**Release and deploy** (per project, with All projects defaults). These five keys hold what
+the Project page's Delivery form sets; a new project starts from the All projects values.
+None is gated, and a config file may set them.
+
+| Key | Scope | Values | Default | What it does |
+|---|---|---|---|---|
+| `delivery.stages` | per project | a list of `in_pr`, `merged`, `released`, `deployed` (stored in that order) | `[]` | The stages a task passes after its agent completes it; it is done at the last one. None: done when the agent completes it. |
+| `delivery.release_source` | per project | `auto`, `github_releases`, `github_tags`, `generic`, `none` | `auto` | Where Axle learns a merged change was released. `auto` is `github_releases` for a `github.com` project and `generic` (`axl report` and the signed webhook only) otherwise; a GitHub source on a project that is not on `github.com` counts as `generic`. |
+| `delivery.tag_pattern` | per project | a tag prefix such as `v*`: at most 64 characters of `A-Z a-z 0-9 . _ / -`, with an optional `*` at the end | `""` | Only tags and releases matching it count. Blank counts every tag. |
+| `delivery.deploy_source` | per project | `auto`, `github_deployments`, `generic`, `none` | `auto` | Where Axle learns a release was deployed; `auto` as for `delivery.release_source`. |
+| `delivery.required_environment` | per project | an environment name: at most 64 characters of `A-Z a-z 0-9 . _ -` | `production` | The environment a deployment must reach for a task to count as deployed. |
+
+Upgrading copies each project's saved Delivery form values into that project's own
+settings, only where they differ from these defaults. For one release the per-project
+`project_delivery` row is kept in step both ways: a Project page save writes the keys it
+changes as the project's settings, and a settings change (All projects, a project, or a
+config file) is written to each project's row within 15 seconds, so a rolled-back server
+still reads the values in force.
+
 `delivery.auto_merge_tiers` rules: a path matching a `high` glob is high even when a `low`
 glob matches it too; a path matching neither takes `default`; a renamed file is checked with
 both its new and its old path; and a pull request is high risk when any of its paths is, when
