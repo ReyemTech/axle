@@ -1,5 +1,7 @@
 import { useState } from "react";
 import {
+  BULK_MAX,
+  batches,
   useBacklog,
   useBulkApply,
   useBulkPreview,
@@ -76,7 +78,11 @@ function BulkConfirm({
         if (!o) onClose();
       }}
       title={preview.isPending ? "Checking the selection…" : `${verb}?`}
-      description={WAKE_WORDS[action]}
+      description={
+        ids.length > BULK_MAX
+          ? `${WAKE_WORDS[action]} The server takes ${String(BULK_MAX)} at a time, so this runs in ${String(batches(ids).length)} batches, one after another.`
+          : WAKE_WORDS[action]
+      }
       body={
         preview.isPending ? (
           <p className="text-body text-muted" role="status">

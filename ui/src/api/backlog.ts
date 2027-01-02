@@ -2,7 +2,7 @@
 // and Start or Plan this on several at once (a preview, then the run).
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "./schema";
-import { api, unwrap } from "./client";
+import { ApiError, api, unwrap } from "./client";
 import { queryKeys } from "./queryKeys";
 import { useMutationToast } from "./useMutationToast";
 
@@ -26,17 +26,38 @@ export function useBacklog(project: string | null) {
   });
 }
 
-/** What `action` would do to each of `ids`; read only while `enabled` (the dialog is open). */
+/** At most this many ids per `backlog/bulk` call (the server's `BULK_MAX`). */
+export const BULK_MAX = 50;
+
+/** `ids` in calls of at most `BULK_MAX`, in order. */
+export function batches(ids: string[], size: number = BULK_MAX): string[][] {
+  const out: string[][] = [];
+  for (let i = 0; i < ids.length; i += size) out.push(ids.slice(i, i + size));
+  return out;
+}
+
+/**
+ * What `action` would do to each of `ids`, one preview per batch of `BULK_MAX`, merged;
+ * read only while `enabled` (the dialog is open).
+ */
 export function useBulkPreview(action: BulkAction, ids: string[], enabled: boolean) {
   return useQuery({
     queryKey: queryKeys.bulkPreview(action, ids),
-    queryFn: async ({ signal }) =>
-      unwrap(
-        await api.GET("/v1/operator/backlog/bulk", {
-          params: { query: { action, ids: ids.join(",") } },
-          signal,
-        })
-      ),
+    queryFn: async ({ signal }) => {
+      const merged: BulkPreview = { action, tasks: [], eligible: 0, skipped: 0 };
+      for (const batch of batches(ids)) {
+        const p = unwrap(
+          await api.GET("/v1/operator/backlog/bulk", {
+            params: { query: { action, ids: batch.join(",") } },
+            signal,
+          })
+        );
+        merged.tasks.push(...p.tasks);
+        merged.eligible += p.eligible;
+        merged.skipped += p.skipped;
+      }
+      return merged;
+    },
     enabled: enabled && ids.length > 0,
     staleTime: 0,
   });
@@ -57,15 +78,46 @@ export function bulkSummary(r: BulkResult): string {
   return parts.join(", ");
 }
 
-/** Start or Plan this on several tasks, each on its own; one request id per confirm. */
+/**
+ * Runs `action` on `ids` in batches of `BULK_MAX`, one after another, each with its own
+ * request id, and answers one combined result. A batch that fails stops the rest; the error
+ * then says what the earlier batches did.
+ */
+export async function runBulk(action: BulkAction, ids: string[]): Promise<BulkResult> {
+  const all: BulkResult = {
+    request_id: "",
+    action,
+    outcomes: [],
+    summary: { started: 0, plan_requested: 0, skipped: 0, failed: 0 },
+  };
+  let done = 0;
+  for (const batch of batches(ids)) {
+    let r: BulkResult;
+    try {
+      r = unwrap(
+        await api.POST("/v1/operator/backlog/bulk", {
+          body: { request_id: crypto.randomUUID(), action, ids: batch },
+        })
+      );
+    } catch (e) {
+      if (done === 0 || !(e instanceof ApiError)) throw e;
+      throw new ApiError(e.status, `${bulkSummary(all)} before it stopped: ${e.message}`);
+    }
+    done += 1;
+    all.request_id = r.request_id;
+    all.outcomes.push(...r.outcomes);
+    all.summary.started += r.summary.started;
+    all.summary.plan_requested += r.summary.plan_requested;
+    all.summary.skipped += r.summary.skipped;
+    all.summary.failed += r.summary.failed;
+  }
+  return all;
+}
+
+/** Start or Plan this on several tasks, each on its own, in batches the server accepts. */
 export function useBulkApply() {
   return useMutationToast({
-    run: async ({ action, ids }: { action: BulkAction; ids: string[] }) =>
-      unwrap(
-        await api.POST("/v1/operator/backlog/bulk", {
-          body: { request_id: crypto.randomUUID(), action, ids },
-        })
-      ),
+    run: ({ action, ids }: { action: BulkAction; ids: string[] }) => runBulk(action, ids),
     success: bulkSummary,
     failure: "Could not act on the selected tasks",
     invalidates,

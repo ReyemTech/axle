@@ -74,13 +74,12 @@ afterEach(() => {
 
 const table = () => screen.getByRole("table", { name: "Parked tasks" });
 /** The page with its data read, and `name`'s row ticked. */
-async function ticked(name: string) {
-  const mocks = serve();
+async function ticked(name: string, mocks: object = serve()) {
   const u = userEvent.setup();
   renderApp(<BacklogPage />);
   await screen.findByRole("table", { name: "Parked tasks" });
   await u.click(within(table()).getByRole("checkbox", { name }));
-  return { ...mocks, u };
+  return { ...(mocks as ReturnType<typeof serve>), u };
 }
 const startedOne = (post: ReturnType<typeof serve>["post"], id: string) =>
   waitFor(() =>
@@ -188,5 +187,58 @@ describe("BacklogPage", () => {
     expect(
       await screen.findByRole("heading", { name: "The backlog could not be read" })
     ).toBeInTheDocument();
+  });
+
+  it("sends more than 50 selected tasks in batches", async () => {
+    const rows = Array.from({ length: 51 }, (_, i) =>
+      row(`n${String(i)}`, {}, { title: `Many ${String(i)}` })
+    );
+    let previews = 0;
+    const sent: number[] = [];
+    vi.spyOn(api, "GET").mockImplementation(((
+      path: string,
+      init: { params?: { query?: { ids?: string } } }
+    ) => {
+      const shell = shellData(path);
+      if (shell) return Promise.resolve(shell);
+      if (path === "/v1/operator/projects") return Promise.resolve(oneProject);
+      if (path === "/v1/operator/backlog/bulk") {
+        previews += 1;
+        const ids = (init.params?.query?.ids ?? "").split(",");
+        return Promise.resolve({
+          data: {
+            action: "start",
+            eligible: ids.length,
+            skipped: 0,
+            tasks: ids.map((id) => ({ id, title: id, eligible: true, starts: 1 })),
+          },
+          response: json({}),
+        });
+      }
+      return Promise.resolve({
+        data: { sections: [{ project_id: "p1", active: [], rows }] },
+        response: json({}),
+      });
+    }) as never);
+    vi.spyOn(api, "POST").mockImplementation((_: string, init: { body: { ids: string[] } }) => {
+      sent.push(init.body.ids.length);
+      return Promise.resolve({
+        data: {
+          request_id: "r",
+          action: "start",
+          outcomes: [],
+          summary: { started: init.body.ids.length, plan_requested: 0, skipped: 0, failed: 0 },
+        },
+        response: json({}),
+      });
+    });
+    const { u } = await ticked("Select all shown", {});
+    await u.click(await headButton("Start 51 tasks…"));
+    const dialog = await screen.findByRole("alertdialog", { name: "Start 51 tasks?" });
+    expect(dialog).toHaveTextContent("runs in 2 batches");
+    expect(previews).toBe(2);
+    await u.click(within(dialog).getByRole("button", { name: "Start 51 tasks" }));
+    expect(await screen.findByText("51 started")).toBeInTheDocument();
+    expect(sent).toEqual([50, 1]);
   });
 });

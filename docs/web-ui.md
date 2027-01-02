@@ -527,7 +527,8 @@ Tick rows to act on them; the actions are in the page head, only those the selec
   **Clear rank** when it has one, and **Open the task**.
 - **Several:** **Start N tasks…** and **Request N plans…** open a confirm listing what each
   will do and what is skipped and why, from the same preview as the classic review page;
-  confirming runs it and one notice gives the count ("3 started, 1 skipped"). **Clear
+  confirming runs it and one notice gives the count ("3 started, 1 skipped"). More than 50
+  run in batches of 50, one after another, under the one confirm and one notice. **Clear
   selection** unticks all. **Select all shown** (the header's box) ticks the filtered rows.
 - Nothing ticked: **Refresh** and **Open the classic page**.
 

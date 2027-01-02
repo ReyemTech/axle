@@ -2,8 +2,18 @@ import { act, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Button } from "@/components/ui/button";
 import { json, renderApp } from "@/test/render";
-import { bulkSummary, useBacklog, usePlanThis, useRank, type BulkResult } from "./backlog";
-import { api } from "./client";
+import {
+  BULK_MAX,
+  batches,
+  bulkSummary,
+  runBulk,
+  useBacklog,
+  useBulkPreview,
+  usePlanThis,
+  useRank,
+  type BulkResult,
+} from "./backlog";
+import { ApiError, api } from "./client";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -67,5 +77,74 @@ describe("backlog hooks", () => {
         body: { after: null, before: null, clear: true, project: null },
       })
     );
+  });
+});
+
+const many = Array.from({ length: 2 * BULK_MAX + 1 }, (_, i) => `t${String(i)}`);
+
+describe("more than the server takes at once", () => {
+  it("splits the ids into batches of 50, in order", () => {
+    expect(batches(many).map((b) => b.length)).toEqual([50, 50, 1]);
+    expect(batches(many).flat()).toEqual(many);
+    expect(batches([])).toEqual([]);
+  });
+
+  it("runs each batch in turn and answers one combined result", async () => {
+    const sent: { ids: string[]; request_id: string }[] = [];
+    vi.spyOn(api, "POST").mockImplementation(
+      (_: string, init: { body: { ids: string[]; request_id: string } }) => {
+        sent.push(init.body);
+        return Promise.resolve({
+          data: result("start", { started: init.body.ids.length - 1, skipped: 1 }),
+          response: json({}),
+        });
+      }
+    );
+    const r = await runBulk("start", many);
+    expect(sent.map((b) => b.ids.length)).toEqual([50, 50, 1]);
+    expect(new Set(sent.map((b) => b.request_id)).size).toBe(3);
+    expect(bulkSummary(r)).toBe("98 started, 3 skipped");
+  });
+
+  it("says what the earlier batches did when a later one fails", async () => {
+    let n = 0;
+    vi.spyOn(api, "POST").mockImplementation((() =>
+      Promise.resolve(
+        n++ === 0
+          ? { data: result("start", { started: 50 }), response: json({}) }
+          : { error: { error: "boom" }, response: json({}, 409) }
+      )) as never);
+    const err = await runBulk("start", many).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(409);
+    expect((err as ApiError).message).toBe("50 started before it stopped: boom");
+    // The first batch failing is the server's own error.
+    n = 1;
+    await expect(runBulk("start", many)).rejects.toThrow("boom");
+  });
+
+  it("previews every batch and merges them", async () => {
+    const get = vi.spyOn(api, "GET").mockImplementation(((
+      _: string,
+      init: { params: { query: { ids: string } } }
+    ) => {
+      const ids = init.params.query.ids.split(",");
+      return Promise.resolve({
+        data: {
+          action: "start",
+          tasks: ids.map((id) => ({ id, title: id, eligible: true })),
+          eligible: ids.length,
+          skipped: 0,
+        },
+        response: json({}),
+      });
+    }) as never);
+    function Preview() {
+      const p = useBulkPreview("start", many, true);
+      return <p>{p.data ? `${String(p.data.eligible)} of ${String(p.data.tasks.length)}` : "…"}</p>;
+    }
+    renderApp(<Preview />);
+    expect(await screen.findByText("101 of 101")).toBeInTheDocument();
+    expect(get).toHaveBeenCalledTimes(3);
   });
 });
