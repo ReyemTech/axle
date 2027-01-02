@@ -1,0 +1,14 @@
+# Given the settings catalogue, when work.schedules is looked up, then it is marked enforced.
+[[spec]]
+name = "catalog-marks-schedules-enforced"
+run = "cargo nextest run --lib -E 'test(/schedules_setting_fills_defaults_and_refuses_bad_schedules/)' --no-tests fail"
+
+# Given the settings page, when it renders, then no row carries the "later release" note.
+[[spec]]
+name = "settings-page-has-no-later-note"
+run = "cargo nextest run --test ui -E 'test(/ui_settings::the_page_lists_every_key_with_its_source/)' --no-tests fail"
+
+# Given an agent, when it calls whoami, then work.schedules reports enforced = true.
+[[spec]]
+name = "settings-get-reports-schedules-enforced"
+run = "cargo nextest run --test server -E 'test(/mcp_tools::settings_get_and_whoami_show_effective_settings/)' --no-tests fail"

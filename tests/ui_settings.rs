@@ -226,10 +226,10 @@ async fn the_page_lists_every_key_with_its_source() {
         page.texts(&format!("{} .setting-value", row("ui.board_column_cap"))),
         vec!["12 cards"]
     );
-    // Keys not acted on yet say so in words; the wired ones do not.
-    assert_eq!(
-        page.texts(&format!("{} .setting-later", row("work.schedules"))),
-        vec!["Stored now; takes effect in a later release."]
+    // Every key is acted on now, so no row carries the "later release" note.
+    assert!(
+        page.texts(&format!("{} .setting-later", row("work.schedules")))
+            .is_empty()
     );
     assert!(
         page.texts(&format!("{} .setting-later", row("ui.theme")))
@@ -284,8 +284,8 @@ async fn the_page_lists_every_key_with_its_source() {
         )),
         vec!["6 hours"]
     );
-    // `work.schedules` is still later; the autonomy, handoff and auto-merge keys act now.
-    assert_eq!(page.texts(".setting-later").len(), 1);
+    // No key is left for a later release.
+    assert_eq!(page.texts(".setting-later").len(), 0);
 
     let tab = app.get(&format!("/ui/settings?scope={project}")).await;
     assert_eq!(tab.status, StatusCode::OK);

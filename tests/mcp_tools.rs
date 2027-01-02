@@ -3904,6 +3904,7 @@ store_matrix!(
         assert_eq!(me["settings"]["work.stall_minutes"]["enforced"], true);
         assert_eq!(me["settings"]["work.max_parallel_builds"]["enforced"], true);
         assert_eq!(me["settings"]["ui.board_column_cap"]["enforced"], true);
+        assert_eq!(me["settings"]["work.schedules"]["enforced"], true);
 
         let project = server
             .store

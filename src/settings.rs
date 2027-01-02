@@ -950,7 +950,7 @@ pub static KEYS: [KeySpec; 94] = [
                task, not one each. Across a daylight-saving change a run can be an hour off.",
         kind: Kind::Schedules,
         per_project: true,
-        enforced: false,
+        enforced: true,
         gated: false,
         from_file: true,
         default: || json!({}),
@@ -5060,6 +5060,7 @@ mod tests {
     fn schedules_setting_fills_defaults_and_refuses_bad_schedules() {
         let key = "work.schedules";
         assert_eq!(spec(key).unwrap().default_value(), json!({}));
+        assert!(spec(key).unwrap().enforced);
         let project = SettingScope::Project(ProjectId::new());
         let (_, v) = check(
             project,
