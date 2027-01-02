@@ -2327,8 +2327,21 @@ pub async fn board(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
     headers: HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Query(mut q): Query<BoardQuery>,
 ) -> UiResult<Response> {
+    if let Some(react) = super::react::page(
+        &state,
+        &session,
+        &headers,
+        "/ui/board",
+        raw.as_deref(),
+        "Board",
+    )
+    .await
+    {
+        return react;
+    }
     q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let filter = board_filter(&*state.store, &q).await?;
     let mut labels = Labels::load(&*state.store).await?;

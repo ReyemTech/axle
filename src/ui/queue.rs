@@ -105,8 +105,22 @@ fn with_project(path: &str, project: Option<ProjectId>) -> String {
 pub(super) async fn queue_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Query(mut q): Query<BoardQuery>,
 ) -> UiResult<Response> {
+    if let Some(react) = super::react::page(
+        &state,
+        &session,
+        &headers,
+        "/ui/board/queue",
+        raw.as_deref(),
+        "Queue",
+    )
+    .await
+    {
+        return react;
+    }
     q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let project = board_filter(&*state.store, &q).await?.map(|p| p.id);
     let labels = Labels::load(&*state.store).await?;

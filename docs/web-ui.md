@@ -653,8 +653,10 @@ change in both themes. It is off by default.
 
 The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
 binary embeds its bundle; a page it has taken over serves the React page, the rest stay
-classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`) and the **task page**
-(`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)).
+classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`), the **task page**
+(`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)), the **Board**
+(`/ui/board`) and the **Queue** (`/ui/board/queue`, see
+[React Board and Queue](#react-board-and-queue)).
 
 - **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
   migrated URL's classic page again; `?classic=1` does it for one request (each React
@@ -725,6 +727,44 @@ classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`) and the **
   to its primary action plus **More actions**; dialogs become bottom sheets below 640 px;
   tables become one card per row; charts stretch to the width. A touch screen gets 44 px
   targets (a mouse keeps the dense sizes), and tooltips also open on a tap or on focus.
+
+### React Board and Queue
+
+The React **Board** shows every column the classic board has (Open with its Requested and
+Blocked by other tasks lanes, Claimed, Blocked, Review, Shipping or one column per delivery
+stage with `ui.board_delivery_layout = stages`, Done), each with its count in words and its
+first `ui.board_column_cap` cards, then **Show N more** (no reload). A **Priority** filter
+sits under the title and stays in the address (`?priority=high`); the project comes from the
+top bar's scope. Each card names its state, short id, project (on an all-projects board) and
+its chips in words (priority, urgent mail, plan awaiting you, blocked by, the delivery stage,
+the lease).
+
+**Move to…** on a card opens the Move sheet, which lists only the moves the card's state
+allows, each saying what it does:
+
+| Card | Moves |
+|---|---|
+| Open | Move to Backlog, Move to Done |
+| Planning | Move to Open (releases the planner) |
+| Claimed, Blocked, Review | Move to Open (releases the claim), Move to Done |
+| In delivery (Shipping) | Move to the next stage, Move to Open, Move to Done (skips the remaining stages) |
+| Work request, Done | none |
+
+There is no drag between columns: the sheet is the path for the mouse, the keyboard and touch
+alike. On a phone (under 640 px) the board is a **list grouped by status**: one collapsible
+group per column, groups with cards open, Done closed. `?phone=columns` shows **one column at a
+time** instead: a row of tabs with each column's count, and the columns side by side with a
+snap swipe between them (the tab follows the swipe).
+
+The React **Queue** lists open tasks by priority in pick order, each row numbered with its
+reason. Drag a row's **Drag** handle with the mouse, or from the keyboard (Space to lift, the
+arrows, Space to drop); or use **Move to top**, **Move up** and **Move down** (shown only where
+the move is possible) and **Clear rank** on a ranked row. A touch screen has no drag: the
+buttons are its path, at 44 px. The move shows at once; the toast says where the task went
+("now 2 of 5 in high priority"), or that the Queue changed meanwhile.
+
+**Open the classic page** (or `?classic=1`) opens the classic Board or Queue, with the Key,
+Ack, New task and the Needs you strip the React pages do not have yet.
 
 ### React UI preview
 

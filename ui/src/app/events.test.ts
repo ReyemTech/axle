@@ -12,6 +12,7 @@ describe("invalidationsFor", () => {
       queryKeys.task("t1"),
       queryKeys.tasks(),
       queryKeys.board(),
+      queryKeys.queue(),
       queryKeys.needs(),
       queryKeys.stats(),
     ]);

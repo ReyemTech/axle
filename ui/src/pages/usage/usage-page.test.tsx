@@ -29,13 +29,6 @@ function serve(failing = false, unpriced = 0) {
     const shell = shellData(path);
     if (shell) return Promise.resolve(shell);
     if (failing) return Promise.resolve({ error: { error: "boom" }, response: json({}, 404) });
-    if (path === "/v1/operator/projects")
-      return Promise.resolve({
-        data: {
-          projects: [{ id: "p1", key: "github.com/acme/api", display_name: "api", hidden: false }],
-        },
-        response: json({}),
-      });
     const rows =
       query?.group === "day"
         ? [

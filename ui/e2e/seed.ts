@@ -5,9 +5,14 @@ import type { APIRequestContext } from "@playwright/test";
 /**
  * Registers an agent session on the e2e server: a token from `axl token create` on the same
  * database (playwright.config.ts), then `POST /v1/register` as the bridge does. Each call
- * makes a new host, so parallel tests never share an agent. Returns the agent id and host.
+ * makes a new host, so parallel tests never share an agent. Registers `project` (a key) on first use.
+ * Returns the agent id and host.
  */
-export async function seedAgent(request: APIRequestContext, host: string) {
+export async function seedAgent(
+  request: APIRequestContext,
+  host: string,
+  project = "github.com/acme/e2e"
+) {
   const token = execFileSync(
     process.env.AXL_E2E_BIN ?? "axl",
     ["token", "create", "--label", `e2e-${host}`],
@@ -22,7 +27,7 @@ export async function seedAgent(request: APIRequestContext, host: string) {
       session_id: randomUUID(),
       host,
       harness: "claude-code",
-      project_key: "github.com/acme/e2e",
+      project_key: project,
     },
   });
   if (!res.ok()) throw new Error(`register: ${res.status()} ${await res.text()}`);

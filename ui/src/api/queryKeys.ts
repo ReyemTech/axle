@@ -21,7 +21,16 @@ export const queryKeys = {
     id === undefined
       ? ([...queryKeys.all, "thread"] as const)
       : ([...queryKeys.all, "thread", id] as const),
-  board: () => [...queryKeys.all, "board"] as const,
+  /** The board; with a filter, that view of it. */
+  board: (project?: string | null, priority?: string | null) =>
+    project === undefined
+      ? ([...queryKeys.all, "board"] as const)
+      : ([...queryKeys.all, "board", project, priority ?? null] as const),
+  /** The Queue; with a project, that project's. */
+  queue: (project?: string | null) =>
+    project === undefined
+      ? ([...queryKeys.all, "queue"] as const)
+      : ([...queryKeys.all, "queue", project] as const),
   inbox: () => [...queryKeys.all, "inbox"] as const,
   chats: () => [...queryKeys.all, "chats"] as const,
   /** Chat's agent list (under `chats`, so `message.created` re-reads it). */
