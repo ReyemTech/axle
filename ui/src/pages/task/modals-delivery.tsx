@@ -4,7 +4,7 @@ import { taskPost, useDispatchTargets } from "@/api/task";
 import { ActionDialog } from "@/components/patterns/action-dialog";
 import { DataTable } from "@/components/patterns/data-table";
 import { CheckField, ChoiceField } from "@/components/patterns/fields";
-import type { MergeStatus, TaskDetail } from "./state";
+import { mergeable, type MergeStatus, type TaskDetail } from "./state";
 import { requestId, useTaskWrite, type ModalProps } from "./write";
 
 type MergePr = MergeStatus["prs"][number];
@@ -17,11 +17,16 @@ export function Merge({
   id,
   open,
   onClose,
-  merge,
+  merge: live,
 }: ModalProps & { merge: MergeStatus | undefined }) {
   // Kept across retries of this press, so a retry cannot merge twice.
   const [request] = useState(requestId);
   const [approve, setApprove] = useState(false);
+  // The stack as reviewed: a live change meanwhile never carries the approval over to it.
+  const [merge, setMerge] = useState(live);
+  if (!merge && live) setMerge(live);
+  const changed =
+    merge !== undefined && live !== undefined && live.fingerprint !== merge.fingerprint;
   const write = useTaskWrite(id, {
     run: () =>
       taskPost("/v1/operator/tasks/{id}/merge", id, {
@@ -33,7 +38,7 @@ export function Merge({
     failure: "Could not merge",
   });
   const label = merge?.button ?? "Merge";
-  const ready = merge?.state === "ready";
+  const ready = mergeable(merge);
   return (
     <ActionDialog
       open={open}
@@ -42,9 +47,25 @@ export function Merge({
       side="sheet"
       submitLabel={label}
       pending={write.isPending}
-      disabled={!ready || (merge.approval_required && !approve)}
+      disabled={!ready || changed || (merge?.approval_required === true && !approve)}
+      {...(changed
+        ? {
+            secondary: {
+              label: "Review the new stack",
+              onSelect: () => {
+                setMerge(live);
+                setApprove(false);
+              },
+            },
+          }
+        : {})}
       onSubmit={() => write.mutate(undefined, { onSuccess: onClose })}
     >
+      {changed ? (
+        <p className="text-body font-semibold text-warn" role="status">
+          The stack changed since you opened this: review it again before merging.
+        </p>
+      ) : null}
       {merge ? (
         <>
           <p className="text-body">

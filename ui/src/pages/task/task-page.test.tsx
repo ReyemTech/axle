@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
@@ -22,7 +22,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function serve(d: TaskDetail, merge?: MergeStatus) {
+function serve(d: TaskDetail, merge?: MergeStatus | (() => MergeStatus)) {
   const ok = (data: unknown) => Promise.resolve({ data, response: json({}) });
   vi.spyOn(api, "GET").mockImplementation(((path: string) => {
     const shell = shellData(path);
@@ -44,7 +44,7 @@ function serve(d: TaskDetail, merge?: MergeStatus) {
         events: [{ id: "e1", kind: "plan_submitted", at: "2027-01-02T09:10:00Z", agent_id: AGENT }],
       });
     if (path.endsWith("/children")) return ok({ tasks: [] });
-    if (path.endsWith("/merge")) return ok(merge);
+    if (path.endsWith("/merge")) return ok(typeof merge === "function" ? merge() : merge);
     if (path.endsWith("/dispatch-targets"))
       return ok({ agents: [{ agent: AGENT, host: "build-01", harness: "codex" }], fleet: [] });
     return Promise.resolve({ error: { error: "unknown" }, response: json({}, 404) });
@@ -145,6 +145,29 @@ describe("TaskPage", () => {
     expect(submit).toBeDisabled();
     await userEvent.click(within(dialog).getByRole("checkbox"));
     expect(submit).toBeEnabled();
+  });
+
+  it("drops the approval when the stack changes under the open modal", async () => {
+    let now = mergeStatus({ approval_required: true });
+    const spy = serve(held({ status: "review" }, { prs: [PR] }), () => now);
+    const { client } = renderApp(<TaskPage id={TASK_ID} />);
+    const dialog = await openModal("Merge…", "Merge");
+    await userEvent.click(within(dialog).getByRole("checkbox"));
+    const submit = within(dialog).getByRole("button", { name: "Merge 2 PRs" });
+    expect(submit).toBeEnabled();
+    now = mergeStatus({ approval_required: true, fingerprint: "fp2" });
+    await act(() => client.invalidateQueries());
+    expect(await within(dialog).findByText(/The stack changed/)).toBeInTheDocument();
+    expect(submit).toBeDisabled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Review the new stack" }));
+    expect(within(dialog).getByRole("checkbox")).not.toBeChecked();
+    await userEvent.click(within(dialog).getByRole("checkbox"));
+    await userEvent.click(within(dialog).getByRole("button", { name: "Merge 2 PRs" }));
+    await waitFor(() => {
+      expect(post(spy, "/v1/operator/tasks/{id}/merge")).toEqual([
+        expect.objectContaining({ fingerprint: "fp2", approve_high_risk: true }),
+      ]);
+    });
   });
 
   it("answers the question with one of its choices", async () => {
