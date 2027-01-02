@@ -258,6 +258,10 @@ impl Store for PostgresStore {
         PostgresStore::ping(self).await
     }
 
+    fn scope_id(&self) -> ScopeId {
+        self.db.scope_id()
+    }
+
     async fn insert_token(
         &self,
         id: TokenId,

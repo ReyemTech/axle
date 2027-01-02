@@ -57,6 +57,9 @@ async fn ui_api_mount_reads_with_the_cookie_alone() {
     let me: serde_json::Value = serde_json::from_str(&me.body).unwrap();
     assert_eq!(me["role"], "owner", "{me}");
     assert_eq!(me["label"], "web UI");
+    // The store's own scope, by id, as a bearer request in it would carry.
+    assert_eq!(me["scope"]["id"], app.state.store.scope_id().to_string());
+    assert_eq!(me["scope"]["name"], "default");
 }
 
 #[tokio::test]

@@ -130,6 +130,10 @@ impl Store for PausingStore {
         self.inner.ping().await
     }
 
+    fn scope_id(&self) -> axle::domain::ScopeId {
+        self.inner.scope_id()
+    }
+
     async fn insert_token(
         &self,
         id: TokenId,

@@ -168,14 +168,16 @@ async fn as_owner(State(state): State<AppState>, mut req: Request, next: Next) -
             return ApiError::new(StatusCode::FORBIDDEN, "origin_refused").into_response();
         }
     }
-    // shortcut: an embedder's state names its scope; `axl serve` serves only `default`, and
-    // the store has no accessor for its scope's id, so the name stands in for it.
-    let scope = state
-        .scope_id
-        .map_or_else(|| DEFAULT_SCOPE.to_string(), |s| s.to_string());
+    // The scope this state's store serves: the UI's own, as for every classic page. Its id
+    // is the one a bearer request in it carries, so event ids match across the two mounts.
+    let id = state.store.scope_id();
+    let name = match state.scope_id {
+        Some(embedded) => embedded.to_string(),
+        None => DEFAULT_SCOPE.to_string(),
+    };
     req.extensions_mut().insert(RequestScope(GrantedScope {
-        id: scope,
-        name: DEFAULT_SCOPE.to_string(),
+        id: id.to_string(),
+        name,
     }));
     req.extensions_mut().insert(Operator {
         token: TokenId::from(UI_SESSION_TOKEN),

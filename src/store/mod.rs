@@ -223,6 +223,9 @@ pub trait Store: Send + Sync {
     /// A trivial round trip, for the readiness probe.
     async fn ping(&self) -> StoreResult<()>;
 
+    /// The scope every operation of this handle runs in.
+    fn scope_id(&self) -> ScopeId;
+
     // ---- tokens ----
 
     /// Stores a new token by the hex SHA-256 `hash` of its plaintext.
