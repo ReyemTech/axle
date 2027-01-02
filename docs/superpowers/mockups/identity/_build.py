@@ -469,7 +469,7 @@ def frame(screen, variant, theme, render=None, note=""):
     if v.p:
         css += '\n<link rel="stylesheet" href="../css/proposed.css">'
         toggle = ('<div class="p-mock-bar"><strong>Proposed</strong> · mockup, fake data · '
-                  '<label><input type="checkbox" id="inter"> Body in Inter (Decision B2)</label></div>')
+                  'approved 2027-01-02</div>')
     else:
         toggle = '<div class="p-mock-bar is-current"><strong>Current</strong> · today\'s static/app.css, fake data</div>'
     active = {"needs": "needs", "task": "board", "board": "board"}[screen]
@@ -537,7 +537,6 @@ Each compare page stacks the current identity (today's <code>static/app.css</cod
 <li><strong>Icons beside words</strong>: lucide chevrons on More, Key and disclosures, external-link on PR links, search on "Search or jump". No icon alone, none for state.</li>
 <li><strong>Live-change highlight</strong>: the claimed "Checkout" card shows the highlight as the static 2px left rule the reduced-motion mode uses, plus its words ("changed just now").</li>
 <li><strong>Layout</strong>: Needs you as one dense row per item. The Task page shows only the actions valid in its state, in the head card (most likely next step as primary, rarer ones under More actions, Cancel last); input happens in modals and the panels are read-only. The task compare page shows three states: plan waiting on you (Approve plan modal open), in PR with CI green (Merge modal open) and blocked on you with a question.</li>
-<li><strong>Body font</strong> (Decision B): tick "Body in Inter" at the top of a proposed frame to compare with the system sans.</li>
 </ul>
 <p class="muted">The logo, palette, signal aspects, density and dark themes are unchanged on purpose: the review recommends keeping them.</p>
 </body></html>

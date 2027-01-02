@@ -220,13 +220,11 @@ components:
 
 # Design System: axle
 
-> **Proposal, pending owner decision** (`axl-eefc3a89`, see
-> `docs/superpowers/specs/2027-01-02-visual-identity-review.md`). This revision keeps the
-> identity and changes four things for the React UI: the `overlay` elevation for floating
-> layers (The Flat Page Rule), two `motion` tokens, lucide icons beside words (Iconography),
-> and the 3px radius folded into 4px (`rounded.sm`). After the owner's first look it also makes page actions state-driven: only the actions valid in the current state, in the PageHead card, with input in modals and read-only panels (The State-Driven Actions Rule, under Layout). `static/app.css` is unchanged until the
-> React pages replace it; until the owner decides, the server-rendered UI follows the
-> previous rules (flat everywhere, 3px fields and chips, no icons, no motion).
+> Identity review approved 2027-01-02 (`axl-eefc3a89`,
+> `docs/superpowers/specs/2027-01-02-visual-identity-review.md`). The overlay elevation,
+> motion tokens, icons beside words, the 4px `rounded.sm` and The State-Driven Actions Rule
+> apply to the React UI. The server-rendered UI (`static/app.css`) keeps its 3px corners,
+> flat overlays, no icons and no motion until the React pages replace it.
 
 ## Overview
 
@@ -318,7 +316,7 @@ The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the
 
 A single 1440px-max page with 16px padding (12px on phones). The board is a horizontal grid of five columns (open, claimed, blocked, review, done), each at least 220px wide, 8px gutters, scrolling horizontally with scroll-snap; at 520px and below each column is 86vw with mandatory snap. Task page is a content column plus a 260 to 340px actions column (32px gap), collapsing to one column at 820px. Inbox is a 2fr/3fr list-and-reader split with 24px gap, also collapsing at 820px, with the reader first when open. Overview agent rows are a five-column grid that reflows at 1100px and again at 520px.
 
-**The State-Driven Actions Rule** (proposal). A page shows only the actions valid for its subject's current state, all in its PageHead card beside the title (they wrap under it at 820px and below): usually two to four buttons, the most likely next step as the primary button. Rarer actions still valid in that state go in a **More actions** menu (a DropdownMenu on the Overlay surface, labelled in words, never a bare "⋯"), with Cancel last below a divider in danger text. No action sits anywhere else on the page: content panels (plan, question, delivery, evidence) are read-only views, and the fact line's values (priority, size, project) are plain text, edited through **Details…** or the action's modal. An action that needs input opens a modal (a Dialog, or a Sheet for large content such as a plan or a merge stack) whose title is the action's verb; it traps focus, Esc closes it, it has a labelled **Close** button, and its submit button repeats the verb ("Merge 2 PRs"). A one-step action with no input runs at once and confirms with a toast, with **Undo** where the API can undo it. The thread's composer is the one inline input: posting is the commonest act and stays zero clicks away.
+**The State-Driven Actions Rule.** A page shows only the actions valid for its subject's current state, all in its PageHead card beside the title (they wrap under it at 820px and below): usually two to four buttons, the most likely next step as the primary button. Rarer actions still valid in that state go in a **More actions** menu (a DropdownMenu on the Overlay surface, labelled in words, never a bare "⋯"), with Cancel last below a divider in danger text. No action sits anywhere else on the page: content panels (plan, question, delivery, evidence) are read-only views, and the fact line's values (priority, size, project) are plain text, edited through **Details…** or the action's modal. An action that needs input opens a modal (a Dialog, or a Sheet for large content such as a plan or a merge stack) whose title is the action's verb; it traps focus, Esc closes it, it has a labelled **Close** button, and its submit button repeats the verb ("Merge 2 PRs"). A one-step action with no input runs at once and confirms with a toast, with **Undo** where the API can undo it. The thread's composer is the one inline input: posting is the commonest act and stays zero clicks away.
 
 Task page actions by state:
 
@@ -344,7 +342,7 @@ Spacing rhythm is 4, 8, 12, 16, 24. Card stacks use 8px gaps; sections separate 
 Flat pages. Depth on the page is tonal: ground, then the band (a darker or lighter wash for a column), then the card sitting on it with a 1px border. Layers that float over other content (the board Key popover, picker and combobox lists, menus, tooltips, dialogs, toasts, the command palette) use the Overlay surface, a 1px Rule Strong border and the one `overlay` elevation (light: `0 6px 20px rgb(16 36 59 / 0.14), 0 1px 3px rgb(16 36 59 / 0.10)`; dark: `0 6px 20px rgb(0 0 0 / 0.40)` on the lighter Overlay tone). State changes show as border or background shifts (card hover darkens the border; a blocked card turns soft red), not lift.
 
 ### Named Rules
-**The Flat Page Rule.** Nothing on the page casts a shadow: cards, columns, panels, lists, inputs and buttons separate by tone and 1px borders. The `overlay` elevation is the only `box-shadow`, and only a layer that floats over other content carries it. It never means state. (Replaces The Flat Always Rule; if the owner chooses flat everywhere, overlays keep the Overlay surface with a 2px Rule Strong border instead.)
+**The Flat Page Rule.** Nothing on the page casts a shadow: cards, columns, panels, lists, inputs and buttons separate by tone and 1px borders. The `overlay` elevation is the only `box-shadow`, and only a layer that floats over other content carries it. It never means state. (Replaces The Flat Always Rule.)
 
 **The Selected Is An Outline Rule.** Keyboard selection and focus are a 2px ink (or focus-blue) outline with a 1px offset, never a fill.
 
@@ -403,7 +401,7 @@ A **No progress** card (key `no-progress`) is Axle's own text, not framed peer t
 Autonomy never speaks by colour alone. The board bar carries one chip, outlined and quiet when running ("Autonomy: pick up · Claude 5h 62% · week 81%") and Caution Amber outlined when held ("Autonomy held · Claude week 81%", "· no limit reading"); across projects it counts ("Autonomy on in 2 projects · 1 held"). A held project adds **autonomy held** to the top bar (the blocked glyph plus the words). A card being resumed carries an amber outlined "nudge 2 of 3" chip. On Projects, the Autonomy panel's summary carries the "held: …" chip; account lines at the limit read "— holding" and turn amber. While autonomy is off for the scope in view, a source banner under the top bar says so in words ("Autonomy off: …") with two labelled secondary buttons, **Enable for this project** and **Enable for all projects**.
 
 ### Plan panel
-(Proposal: in the React task page this panel is a read-only view and Approve plan… / Request changes… open modals from the head card; see The State-Driven Actions Rule.) On the task page, above the lease: the latest plan as peer text in a card-filled box. While it awaits the human the panel takes the Needs-you treatment (warn soft fill, 2px amber border, warn title with the plan-awaiting glyph) and carries Approve plan plus a Request changes form with a required note.
+(In the React task page this panel is a read-only view, and Approve plan… and Request changes… open modals from the head card; see The State-Driven Actions Rule.) On the task page, above the lease: the latest plan as peer text in a card-filled box. While it awaits the human the panel takes the Needs-you treatment (warn soft fill, 2px amber border, warn title with the plan-awaiting glyph) and carries Approve plan plus a Request changes form with a required note.
 
 ### Columns
 - **Band:** tinted wash, 6px radius, min-height 160px. Header is 40px with a 2px ink bottom rule, the column's aspect glyph, an uppercase label and a count at the right. The 2px head rules join into one continuous line across the board: each non-last head extends 8px into the gutter with a 2px by 10px vertical joint, so gutters read as junctions between blocks.

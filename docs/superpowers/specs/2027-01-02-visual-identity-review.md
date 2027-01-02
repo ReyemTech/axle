@@ -1,8 +1,16 @@
 # Visual identity review for the React web UI
 
-Task `axl-eefc3a89`, under the React web UI epic `axl-e33fb271`. Status: **proposal, pending
-owner decision**. The matching `DESIGN.md` changes are on the same branch and carry the same
-status note.
+Task `axl-eefc3a89`, under the React web UI epic `axl-e33fb271`.
+
+**Decided 2027-01-02:** the owner approved **A1, B1, C1 and D1** and The State-Driven
+Actions Rule as drawn.
+- **A1:** the lowercase `axle` wordmark stays in Manrope.
+- **B1:** body text stays in the system sans.
+- **C1:** one `overlay` shadow, on floating layers only.
+- **D1:** a written grant for the brand assets.
+
+D1 and A1's outlined wordmark in the lockup SVGs are requested from the HivePipe/branding
+project. `DESIGN.md` carries the approved rules.
 
 The owner's brief: do not change the visual identity for its own sake, but check whether we
 should, and follow HivePipe/Branding for the logo and typography.
@@ -81,8 +89,7 @@ nothing, renders natively at 12.5 to 14px on every OS, and has tabular numerals 
 SF, Segoe and Roboto. Inter (`@fontsource-variable/inter` 6.0.3, `inter-latin-wght-normal.woff2`,
 **49.3 KB**, OFL 1.1) would make the body look the same on every OS and match the guide's
 first choice. It would also triple the font weight on a page whose budget `PRODUCT.md` keeps
-small. See **Decision B**. The mockups have a checkbox that switches the proposed body to
-Inter, so the owner can see both.
+small. See **Decision B** (decided: B1, system sans).
 
 **How fonts are vendored (both options):**
 
@@ -341,8 +348,6 @@ briefs, not identity rules, and each keeps or raises density:
 - The data is fake.
 - Serve locally: `python3 -m http.server 4180 --bind 127.0.0.1 --directory
   docs/superpowers/mockups/identity`.
-- The proposed frames have a "Body in Inter" checkbox (CSS `:has()`, no script) for
-  Decision B.
 - `_build.py` regenerates the frames.
 
 ## Owner decisions

@@ -2,14 +2,6 @@
    of app-4px.css (static/app.css with every 3px corner at 4px). Tokens first, then the few
    places the proposal changes. */
 
-@font-face {
-  font-family: "Inter";
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: swap;
-  src: url("fonts/inter-latin-wght-normal.woff2") format("woff2");
-}
-
 :root {
   --overlay: #ffffff;
   --shadow-overlay: 0 6px 20px rgb(16 36 59 / 0.14), 0 1px 3px rgb(16 36 59 / 0.10);
@@ -20,8 +12,6 @@
   --overlay: #1b3350;
   --shadow-overlay: 0 6px 20px rgb(0 0 0 / 0.40);
 }
-/* Decision B2 preview: the body in Inter instead of the system sans. */
-:root:has(#inter:checked) { --font: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 
 /* Overlay elevation: only layers that float over content (The Flat Page Rule). */
 .key-list, .has-tip:not([data-tip-off]):is(:hover, :focus-within) > .tip {
