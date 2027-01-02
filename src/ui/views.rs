@@ -31,8 +31,6 @@ pub use crate::service::board::DONE_COLUMN_LIMIT;
 pub const DENSITY_COOKIE: &str = "axl_density";
 /// Replaced with the requesting session's token after reading or rendering a cached fragment.
 pub(super) const CSRF_PLACEHOLDER: &str = "__AXL_BOARD_CSRF_PLACEHOLDER__";
-/// The overview shows agents seen within this window.
-pub const AGENT_WINDOW: Duration = Duration::hours(24);
 /// The deepest parent chain the live stream walks up to find a card.
 const MAX_DEPTH: usize = 16;
 

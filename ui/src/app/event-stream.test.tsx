@@ -75,7 +75,7 @@ describe("EventStreamProvider", () => {
       s?.onmessage?.({ data: "not json" });
     });
     await flush();
-    expect(spy).toHaveBeenCalledTimes(5);
+    expect(spy).toHaveBeenCalledTimes(7);
     expect(spy).toHaveBeenCalledWith({ queryKey: queryKeys.task("t") });
     spy.mockClear();
     act(() => s?.listeners.get("reset")?.());

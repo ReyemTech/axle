@@ -22,6 +22,9 @@ export function invalidationsFor(event: PublicEvent): QueryKey[] {
         queryKeys.board(),
         queryKeys.needs(),
         queryKeys.stats(),
+        // Home: an agent's current task, and what finished.
+        queryKeys.agents(),
+        queryKeys.recent(),
       ];
     case "message.created":
       // The event names the message, not its task: every open thread re-reads. A message to

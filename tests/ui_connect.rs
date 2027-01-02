@@ -28,6 +28,8 @@ async fn app_with(vars: &'static [(&'static str, &'static str)]) -> App {
     let clock = Arc::new(TestClock::new(datetime!(2026-11-27 9:00 UTC)));
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
+        // The classic Home: these tests read its HTML.
+        "AXL_UI_REACT" => Some("off".into()),
         "AXL_ADMIN_SECRET" => Some(SECRET.into()),
         _ => vars
             .iter()

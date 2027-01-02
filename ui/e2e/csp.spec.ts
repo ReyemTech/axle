@@ -36,6 +36,9 @@ for (const path of PAGES) {
       await page.getByRole("searchbox", { name: "Search agents" }).fill("nobody");
       // "No agent matches.", or "No agents yet." before another test has seeded one.
       await expect(page.getByRole("status").filter({ hasText: /^No agent/ })).toBeVisible();
+    } else if (path === "/ui/") {
+      await page.getByRole("button", { name: "Refresh" }).first().click();
+      await expect(page.getByText("Nothing finished in the last 2 hours.")).toBeVisible();
     } else {
       await page.getByRole("combobox").first().click();
       await page.getByRole("option", { name: "Last 30 days" }).click();

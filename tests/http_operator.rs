@@ -931,6 +931,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/usage", "teammate"),
     ("get", "/v1/operator/usage/breakdown", "teammate"),
     ("get", "/v1/operator/stats", "teammate"),
+    ("get", "/v1/operator/agents", "teammate"),
+    ("get", "/v1/operator/recent", "teammate"),
     ("get", "/v1/operator/wake-pause", "teammate"),
     ("get", "/v1/operator/events", "teammate"),
     ("post", "/v1/operator/chats/agents/{id}/read", "device"),
@@ -3994,3 +3996,105 @@ stream_matrix!(
         }
     }
 );
+// `agents` and `recent` (the React Home): agents seen in the last 24 hours with their
+// current task, live then stale, scoped by `?project=`; and tasks done in the last two hours.
+stream_matrix!(home_agents_and_recent, untuned, |app: App| async move {
+    let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+    app.agent(WEB, "mbp").await;
+    app.clock.advance(Duration::seconds(1));
+    let infra = app.agent(INFRA, "mac").await;
+    let new = |title: &str| NewTask {
+        project_id: infra.agent.project_id.unwrap(),
+        title: title.into(),
+        requires_plan: Some(false),
+        ..NewTask::default()
+    };
+    let held = app
+        .state
+        .tasks
+        .create(Caller::Human, new("Rotate the keys"))
+        .await
+        .unwrap();
+    app.state.tasks.claim(&infra, held.id).await.unwrap();
+    let done = app
+        .state
+        .tasks
+        .create(Caller::Human, new("Ship the fix"))
+        .await
+        .unwrap();
+    app.state.tasks.claim(&infra, done.id).await.unwrap();
+    app.state
+        .tasks
+        .complete(
+            &infra,
+            done.id,
+            axle::service::tasks::Completion {
+                summary: "done".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let (status, body) = app
+        .call("GET", "/v1/operator/agents", Some(&viewer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let agents = body["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2, "{body}");
+    // Most recently seen first.
+    assert_eq!(agents[0]["host"], "mac");
+    assert_eq!(agents[0]["harness"], "claude-code");
+    assert_eq!(agents[0]["live"], true);
+    assert_eq!(agents[0]["current_task"]["title"], "Rotate the keys");
+    assert_eq!(agents[1]["host"], "mbp");
+    assert_eq!(agents[1]["current_task"], Value::Null);
+
+    let (_, scoped) = app
+        .call(
+            "GET",
+            &format!("/v1/operator/agents?project={INFRA}"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(scoped["agents"].as_array().unwrap().len(), 1, "{scoped}");
+    let (status, _) = app
+        .call(
+            "GET",
+            "/v1/operator/agents?project=nope",
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, recent) = app
+        .call("GET", "/v1/operator/recent", Some(&viewer), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{recent}");
+    let tasks = recent["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 1, "{recent}");
+    assert_eq!(tasks[0]["title"], "Ship the fix");
+    assert_eq!(tasks[0]["owner"], "claude-code@mac");
+    let (_, other) = app
+        .call(
+            "GET",
+            &format!("/v1/operator/recent?project={WEB}"),
+            Some(&viewer),
+            None,
+        )
+        .await;
+    assert_eq!(other["tasks"], json!([]), "{other}");
+
+    // Past the presence window an agent is stale, past two hours nothing is recent.
+    app.clock.advance(Duration::hours(3));
+    let (_, later) = app
+        .call("GET", "/v1/operator/agents", Some(&viewer), None)
+        .await;
+    assert_eq!(later["agents"][0]["live"], false, "{later}");
+    let (_, later) = app
+        .call("GET", "/v1/operator/recent", Some(&viewer), None)
+        .await;
+    assert_eq!(later["tasks"], json!([]), "{later}");
+});

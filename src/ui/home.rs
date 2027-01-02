@@ -29,30 +29,23 @@ use axum::Extension;
 use axum::extract::{Query, State};
 use axum::response::Response;
 use serde::Deserialize;
+use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
 use super::activity::{FinishedRow, finished_rows};
 use super::components::{ConfirmDialog, Nav, Shell};
 use super::needs::{Class, NeedCard};
 use super::transport::Snapshot;
-use super::views::{
-    AGENT_WINDOW, BoardQuery, Labels, ProjectLabel, UiResult, ago, board_filter, html,
-};
+use super::views::{BoardQuery, Labels, ProjectLabel, UiResult, ago, board_filter, html};
 use crate::domain::{AgentId, ProjectId, SessionId, Task, TaskId, TaskStatus, WaitingOn};
 use crate::http::AppState;
 use crate::service::settings;
-use crate::store::{DoneFilter, TaskFilter, TaskOrder};
 
 /// Needs you rows Home shows; the rest are a link away.
 pub const NEEDS_SHOWN: usize = 5;
 /// Stuck rows Home shows.
 pub const STUCK_SHOWN: usize = 6;
-/// Recent lists tasks finished within this window ...
-pub const RECENT_WINDOW: Duration = Duration::hours(2);
-/// ... at most this many.
-pub const RECENT_LIMIT: u32 = 8;
 
 #[derive(Deserialize, Default)]
 pub struct HomeQuery {
@@ -428,10 +421,8 @@ async fn panel_of(
     // Only sessions heard from recently enough to count: live ones for the project rows, and
     // those within `AGENT_WINDOW` for the agent rows (each agent's latest session decides,
     // and it is the one with the newest heartbeat, so the older ones are never needed).
-    let sessions = state
-        .store
-        .list_live_sessions(live_since.min(now - AGENT_WINDOW))
-        .await?;
+    let sessions =
+        crate::service::home::sessions(&*state.store, now, state.config.presence_stale).await?;
 
     // Tasks by state, per home project.
     let mut counts: HashMap<ProjectId, [usize; 5]> = HashMap::new();
@@ -443,25 +434,18 @@ async fn panel_of(
         (TaskStatus::Review, 3),
         (TaskStatus::Delivering, 4),
     ];
-    // Each agent's most recently updated held task.
-    let mut held: HashMap<AgentId, (OffsetDateTime, String)> = HashMap::new();
+    let mut tasks = Vec::new();
     for (status, col) in columns {
         for t in labels.tasks_in(status).await? {
             counts.entry(t.project_id).or_default()[col] += 1;
-            if status == TaskStatus::Open || status == TaskStatus::Delivering {
-                continue;
-            }
-            let Some(owner) = t.owner_agent_id else {
-                continue;
-            };
-            match held.get(&owner) {
-                Some((at, _)) if *at > t.updated_at => {}
-                _ => {
-                    held.insert(owner, (t.updated_at, t.title));
-                }
-            }
+            tasks.push(t);
         }
     }
+    // Each agent's most recently updated held task.
+    let held: HashMap<AgentId, String> = crate::service::home::held_by(&tasks)
+        .into_iter()
+        .map(|(a, t)| (a, t.title.clone()))
+        .collect();
 
     // Live agents per project.
     let mut live_by: HashMap<ProjectId, HashSet<AgentId>> = HashMap::new();
@@ -535,18 +519,7 @@ async fn panel_of(
     let (live, stale) = agents(state, labels, scope, csrf, &sessions, held, now).await?;
 
     // Finished in the last two hours.
-    let mut recent = state
-        .store
-        .list_tasks(&TaskFilter {
-            project: scope.id,
-            status: Some(TaskStatus::Done),
-            order: TaskOrder::DoneNewest,
-            limit: Some(RECENT_LIMIT),
-            done: DoneFilter::Any,
-            ..TaskFilter::default()
-        })
-        .await?;
-    recent.retain(|t| t.done_at.is_some_and(|d| d >= now - RECENT_WINDOW));
+    let recent = crate::service::home::recently_finished(&*state.store, scope.id, now).await?;
     let recent = finished_rows(labels, &recent, now, |_| "done").await?;
     let delivery = crate::service::process_metrics::summary(&*state.store, scope.id, now)
         .await?
@@ -577,87 +550,41 @@ async fn agents(
     scope: &Scope,
     csrf: &str,
     sessions: &[(crate::domain::Agent, crate::domain::Session)],
-    mut held: HashMap<AgentId, (OffsetDateTime, String)>,
+    mut held: HashMap<AgentId, String>,
     now: OffsetDateTime,
 ) -> UiResult<(Vec<AgentRow>, Vec<AgentRow>)> {
-    let live_since = now - state.config.presence_stale;
-    let mut latest: HashMap<AgentId, (&crate::domain::Agent, OffsetDateTime, SessionId)> =
-        HashMap::new();
-    let mut active_at: HashMap<SessionId, OffsetDateTime> = HashMap::new();
-    let mut account: HashMap<SessionId, &str> = HashMap::new();
-    for (agent, session) in sessions {
-        if !scope.holds(agent.project_id) {
-            continue;
-        }
-        let seen = session.last_heartbeat_at;
-        active_at.insert(session.id, session.last_tool_call_at);
-        if let Some(name) = &session.account_name {
-            account.insert(session.id, name);
-        }
-        let entry = latest.entry(agent.id).or_insert((agent, seen, session.id));
-        if seen > entry.1 {
-            entry.1 = seen;
-            entry.2 = session.id;
-        }
-    }
-    let mut recent: Vec<_> = latest
-        .into_values()
-        .filter(|(_, seen, _)| *seen >= now - AGENT_WINDOW)
-        .collect();
-    recent.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| a.0.harness.cmp(&b.0.harness))
-            .then_with(|| a.0.host.cmp(&b.0.host))
-    });
-    let ids: Vec<SessionId> = recent.iter().map(|(_, _, s)| *s).collect();
-    if ids.is_empty() {
+    let seen = crate::service::home::agents_seen(
+        &*state.store,
+        sessions,
+        scope.id,
+        now,
+        state.config.presence_stale,
+    )
+    .await?;
+    if seen.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    let tools: HashMap<SessionId, String> = state
-        .store
-        .session_tools(&ids)
-        .await?
-        .into_iter()
-        .map(|t| (t.session, t.tool))
-        .collect();
-    let wakes: HashMap<SessionId, crate::domain::WakeAttempt> = state
-        .store
-        .last_wakes_sent(&ids)
-        .await?
-        .into_iter()
-        .filter_map(|w| Some((w.session_id?, w)))
-        .collect();
-    let runtime: HashMap<SessionId, crate::store::SessionRuntime> = state
-        .store
-        .session_runtime(&ids)
-        .await?
-        .into_iter()
-        .map(|r| (r.session_id, r))
-        .collect();
+    let ids: Vec<SessionId> = seen.iter().map(|a| a.session.id).collect();
     let handoffs = state.store.handoffs_of_sessions(&ids).await?;
-    let mut served: HashMap<SessionId, Vec<String>> = HashMap::new();
-    for x in state.store.session_skills(&ids).await? {
-        let commit = &x.commit[..x.commit.len().min(7)];
-        served.entry(x.session).or_default().push(format!(
-            "{} {} from {}@{commit}",
-            x.name, x.digest, x.source
-        ));
-    }
-    let wake_tasks: Vec<TaskId> = wakes.values().filter_map(|w| w.task_id).collect();
+    let wake_tasks: Vec<TaskId> = seen
+        .iter()
+        .filter_map(|a| a.wake.as_ref()?.task_id)
+        .collect();
     labels.prefetch_titles(&wake_tasks).await?;
     let all = settings::all_effective(&*state.store).await?;
     // One read for every row's "handles" (enabled jobs with a pin are few).
     let jobs = state.store.list_pinned_standing_jobs().await?;
 
     let (mut live, mut stale) = (Vec::new(), Vec::new());
-    for (agent, seen, session) in recent {
+    for a in seen {
+        let (agent, session, seen) = (a.agent, a.session.id, a.session.last_heartbeat_at);
         labels.know_agent(agent);
-        let activity = match (active_at.get(&session), tools.get(&session)) {
-            (Some(at), Some(tool)) => format!("last activity {} · {tool}", ago(now, *at)),
-            (Some(at), None) => format!("last activity {}", ago(now, *at)),
-            (None, _) => String::new(),
+        let at = a.session.last_tool_call_at;
+        let activity = match &a.tool {
+            Some(tool) => format!("last activity {} · {tool}", ago(now, at)),
+            None => format!("last activity {}", ago(now, at)),
         };
-        let woken = match wakes.get(&session) {
+        let woken = match &a.wake {
             Some(w) => {
                 let task = match w.task_id {
                     Some(t) => labels.task_title(t).await?,
@@ -673,8 +600,8 @@ async fn agents(
         let label = labels.agent_label(agent.id).await?;
         let handoff = super::handoff::session_panel_from(&handoffs, agent.id, session, &label, now);
         let threshold = all.get(agent.project_id).handoff().context_percent;
-        let context = super::handoff::context_chip_from(runtime.get(&session), threshold, now);
-        let is_live = seen >= live_since;
+        let context = super::handoff::context_chip_from(a.runtime.as_ref(), threshold, now);
+        let is_live = a.live;
         let action = match handoff.as_ref().filter(|h| h.live) {
             Some(h) => Some(
                 ConfirmDialog::new(
@@ -703,8 +630,8 @@ async fn agents(
             id: agent.id.to_string(),
             project: agent.project_id.map(|p| labels.project(p)),
             label,
-            account: account.get(&session).map(|n| n.to_string()),
-            current_task: held.remove(&agent.id).map(|(_, title)| title),
+            account: a.session.account_name.clone(),
+            current_task: held.remove(&agent.id),
             live: is_live,
             last_seen: ago(now, seen),
             last_seen_at: seen.format(&Rfc3339).unwrap_or_default(),
@@ -724,7 +651,7 @@ async fn agents(
                     .collect();
                 (!names.is_empty()).then(|| names.join(", "))
             },
-            skills: served.remove(&session).map(|v| v.join(", ")),
+            skills: (!a.skills.is_empty()).then(|| a.skills.join(", ")),
         };
         if is_live {
             live.push(row);
@@ -750,12 +677,19 @@ struct HomePage {
     counters_page: String,
 }
 
-/// `GET /ui/`: Home.
+/// `GET /ui/`: Home (the React page unless `AXL_UI_REACT=off` or `?classic=1`).
 pub async fn home(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     Query(q): Query<HomeQuery>,
 ) -> UiResult<Response> {
+    if let Some(react) =
+        super::react::page(&state, &session, &headers, "/ui/", raw.as_deref(), "Home").await
+    {
+        return react;
+    }
     let scope = Scope::of(&state, &session, q.project).await?;
     let mut labels = Labels::load(&*state.store).await?;
     let attention = attention_of(&state, &mut labels, &scope, session.csrf.clone()).await?;

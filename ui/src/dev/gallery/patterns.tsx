@@ -1,12 +1,14 @@
 import { useState } from "react";
 import type { components } from "@/api/schema";
 import { useUsage } from "@/api/usage";
+import { AgentRow } from "@/components/patterns/agent-row";
 import { ConfirmDialog } from "@/components/patterns/confirm-dialog";
 import { DataTable, type Column } from "@/components/patterns/data-table";
 import { EmptyState } from "@/components/patterns/empty-state";
 import { FormField } from "@/components/patterns/form-field";
 import { PageHead } from "@/components/patterns/page-head";
 import { ProjectPicker, type Project } from "@/components/patterns/project-picker";
+import { HiddenRows, RowList } from "@/components/patterns/row-list";
 import { StateLabel } from "@/components/patterns/state-label";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -148,6 +150,54 @@ export function Patterns() {
           />
           <DataTable columns={usageColumns} rows={[]} rowKey={() => ""} empty="No usage yet" />
           <DataTable columns={usageColumns} rows={[]} rowKey={() => ""} empty="" loading />
+        </div>
+      </Section>
+      <Section title="RowList, AgentRow and HiddenRows">
+        <div className="flex w-full flex-col gap-sm">
+          <RowList
+            label="Sample agents"
+            rows={[
+              {
+                key: "long",
+                content: (
+                  <AgentRow
+                    live
+                    words={{
+                      who: "claude-code@macmini-build-host",
+                      seen: "seen just now",
+                      details: [
+                        "last activity 1 min ago · Bash",
+                        "skills served: review 1a2b3c4d5e6f from acme/skills@b1c2d3e, plan 9f8e7d6c5b4a from acme/skills@b1c2d3e",
+                      ],
+                    }}
+                    account="work"
+                    project="reyemtech › axle"
+                    task={{
+                      href: "#",
+                      title:
+                        "A long task title that runs past the width of the row and wraps onto a second line",
+                    }}
+                    chatHref="#"
+                  />
+                ),
+              },
+            ]}
+          />
+          <HiddenRows
+            label="Show 1 stale"
+            rows={[
+              {
+                key: "stale",
+                content: (
+                  <AgentRow
+                    live={false}
+                    words={{ who: "codex@mbp", seen: "seen 3 h ago", details: [] }}
+                    chatHref="#"
+                  />
+                ),
+              },
+            ]}
+          />
         </div>
       </Section>
       <Section title="Sortable (drag and drop)">

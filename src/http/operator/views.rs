@@ -477,10 +477,11 @@ pub struct ConversationQuery {
     pub before: Option<String>,
 }
 
-/// `GET /v1/operator/settings` and `/autonomy`.
+/// `GET /v1/operator/settings`, `/autonomy`, `/agents` and `/recent`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ProjectQuery {
-    /// A project key; absent: your defaults (settings) or every project (autonomy).
+    /// A project key (or id for `agents` and `recent`); absent: your defaults (settings) or
+    /// every project.
     #[serde(default)]
     pub project: Option<String>,
 }
@@ -1219,6 +1220,66 @@ pub struct Stats {
     pub tasks: std::collections::BTreeMap<String, u64>,
     /// Your unread mail.
     pub unread: u32,
+}
+
+/// A task named by id and title.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskRef {
+    pub id: String,
+    pub title: String,
+}
+
+/// One agent seen in the last 24 hours, through its latest session.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AgentView {
+    pub id: String,
+    pub harness: String,
+    pub host: String,
+    pub project_id: Option<String>,
+    pub session_id: String,
+    /// The session's machine account (`AXL_ACCOUNT`); absent for the normal login.
+    pub account: Option<String>,
+    /// Heard from within the presence window; otherwise stale.
+    pub live: bool,
+    pub last_seen_at: String,
+    /// Its last Axle tool call or hook event.
+    pub last_activity_at: String,
+    /// The last tool its hooks reported (`Bash`).
+    pub last_tool: Option<String>,
+    /// The task it holds (planning, claimed, blocked or in review), the newest if several.
+    pub current_task: Option<TaskRef>,
+    /// When a wake was last sent to the session, and for which task.
+    pub woken_at: Option<String>,
+    pub woken_task: Option<TaskRef>,
+    /// The skills it was served: "review 1a2b3c4d5e6f from acme/skills@b1c2d3e".
+    pub skills: Vec<String>,
+}
+
+/// `GET /v1/operator/agents`: agents seen in the last 24 hours, most recently seen first.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Agents {
+    pub agents: Vec<AgentView>,
+}
+
+/// A task finished lately.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FinishedView {
+    pub id: String,
+    pub title: String,
+    pub project_id: String,
+    pub done_at: String,
+    /// Who finished it (its last holder, `harness@host`), when known.
+    pub owner: Option<String>,
+    /// Its current PR in words ("PR #312 merged") and its URL.
+    pub pr: Option<String>,
+    pub pr_url: Option<String>,
+}
+
+/// `GET /v1/operator/recent`: tasks done in the last two hours, newest first (at most 8).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Recent {
+    pub since: String,
+    pub tasks: Vec<FinishedView>,
 }
 
 /// A paired device: a live operator token.

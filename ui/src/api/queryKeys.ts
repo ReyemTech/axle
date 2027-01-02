@@ -31,4 +31,14 @@ export const queryKeys = {
   settings: () => [...queryKeys.all, "settings"] as const,
   autonomy: () => [...queryKeys.all, "autonomy"] as const,
   engineHealth: () => [...queryKeys.all, "engine", "health"] as const,
+  /** Agents seen lately (Home); without a project, every scope's read. */
+  agents: (project?: string | null) =>
+    project === undefined
+      ? ([...queryKeys.all, "agents"] as const)
+      : ([...queryKeys.all, "agents", project] as const),
+  /** Tasks finished lately (Home); without a project, every scope's read. */
+  recent: (project?: string | null) =>
+    project === undefined
+      ? ([...queryKeys.all, "recent"] as const)
+      : ([...queryKeys.all, "recent", project] as const),
 };

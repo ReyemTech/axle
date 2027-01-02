@@ -830,18 +830,8 @@ pub(super) async fn finished_rows(
         // replacement superseded sorts last, so the newest link alone is not the answer.
         let stack: Vec<crate::domain::TaskPr> =
             prs.iter().filter(|p| p.task_id == t.id).cloned().collect();
-        let pr = crate::store::current_pr(&stack).map(|p| {
-            let state = match p.state {
-                crate::domain::PrState::Merged => " merged",
-                crate::domain::PrState::Closed => " closed",
-                _ => "",
-            };
-            let text = match p.number {
-                Some(n) => format!("PR #{n}{state}"),
-                None => format!("PR{state}"),
-            };
-            (text, p.url.clone())
-        });
+        let pr = crate::store::current_pr(&stack)
+            .map(|p| (crate::service::home::pr_words(p), p.url.clone()));
         let finished_at = match t.status {
             TaskStatus::Done => t
                 .done_at
