@@ -1,0 +1,214 @@
+/* Axle design tokens, from the DESIGN.md front matter (src/styles/tokens.test.ts keeps them
+   equal). Each colour is light-dark(light, dark): the dark value applies with the system theme
+   dark unless the owner picked light (data-theme="light" on <html>), and always with the
+   owner's dark theme (data-theme="dark"). A colour DESIGN.md gives no -dark twin is the same
+   in both. Signal colours (sig-*) mark state only; brand-orange is the logo and the active tab
+   only, never state. */
+
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(#f3f5f8, #0a1726);
+  --surface: light-dark(#ffffff, #10243b);
+  --surface-2: light-dark(#e6eaf0, #0e1f33);
+  --band: light-dark(#e6eaf0, #0e1f33);
+  --card: light-dark(#ffffff, #162c45);
+  --card-border: light-dark(#d3d9e1, #2a4463);
+  --ink: light-dark(#10243b, #f3f5f8);
+  --muted: light-dark(#4f5d6e, #9aa8b8);
+  --rule: light-dark(#cdd4dd, #233b57);
+  --rule-strong: light-dark(#7a8797, #6a819c);
+  --accent-text: light-dark(#b5441b, #ff8a5c);
+  --brand-orange: light-dark(#f66a3d, #f66a3d);
+  --focus: light-dark(#1f5fd1, #7aa7ff);
+  --selection: light-dark(#c8d6f2, #2f4a7a);
+  --danger: light-dark(#b11a2e, #ff6b78);
+  --danger-soft: light-dark(#f8dee0, #3a1d27);
+  --danger-border: light-dark(#e3a5ac, #7a2f3c);
+  --ok: light-dark(#1b6e40, #4cc487);
+  --warn: light-dark(#835400, #f0a202);
+  --warn-soft: light-dark(#f5e8c8, #2f2a18);
+  --sig-red: light-dark(#d7263d, #e8475a);
+  --sig-green: light-dark(#258a52, #3bb273);
+  --sig-amber: light-dark(#b07800, #f0a202);
+  --bar: light-dark(#10243b, #071320);
+  --bar-text: #f3f5f8;
+  --bar-muted: #a9b6c6;
+  --bar-field: #1b3350;
+  --bar-rule: #2e4763;
+  --line-1: light-dark(#2d63c8, #6e9bf0);
+  --line-2: light-dark(#7b4cc2, #a884e8);
+  --line-3: light-dark(#0b7b7b, #3dbdb8);
+  --line-4: light-dark(#86602f, #c4a27e);
+  --line-5: light-dark(#b23c88, #e07ab9);
+  --line-6: light-dark(#4e6478, #8fa3b6);
+  --heat-0: light-dark(#e6eaf0, #24405f);
+  --heat-1: light-dark(#b4bfcc, #3a5a80);
+  --heat-2: light-dark(#7f8ea2, #5f7ea3);
+  --heat-3: light-dark(#45597a, #9aaec6);
+  --heat-4: light-dark(#10243b, #f3f5f8);
+  --chart-1: light-dark(#00739c, #4fc3f0);
+  --chart-2: light-dark(#66730a, #b8c64a);
+  --chart-3: light-dark(#8c3aa0, #d08ae6);
+  --chart-4: light-dark(#7a1f4d, #f5a8c8);
+  --chart-5: light-dark(#157a5a, #4fd0a0);
+  --chart-6: light-dark(#4b47c4, #a09ef5);
+  --overlay: light-dark(#ffffff, #1b3350);
+  /* Elevation (The Flat Page Rule): the one box-shadow, on floating layers only. A shadow is
+     not a colour, so light-dark() cannot pick it; the dark rules below swap it. */
+  --elevation-overlay: 0 6px 20px rgb(16 36 59 / 0.14), 0 1px 3px rgb(16 36 59 / 0.10);
+  --elevation-overlay-dark: 0 6px 20px rgb(0 0 0 / 0.40);
+  --overlay-shadow: var(--elevation-overlay);
+  /* Motion: the only two; both 0ms under prefers-reduced-motion (The Still When Asked Rule). */
+  --motion-fast: 120ms cubic-bezier(0.2, 0, 0, 1);
+  --motion-state: 1200ms ease-out;
+  /* Control height and row padding, switched by the density setting (data-density). */
+  --control-h: 30px;
+  --row-py: 6px;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --overlay-shadow: var(--elevation-overlay-dark);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --overlay-shadow: var(--elevation-overlay-dark);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-state: 0ms;
+  }
+}
+
+:root[data-density="compact"] {
+  --control-h: 26px;
+  --row-py: 3px;
+}
+
+/* Tailwind reads the tokens and nothing else: no default palette, radii or shadows. */
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-ground: var(--ground);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-band: var(--band);
+  --color-card: var(--card);
+  --color-card-border: var(--card-border);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-rule: var(--rule);
+  --color-rule-strong: var(--rule-strong);
+  --color-accent-text: var(--accent-text);
+  --color-brand-orange: var(--brand-orange);
+  --color-focus: var(--focus);
+  --color-selection: var(--selection);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-border: var(--danger-border);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-warn-soft: var(--warn-soft);
+  --color-sig-red: var(--sig-red);
+  --color-sig-green: var(--sig-green);
+  --color-sig-amber: var(--sig-amber);
+  --color-bar: var(--bar);
+  --color-bar-text: var(--bar-text);
+  --color-bar-muted: var(--bar-muted);
+  --color-bar-field: var(--bar-field);
+  --color-bar-rule: var(--bar-rule);
+  --color-line-1: var(--line-1);
+  --color-line-2: var(--line-2);
+  --color-line-3: var(--line-3);
+  --color-line-4: var(--line-4);
+  --color-line-5: var(--line-5);
+  --color-line-6: var(--line-6);
+  --color-heat-0: var(--heat-0);
+  --color-heat-1: var(--heat-1);
+  --color-heat-2: var(--heat-2);
+  --color-heat-3: var(--heat-3);
+  --color-heat-4: var(--heat-4);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+  --color-overlay: var(--overlay);
+  /* shadcn's role names (DESIGN.md, React roles), so copied primitives restyle without new
+     colours. `accent` is shadcn's hover wash, not Axle's accent text. */
+  --color-background: var(--ground);
+  --color-foreground: var(--ink);
+  --color-popover: var(--overlay);
+  --color-popover-foreground: var(--ink);
+  --color-primary: var(--ink);
+  --color-primary-foreground: var(--ground);
+  --color-secondary: var(--card);
+  --color-muted-foreground: var(--muted); /* `muted` stays Axle's muted text, not the band */
+  --color-accent: var(--surface-2);
+  --color-destructive: var(--danger);
+  --color-border: var(--card-border);
+  --color-input: var(--rule-strong);
+  --color-ring: var(--focus);
+}
+
+@theme {
+  --font-*: initial;
+  --font-display: Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  --font-sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-*: initial;
+  --radius-*: initial;
+  /* The named spacing steps below (xs…xl) shadow Tailwind's container widths: `max-w-xs` is
+     4px here, not 20rem. Size boxes with numbers (`max-w-80`); tokens.test.ts checks. */
+  --shadow-*: initial;
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
+  --text-page-title: 22px;
+  --text-page-title--line-height: 1.25;
+  --text-page-title--font-weight: 600;
+  --text-page-title--letter-spacing: -0.01em;
+  --text-page-title-list: 20px;
+  --text-page-title-list--line-height: 1.45;
+  --text-page-title-list--font-weight: 600;
+  --text-headline: 18px;
+  --text-headline--line-height: 1.3;
+  --text-headline--font-weight: 600;
+  --text-emphasis: 15px;
+  --text-emphasis--line-height: 1.45;
+  --text-emphasis--font-weight: 700;
+  --text-title: 14px;
+  --text-title--line-height: 1.35;
+  --text-title--font-weight: 600;
+  --text-body: 14px;
+  --text-body--line-height: 1.45;
+  --text-body--font-weight: 400;
+  --text-meta: 12.5px;
+  --text-meta--line-height: 1.45;
+  --text-meta--font-weight: 400;
+  --text-label: 12.5px;
+  --text-label--font-weight: 700;
+  --text-label--letter-spacing: 0.05em;
+  --text-mono: 12px;
+  --text-mono--line-height: 1.45;
+  --text-mono--font-weight: 400;
+  --radius-hairline: 1px;
+  --radius-sm: 4px;
+  --radius-md: 4px;
+  --radius-lg: 6px;
+  --radius-full: 50%;
+  --spacing-xs: 4px;
+  --spacing-sm: 8px;
+  --spacing-md: 12px;
+  --spacing-lg: 16px;
+  --spacing-xl: 24px;
+}

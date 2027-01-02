@@ -1,0 +1,33 @@
+@import "tailwindcss" source(none);
+@source "../";
+@import "./tokens.css";
+
+/* Manrope (SIL OFL 1.1, static/fonts/OFL.txt), Latin subset: headings only. */
+@font-face {
+  font-family: "Manrope";
+  font-style: normal;
+  font-weight: 200 800;
+  font-display: swap;
+  src: url("../../../static/fonts/manrope-latin.woff2") format("woff2");
+}
+
+@layer base {
+  html,
+  body {
+    background: var(--ground);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+  }
+
+  ::selection {
+    background: var(--selection);
+  }
+
+  /* One focus ring everywhere: the blue focus token, never the brand orange. */
+  :focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: 1px;
+  }
+}

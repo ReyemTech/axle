@@ -1,0 +1,4370 @@
+{
+  "components": {
+    "schemas": {
+      "Autonomy": {
+        "description": "`GET /v1/operator/autonomy`: each project's autonomy, as `GET /v1/autonomy`.",
+        "properties": {
+          "projects": {
+            "items": {},
+            "type": "array"
+          }
+        },
+        "required": [
+          "projects"
+        ],
+        "type": "object"
+      },
+      "BulkPreview": {
+        "description": "The preview: changes nothing.",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "eligible": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/BulkPreviewTask"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "action",
+          "tasks",
+          "eligible",
+          "skipped"
+        ],
+        "type": "object"
+      },
+      "BulkPreviewTask": {
+        "description": "One task of a `BulkPreview`.",
+        "properties": {
+          "eligible": {
+            "description": "The action applies to it.",
+            "type": "boolean"
+          },
+          "gated": {
+            "description": "Start: of those, how many wait on a blocker still in the backlog.",
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "plan_first": {
+            "description": "Start on a task that requires a plan with none approved: an agent plans it first.",
+            "nullable": true,
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why not: `not_found`, `not_in_backlog`, `plan_approved` or `nothing_to_start`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "starts": {
+            "description": "Start: how many tasks it moves (itself and its parked subtasks).",
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "title": {
+            "description": "`None` for an id that names no task.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "eligible"
+        ],
+        "type": "object"
+      },
+      "BulkRequest": {
+        "description": "`POST /v1/operator/backlog/bulk`: Start or Plan this on several backlog tasks.",
+        "properties": {
+          "action": {
+            "description": "`start` or `plan`.",
+            "type": "string"
+          },
+          "ids": {
+            "description": "At least 1 and at most 50 task ids after duplicates are dropped, acted on in order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "description": "UUID generated once by the client and kept across retries: a retry answers the same\n`BulkResult`; the id named again with another action or ids is a 409\n`request_id_reused`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "action",
+          "ids"
+        ],
+        "type": "object"
+      },
+      "BulkResult": {
+        "description": "The answer to a bulk request, and to every retry of it.",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "outcomes": {
+            "items": {
+              "$ref": "#/components/schemas/BulkTaskOutcome"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/BulkSummary"
+          }
+        },
+        "required": [
+          "request_id",
+          "action",
+          "outcomes",
+          "summary"
+        ],
+        "type": "object"
+      },
+      "BulkSummary": {
+        "description": "The counts of a `BulkResult`; `started_with` counts under `started`.",
+        "properties": {
+          "failed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plan_requested": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "started",
+          "plan_requested",
+          "skipped",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "BulkTaskOutcome": {
+        "description": "What became of one task.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "moved": {
+            "description": "`started`: how many tasks it moved.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "outcome": {
+            "description": "`started`, `started_with`, `plan_requested`, `skipped` or `failed` (a store error;\nretry with a new `request_id`).",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`skipped`: `not_found`, `not_in_backlog`, `plan_approved`, `nothing_to_start` or\n`changed`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "with": {
+            "description": "`started_with`: the task, earlier in `ids`, whose Start moved this one.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "ChatAgent": {
+        "description": "The agent taking part in a direct conversation.",
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "harness"
+        ],
+        "type": "object"
+      },
+      "ChatMessage": {
+        "description": "An ordinary message exchanged directly between the scope's human and an agent.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/ChatAgent"
+          },
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "id": {
+            "type": "string"
+          },
+          "subject": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "agent",
+          "direction",
+          "body",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "Chats": {
+        "description": "Read-only history for the authenticated scope's human, across agent sessions.",
+        "properties": {
+          "messages": {
+            "description": "Direct messages, newest first.",
+            "items": {
+              "$ref": "#/components/schemas/ChatMessage"
+            },
+            "type": "array"
+          },
+          "next": {
+            "description": "Use as `before` with the same agent filter. Null when no older messages remain.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "CreateTask": {
+        "description": "`POST /v1/operator/tasks`: the UI's new-task form.",
+        "properties": {
+          "also": {
+            "default": [],
+            "description": "Other participating projects (ids or keys), top-level tasks only.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "backlog": {
+            "default": false,
+            "description": "Park it in the backlog until you press Start (`start_now` is ignored with it).",
+            "type": "boolean"
+          },
+          "body": {
+            "default": "",
+            "type": "string"
+          },
+          "estimate_rationale": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "parent": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "plan_first": {
+            "default": false,
+            "description": "The agent writes a plan for you to approve before any work.",
+            "type": "boolean"
+          },
+          "priority": {
+            "default": null,
+            "description": "`low`, `normal`, `high` or `urgent`; absent: normal.",
+            "nullable": true,
+            "type": "string"
+          },
+          "project": {
+            "description": "The lead project: its id or key.",
+            "type": "string"
+          },
+          "requirements": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "size": {
+            "default": null,
+            "description": "`XS` to `XL`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "start_now": {
+            "default": false,
+            "description": "Offer it to a free agent now.",
+            "type": "boolean"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "title"
+        ],
+        "type": "object"
+      },
+      "Device": {
+        "description": "A paired device: a live operator token.",
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "nullable": true,
+            "type": "string"
+          },
+          "role": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "Devices": {
+        "properties": {
+          "devices": {
+            "items": {
+              "$ref": "#/components/schemas/Device"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "devices"
+        ],
+        "type": "object"
+      },
+      "Direction": {
+        "description": "Which way a message went.",
+        "oneOf": [
+          {
+            "description": "The human wrote it to the agent.",
+            "enum": [
+              "to_agent"
+            ],
+            "type": "string"
+          },
+          {
+            "description": "The agent wrote it to the human (or posted it in its task's thread, answering).",
+            "enum": [
+              "from_agent"
+            ],
+            "type": "string"
+          }
+        ]
+      },
+      "DispatchAccepted": {
+        "description": "Stable acknowledgment returned for the initial request and every identical retry.",
+        "properties": {
+          "outcome": {
+            "description": "`wake_queued` or `fleet_queued`; neither promises that the target will execute it.",
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/DispatchTarget"
+          }
+        },
+        "required": [
+          "request_id",
+          "target",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "DispatchAgentTarget": {
+        "description": "A currently eligible live agent destination for a task.",
+        "properties": {
+          "agent": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "host",
+          "harness"
+        ],
+        "type": "object"
+      },
+      "DispatchFleetTarget": {
+        "description": "A currently available fleet destination for a task.",
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "node": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "harness",
+          "node"
+        ],
+        "type": "object"
+      },
+      "DispatchRequest": {
+        "description": "`POST /v1/operator/tasks/{id}/dispatch`.",
+        "properties": {
+          "request_id": {
+            "description": "UUID generated once by the client and retained across retries.",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/DispatchTarget"
+          }
+        },
+        "required": [
+          "request_id",
+          "target"
+        ],
+        "type": "object"
+      },
+      "DispatchTarget": {
+        "description": "The explicit destination selected for an operator task dispatch.",
+        "oneOf": [
+          {
+            "properties": {
+              "agent": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "agent"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "agent"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "harness": {
+                "type": "string"
+              },
+              "node": {
+                "nullable": true,
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "fleet"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "harness"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "DispatchTargets": {
+        "description": "`GET /v1/operator/tasks/{id}/dispatch-targets`.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/DispatchAgentTarget"
+            },
+            "type": "array"
+          },
+          "fleet": {
+            "items": {
+              "$ref": "#/components/schemas/DispatchFleetTarget"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agents",
+          "fleet"
+        ],
+        "type": "object"
+      },
+      "Done": {
+        "description": "A write that answers with nothing more.",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "type": "object"
+      },
+      "Empty": {
+        "description": "A request without a body.",
+        "type": "object"
+      },
+      "EventView": {
+        "properties": {
+          "agent_id": {
+            "description": "The agent that did it; absent: you (or Axle on your behalf).",
+            "nullable": true,
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "note": {
+            "nullable": true,
+            "type": "string"
+          },
+          "via": {
+            "description": "The paired device you did it through, by its label.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "at"
+        ],
+        "type": "object"
+      },
+      "ForceWakeAccepted": {
+        "description": "A forced wake Axle sent, or holds for its session.",
+        "properties": {
+          "agent": {
+            "description": "The agent woken.",
+            "type": "string"
+          },
+          "chosen_by": {
+            "description": "`holder`, `available` (whoever was free) or `you` (the agent you named).",
+            "type": "string"
+          },
+          "holder": {
+            "description": "Whether it holds the task.",
+            "type": "boolean"
+          },
+          "note": {
+            "description": "`the holder is offline` when someone else was woken for that reason.",
+            "nullable": true,
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`sent`, `deferred` (busy: sent when its turn ends) or `held_offline` (sent when it\nheartbeats again).",
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "agent",
+          "holder",
+          "chosen_by",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "ForceWakeRequest": {
+        "description": "`POST /v1/operator/tasks/{id}/wake`: wake one agent about the task, in any live state,\nwithout reassigning it. With neither `target` nor `agent`: the holder when it can be\nreached, else whoever is available.",
+        "properties": {
+          "agent": {
+            "default": null,
+            "description": "This agent (an id from `dispatch-targets`, or any live agent eligible for the task).",
+            "nullable": true,
+            "type": "string"
+          },
+          "request_id": {
+            "description": "UUID generated once by the client and kept across retries: a retry answers the same\n`ForceWakeAccepted`; the id named again for another task or body is a 409\n`request_id_reused`.",
+            "type": "string"
+          },
+          "target": {
+            "default": null,
+            "description": "`holder`: only the task's holder.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "Hidden": {
+        "description": "`POST /v1/operator/projects/{id}/hidden`.",
+        "properties": {
+          "hidden": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "hidden"
+        ],
+        "type": "object"
+      },
+      "HumanQuestionAnswer": {
+        "description": "`POST /v1/operator/tasks/{id}/answer`.",
+        "properties": {
+          "answer": {
+            "description": "A listed choice or free text when the question has no choices.",
+            "type": "string"
+          },
+          "note": {
+            "default": null,
+            "description": "Optional extra context to append to the task thread message.",
+            "nullable": true,
+            "type": "string"
+          },
+          "revision": {
+            "description": "The question revision shown in Needs you.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "answer"
+        ],
+        "type": "object"
+      },
+      "Inbox": {
+        "properties": {
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "messages"
+        ],
+        "type": "object"
+      },
+      "MarkDone": {
+        "description": "`POST /v1/operator/tasks/{id}/mark-done`: done as you, its remaining stages skipped (the\n\"PR closed unmerged\" card's Complete anyway).",
+        "properties": {
+          "note": {
+            "default": null,
+            "description": "Why it is done without a merge: posted into the thread of a delivering task, recorded\nwith the `done` event of any other.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "Me": {
+        "description": "`GET /v1/operator/me`.",
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "role": {
+            "description": "`teammate`, `device` or `owner`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeRef"
+          },
+          "token_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_id",
+          "label",
+          "scope"
+        ],
+        "type": "object"
+      },
+      "MergeAccepted": {
+        "description": "A merge request Axle took: the delivery engine merges these PRs, bottom first.",
+        "properties": {
+          "prs": {
+            "description": "The run, bottom first: the PRs that were ready when you pressed.",
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "task_id",
+          "prs"
+        ],
+        "type": "object"
+      },
+      "MergeApprove": {
+        "description": "`POST /v1/operator/tasks/{id}/merge/approve`: approve the ready run's high-risk PRs, for\nauto-merge (on) to take them.",
+        "properties": {
+          "fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "MergeApproved": {
+        "description": "The high-risk PRs approved.",
+        "properties": {
+          "prs": {
+            "items": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "prs"
+        ],
+        "type": "object"
+      },
+      "MergePrView": {
+        "description": "One open PR of the stack.",
+        "properties": {
+          "head_sha": {
+            "type": "string"
+          },
+          "high_paths": {
+            "description": "The high-risk paths and the globs they matched.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "in_run": {
+            "description": "Merge takes it now (it is in the ready run).",
+            "type": "boolean"
+          },
+          "number": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ready": {
+            "type": "boolean"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "risk": {
+            "description": "`low` or `high` (high without a standing approval).",
+            "type": "string"
+          },
+          "state": {
+            "description": "`ready`, or why not (`CI is failing`).",
+            "type": "string"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "repo",
+          "url",
+          "title",
+          "task_id",
+          "head_sha",
+          "ready",
+          "state",
+          "risk",
+          "high_paths",
+          "in_run"
+        ],
+        "type": "object"
+      },
+      "MergeProgressView": {
+        "description": "How far a run got: `merged` of `total` PRs no longer open.",
+        "properties": {
+          "merged": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "merged",
+          "total"
+        ],
+        "type": "object"
+      },
+      "MergeRequest": {
+        "description": "`POST /v1/operator/tasks/{id}/merge`: merge the ready run of the stack holding the task's\nPR, as the card (or `GET …/merge`) showed it.",
+        "properties": {
+          "approve_high_risk": {
+            "default": false,
+            "description": "Required (true) when `approval_required`: the press also approves the high-risk\nchanges; else a 409 `approval_required`.",
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "description": "The `fingerprint` you read: a changed stack is a 409 `card_changed`, nothing sent.",
+            "type": "string"
+          },
+          "request_id": {
+            "description": "UUID generated once by the client and kept across retries: a retry answers the same\n`MergeAccepted`, and the id named again for another task or fingerprint is a 409\n`request_id_reused`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id",
+          "fingerprint"
+        ],
+        "type": "object"
+      },
+      "MergeStatusView": {
+        "description": "`GET /v1/operator/tasks/{id}/merge`, and a ready-to-merge card's `merge`.",
+        "properties": {
+          "approval_required": {
+            "description": "Merge needs `approve_high_risk`.",
+            "type": "boolean"
+          },
+          "button": {
+            "description": "The button's words: `Merge PR`, `Merge stack (3 PRs)`, `Merge 2 PRs`.",
+            "type": "string"
+          },
+          "fingerprint": {
+            "description": "Send it with Merge: it applies only while the stack is unchanged.",
+            "type": "string"
+          },
+          "holding": {
+            "description": "What holds the PR above the ready run: `PR #14: CI is failing`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MergeProgressView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ]
+          },
+          "prs": {
+            "description": "The stack's open PRs, bottom first.",
+            "items": {
+              "$ref": "#/components/schemas/MergePrView"
+            },
+            "type": "array"
+          },
+          "ready": {
+            "description": "How many PRs from the bottom up are ready, of `total` open.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reasons": {
+            "description": "Why it cannot merge now, or why a run stopped.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "request_id": {
+            "description": "The run's `request_id` while one is under way or stopped.",
+            "nullable": true,
+            "type": "string"
+          },
+          "risk": {
+            "description": "`high` when a PR of the ready run is high risk, else `low`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "`ready`, `not_ready`, `merging`, `stopped`, `merged` or `unavailable`.",
+            "type": "string"
+          },
+          "task_id": {
+            "description": "The stack's bottom task.",
+            "type": "string"
+          },
+          "total": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "task_id",
+          "fingerprint",
+          "ready",
+          "total",
+          "risk",
+          "approval_required",
+          "button",
+          "reasons",
+          "prs"
+        ],
+        "type": "object"
+      },
+      "MessageView": {
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "from_agent_id": {
+            "description": "The sending agent; absent: you (or Axle on your behalf).",
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "importance": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`message`, `plan`, `system`, …",
+            "type": "string"
+          },
+          "options": {
+            "description": "Quick replies the sender offers you.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_to": {
+            "nullable": true,
+            "type": "string"
+          },
+          "subject": {
+            "nullable": true,
+            "type": "string"
+          },
+          "task_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "to": {
+            "description": "`human`, `project:<id>`, `agent:<id>`, `session:<id>` or `task:<id>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "to",
+          "body",
+          "importance",
+          "created_at",
+          "kind",
+          "options"
+        ],
+        "type": "object"
+      },
+      "NeedView": {
+        "description": "A Needs you card: something waiting on you.",
+        "properties": {
+          "ask": {
+            "description": "Human question, when this is a structured blocked task.",
+            "nullable": true,
+            "type": "string"
+          },
+          "decision": {
+            "description": "A decision of yours, rather than an agent-side problem.",
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "description": "The situation it shows; `needs/hide` applies only while it is unchanged.",
+            "type": "string"
+          },
+          "key": {
+            "description": "What `needs/hide` and `needs/unhide` name.",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "merge": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MergeStatusView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "For `ready-to-merge` cards: the stack and what Merge takes. POST\n`tasks/{merge.task_id}/merge` with `merge.fingerprint`."
+          },
+          "message_id": {
+            "description": "For reply cards: the message.",
+            "nullable": true,
+            "type": "string"
+          },
+          "need": {
+            "description": "`plan`, `request`, `blocked`, `reply`, `ci-failing`, …",
+            "type": "string"
+          },
+          "options": {
+            "description": "Choice labels for `ask`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "plan_id": {
+            "description": "For plan cards: the plan to name in `plan/approve`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "preview": {
+            "nullable": true,
+            "type": "string"
+          },
+          "project_key": {
+            "nullable": true,
+            "type": "string"
+          },
+          "question_revision": {
+            "description": "Current question revision for guarded answers.",
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "request_version": {
+            "description": "For work requests: the version to name in a decision.",
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "since": {
+            "type": "string"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "stale_at": {
+            "description": "Visual stale deadline; no age-driven task change occurs.",
+            "nullable": true,
+            "type": "string"
+          },
+          "task_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "fingerprint",
+          "need",
+          "label",
+          "decision",
+          "title",
+          "since",
+          "options",
+          "stale"
+        ],
+        "type": "object"
+      },
+      "Needs": {
+        "properties": {
+          "needs": {
+            "items": {
+              "$ref": "#/components/schemas/NeedView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "needs"
+        ],
+        "type": "object"
+      },
+      "NeedsHide": {
+        "description": "`POST /v1/operator/needs/hide`.",
+        "properties": {
+          "fingerprint": {
+            "description": "The card's `fingerprint` as you saw it; a changed card is a 409 and nothing changes.",
+            "type": "string"
+          },
+          "for": {
+            "description": "`1h`, `4h`, `tomorrow`, `1w` (snooze) or `dismiss`.",
+            "type": "string"
+          },
+          "key": {
+            "description": "The card's `key`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "fingerprint",
+          "for"
+        ],
+        "type": "object"
+      },
+      "NeedsUnhide": {
+        "description": "`POST /v1/operator/needs/unhide`.",
+        "properties": {
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "PlanApprove": {
+        "description": "`POST /v1/operator/tasks/{id}/plan/approve`.",
+        "properties": {
+          "note": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "option": {
+            "default": null,
+            "description": "One of the plan's options. Required when the plan offers options and you add a note.",
+            "nullable": true,
+            "type": "string"
+          },
+          "plan": {
+            "description": "The plan message you read (`TaskDetail::plan.id`). A newer plan since is a 409\n`plan_changed` and nothing changes.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "type": "object"
+      },
+      "PlanChanges": {
+        "description": "`POST /v1/operator/tasks/{id}/plan/changes`.",
+        "properties": {
+          "note": {
+            "description": "What to change (required).",
+            "type": "string"
+          },
+          "plan": {
+            "description": "The plan message you read; a newer plan since is a 409 `plan_changed`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan",
+          "note"
+        ],
+        "type": "object"
+      },
+      "Post": {
+        "description": "`POST /v1/operator/tasks/{id}/post`: a post into the task's thread as you.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "importance": {
+            "default": null,
+            "description": "`normal`, `high` or `urgent`; absent: normal.",
+            "nullable": true,
+            "type": "string"
+          },
+          "subject": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "body"
+        ],
+        "type": "object"
+      },
+      "ProjectView": {
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "hidden": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "display_name",
+          "hidden"
+        ],
+        "type": "object"
+      },
+      "Projects": {
+        "properties": {
+          "projects": {
+            "items": {
+              "$ref": "#/components/schemas/ProjectView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "projects"
+        ],
+        "type": "object"
+      },
+      "PublicEvent": {
+        "description": "One `GET /v1/operator/events` event's data: an `axle.event/1` payload\n(`docs/http-api.md`). Its SSE `id:` is the outbox sequence, for `Last-Event-ID`.",
+        "properties": {
+          "data": {
+            "description": "Ids and states only, by `type`."
+          },
+          "id": {
+            "description": "`evt_` and 32 hex digits, stable for the event: drop a repeat by it.",
+            "type": "string"
+          },
+          "occurred_at": {
+            "description": "RFC 3339 UTC, to the second.",
+            "type": "string"
+          },
+          "project": {
+            "description": "The project's key.",
+            "type": "string"
+          },
+          "schema": {
+            "description": "`axle.event/1`.",
+            "type": "string"
+          },
+          "type": {
+            "description": "`task.changed`, `request.created`, `request.decided`, `message.created`,\n`delivery.health_changed` or `settings.changed`; ignore one you do not know.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "id",
+          "type",
+          "occurred_at",
+          "project",
+          "data"
+        ],
+        "type": "object"
+      },
+      "Rename": {
+        "description": "`POST /v1/operator/projects/{id}/rename`.",
+        "properties": {
+          "display_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "display_name"
+        ],
+        "type": "object"
+      },
+      "Reprioritize": {
+        "description": "`POST /v1/operator/projects/{id}/reprioritize`: file (or return) the project's\nreprioritize task, whose plan an agent writes as a new order for the Queue and Backlog.",
+        "properties": {
+          "request_id": {
+            "description": "UUID generated once by the client and kept across retries: a retry answers the same\ntask, and the id named again for another project is a 409 `request_id_reused`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request_id"
+        ],
+        "type": "object"
+      },
+      "RequestDecision": {
+        "description": "`POST /v1/operator/tasks/{id}/request/approve` and `/request/decline`.",
+        "properties": {
+          "note": {
+            "default": null,
+            "description": "A note to the requester (decline only).",
+            "nullable": true,
+            "type": "string"
+          },
+          "version": {
+            "description": "The task version you read (`TaskView::version`). A changed request is a 409\n`request_changed` and nothing changes.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version"
+        ],
+        "type": "object"
+      },
+      "RequestReply": {
+        "description": "`POST /v1/operator/tasks/{id}/request/reply`: an answer in the request's thread; the\nrequester's agent is woken to read it.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "version": {
+            "description": "The task version you read.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "body"
+        ],
+        "type": "object"
+      },
+      "ScopeRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "SendMessage": {
+        "description": "`POST /v1/operator/messages`: a message as you.",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "importance": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "reply_to": {
+            "default": null,
+            "description": "The message this answers; a reply to your mail archives your copy of it.",
+            "nullable": true,
+            "type": "string"
+          },
+          "subject": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          },
+          "to": {
+            "description": "`project:<id>`, `agent:<id>` or `task:<id>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to",
+          "body"
+        ],
+        "type": "object"
+      },
+      "SetPriority": {
+        "description": "`POST /v1/operator/tasks/{id}/priority`.",
+        "properties": {
+          "priority": {
+            "description": "`low`, `normal`, `high` or `urgent`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "priority"
+        ],
+        "type": "object"
+      },
+      "SettingReset": {
+        "description": "`POST /v1/operator/settings/reset`: the key inherits again.",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "project": {
+            "default": null,
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
+        ],
+        "type": "object"
+      },
+      "SettingSet": {
+        "description": "`POST /v1/operator/settings/set`.",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "project": {
+            "default": null,
+            "description": "A project key; absent: your defaults.",
+            "nullable": true,
+            "type": "string"
+          },
+          "value": {}
+        },
+        "required": [
+          "key",
+          "value"
+        ],
+        "type": "object"
+      },
+      "SettingWritten": {
+        "description": "A setting written or reset.",
+        "properties": {
+          "changed": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "previous": {
+            "description": "The scope's own value before (absent: it set none), for an undo."
+          }
+        },
+        "required": [
+          "key",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "Settings": {
+        "description": "`GET /v1/operator/settings`: the effective settings, as `GET /v1/settings`.",
+        "properties": {
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SettingsProject"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ]
+          },
+          "settings": {
+            "description": "Every key's effective value and where it comes from."
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "type": "object"
+      },
+      "SettingsProject": {
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "display_name"
+        ],
+        "type": "object"
+      },
+      "Stats": {
+        "description": "`GET /v1/operator/stats`.",
+        "properties": {
+          "tasks": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "description": "Tasks by status.",
+            "type": "object"
+          },
+          "unread": {
+            "description": "Your unread mail.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "tasks",
+          "unread"
+        ],
+        "type": "object"
+      },
+      "TaskDetail": {
+        "description": "`GET /v1/operator/tasks/{id}`: the task, its latest plan, its history (newest first, at\nmost 100 events) and its thread (oldest first).",
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/EventView"
+            },
+            "type": "array"
+          },
+          "plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ]
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskView"
+          },
+          "thread": {
+            "items": {
+              "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "task",
+          "events",
+          "thread"
+        ],
+        "type": "object"
+      },
+      "TaskView": {
+        "properties": {
+          "acked_at": {
+            "nullable": true,
+            "type": "string"
+          },
+          "ask": {
+            "nullable": true,
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "delivery_stage": {
+            "nullable": true,
+            "type": "string"
+          },
+          "done_at": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "options": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "owner_agent_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "parent_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "plan_state": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "question_revision": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "requires_plan": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "version": {
+            "description": "What a request decision names (`RequestDecision::version`).",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "project_id",
+          "title",
+          "body",
+          "status",
+          "plan_state",
+          "requires_plan",
+          "priority",
+          "version",
+          "created_at",
+          "updated_at",
+          "options"
+        ],
+        "type": "object"
+      },
+      "Tasks": {
+        "properties": {
+          "next": {
+            "description": "The `after` of the next page; absent on the last.",
+            "nullable": true,
+            "type": "string"
+          },
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/TaskView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tasks"
+        ],
+        "type": "object"
+      },
+      "Usage": {
+        "description": "`GET /v1/operator/usage`.",
+        "properties": {
+          "by_project": {
+            "items": {
+              "$ref": "#/components/schemas/UsageView"
+            },
+            "type": "array"
+          },
+          "from": {
+            "type": "string"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "by_project"
+        ],
+        "type": "object"
+      },
+      "UsageView": {
+        "properties": {
+          "cache_read": {
+            "format": "double",
+            "type": "number"
+          },
+          "cache_write": {
+            "format": "double",
+            "type": "number"
+          },
+          "cost_micros": {
+            "format": "double",
+            "type": "number"
+          },
+          "input": {
+            "format": "double",
+            "type": "number"
+          },
+          "key": {
+            "description": "A project id; absent for the total and for usage without a project.",
+            "nullable": true,
+            "type": "string"
+          },
+          "output": {
+            "format": "double",
+            "type": "number"
+          },
+          "requests": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sessions": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unpriced": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requests",
+          "sessions",
+          "input",
+          "output",
+          "cache_write",
+          "cache_read",
+          "cost_micros",
+          "unpriced"
+        ],
+        "type": "object"
+      },
+      "WakePause": {
+        "description": "`POST /v1/operator/wake-pause`.",
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused"
+        ],
+        "type": "object"
+      },
+      "WakePauseState": {
+        "description": "`GET /v1/operator/wake-pause`: whether wake-ups are paused. The pause is per scope and\ncovers every project in it.",
+        "properties": {
+          "paused": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "paused"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Act as the human owner with a paired device's operator token. See docs/operator-api.md.",
+    "title": "Axle operator API",
+    "version": "0.4.5"
+  },
+  "openapi": "3.0.3",
+  "paths": {
+    "/v1/operator/autonomy": {
+      "get": {
+        "operationId": "get_operator_autonomy",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project key; absent: your defaults (settings) or every project (autonomy).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Autonomy"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Each project's autonomy",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/backlog/bulk": {
+      "get": {
+        "operationId": "get_operator_backlog_bulk",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "action",
+            "required": false,
+            "schema": {
+              "default": "",
+              "description": "`start` or `plan`.",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ids",
+            "required": false,
+            "schema": {
+              "default": "",
+              "description": "Task ids, comma-separated: at least 1 and at most 50 after duplicates are dropped.",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkPreview"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "What Start or Plan this would do to each of several backlog tasks",
+        "x-axl-min-role": "teammate"
+      },
+      "post": {
+        "operationId": "post_operator_backlog_bulk",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BulkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BulkResult"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Start or Plan this on several backlog tasks, each on its own",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/chats": {
+      "get": {
+        "operationId": "get_operator_chats",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "description": "Agent UUID. Omit to include every direct conversation in the authenticated scope.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "description": "Exclusive message UUID cursor from `next`. A malformed or ineligible cursor,\nincluding one outside the authenticated scope or agent filter, gives an empty page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "description": "Maximum number of messages. Defaults to 50, clamped to 1–100.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Chats"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Read direct human–agent chats in the authenticated scope",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/devices": {
+      "get": {
+        "operationId": "get_operator_devices",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Devices"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The paired devices",
+        "x-axl-min-role": "owner"
+      }
+    },
+    "/v1/operator/devices/{id}/revoke": {
+      "post": {
+        "operationId": "post_operator_devices__id__revoke",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Revoke a paired device",
+        "x-axl-min-role": "owner"
+      }
+    },
+    "/v1/operator/events": {
+      "get": {
+        "operationId": "get_operator_events",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicEvent"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The scope's public events, live; resumes after `Last-Event-ID`",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/inbox": {
+      "get": {
+        "operationId": "get_operator_inbox",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "At most this many (default 100, at most 500).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project id or key.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Inbox"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Your unarchived mail",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/inbox/{id}/archive": {
+      "post": {
+        "operationId": "post_operator_inbox__id__archive",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Archive a message",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/me": {
+      "get": {
+        "operationId": "get_operator_me",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Me"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Who this token is",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/messages": {
+      "post": {
+        "operationId": "post_operator_messages",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessage"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Send a message as you",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/needs": {
+      "get": {
+        "operationId": "get_operator_needs",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Needs"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "What needs you now",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/needs/hide": {
+      "post": {
+        "operationId": "post_operator_needs_hide",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NeedsHide"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Snooze or dismiss a Needs you card",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/needs/unhide": {
+      "post": {
+        "operationId": "post_operator_needs_unhide",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NeedsUnhide"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Show a hidden card again",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/projects": {
+      "get": {
+        "operationId": "get_operator_projects",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Projects"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Every project",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/projects/{id}/autonomy/off": {
+      "post": {
+        "operationId": "post_operator_projects__id__autonomy_off",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Turn a project's autonomy off",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/projects/{id}/autonomy/wake-now": {
+      "post": {
+        "operationId": "post_operator_projects__id__autonomy_wake_now",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Offer a project's waiting tasks to agents now",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/projects/{id}/hidden": {
+      "post": {
+        "operationId": "post_operator_projects__id__hidden",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Hidden"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Hide or show a project",
+        "x-axl-min-role": "owner"
+      }
+    },
+    "/v1/operator/projects/{id}/released/off": {
+      "post": {
+        "operationId": "post_operator_projects__id__released_off",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Turn a project's Released stage off",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/projects/{id}/rename": {
+      "post": {
+        "operationId": "post_operator_projects__id__rename",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Rename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Rename a project",
+        "x-axl-min-role": "owner"
+      }
+    },
+    "/v1/operator/projects/{id}/reprioritize": {
+      "post": {
+        "operationId": "post_operator_projects__id__reprioritize",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Reprioritize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "File (or return) the project's reprioritize task",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/settings": {
+      "get": {
+        "operationId": "get_operator_settings",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project key; absent: your defaults (settings) or every project (autonomy).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Settings"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Effective settings",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/settings/reset": {
+      "post": {
+        "operationId": "post_operator_settings_reset",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingReset"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingWritten"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Reset a setting",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/settings/set": {
+      "post": {
+        "operationId": "post_operator_settings_set",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettingSet"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingWritten"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Set a setting",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/stats": {
+      "get": {
+        "operationId": "get_operator_stats",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Task counts and unread mail",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/tasks": {
+      "get": {
+        "operationId": "get_operator_tasks",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "The `next` of the previous page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "At most this many (default 100, at most 500).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "priority",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "One priority.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project id or key; absent: every project.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "One status (`open`, `planning`, `claimed`, …).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "title",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A substring of the title (case ignored).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tasks"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Tasks across projects, filtered and paged",
+        "x-axl-min-role": "teammate"
+      },
+      "post": {
+        "operationId": "post_operator_tasks",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTask"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Create a task",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}": {
+      "get": {
+        "operationId": "get_operator_tasks__id_",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskDetail"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "A task with its plan, history and thread",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/tasks/{id}/ack": {
+      "post": {
+        "operationId": "post_operator_tasks__id__ack",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Mark a finished task seen",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/answer": {
+      "post": {
+        "operationId": "post_operator_tasks__id__answer",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HumanQuestionAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Answer a human question and resume its owner",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/backlog": {
+      "post": {
+        "operationId": "post_operator_tasks__id__backlog",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Move a task to the backlog",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/cancel": {
+      "post": {
+        "operationId": "post_operator_tasks__id__cancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Cancel a task",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/dispatch": {
+      "post": {
+        "operationId": "post_operator_tasks__id__dispatch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DispatchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchAccepted"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Start and dispatch a task to the selected destination",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/dispatch-targets": {
+      "get": {
+        "operationId": "get_operator_tasks__id__dispatch_targets",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchTargets"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Eligible destinations for an explicit task dispatch",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/mark-done": {
+      "post": {
+        "operationId": "post_operator_tasks__id__mark_done",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarkDone"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Mark a task done as it is, skipping its remaining stages",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/merge": {
+      "get": {
+        "operationId": "get_operator_tasks__id__merge",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeStatusView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Whether the stack holding the task's PR is ready to merge, and a run's progress",
+        "x-axl-min-role": "teammate"
+      },
+      "post": {
+        "operationId": "post_operator_tasks__id__merge",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeAccepted"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Merge the ready run of the stack holding the task's PR",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/merge/approve": {
+      "post": {
+        "operationId": "post_operator_tasks__id__merge_approve",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MergeApprove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MergeApproved"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Approve the ready run's high-risk PRs for auto-merge",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/merge/cancel": {
+      "post": {
+        "operationId": "post_operator_tasks__id__merge_cancel",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Cancel the merge run under way",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/plan-this": {
+      "post": {
+        "operationId": "post_operator_tasks__id__plan_this",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Plan a backlog task",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/plan/approve": {
+      "post": {
+        "operationId": "post_operator_tasks__id__plan_approve",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanApprove"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Approve the plan you read",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/plan/changes": {
+      "post": {
+        "operationId": "post_operator_tasks__id__plan_changes",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PlanChanges"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Ask for changes to the plan",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/post": {
+      "post": {
+        "operationId": "post_operator_tasks__id__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Post in the task's thread",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/priority": {
+      "post": {
+        "operationId": "post_operator_tasks__id__priority",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPriority"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Set a task's priority",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/reopen": {
+      "post": {
+        "operationId": "post_operator_tasks__id__reopen",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Move a task back to open, its claim released",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/request/approve": {
+      "post": {
+        "operationId": "post_operator_tasks__id__request_approve",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Approve a work request",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/request/decline": {
+      "post": {
+        "operationId": "post_operator_tasks__id__request_decline",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Decline a work request",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/request/reply": {
+      "post": {
+        "operationId": "post_operator_tasks__id__request_reply",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestReply"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessageView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Answer a work request's requester",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/start": {
+      "post": {
+        "operationId": "post_operator_tasks__id__start",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskView"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Start a backlog task",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/tasks/{id}/wake": {
+      "post": {
+        "operationId": "post_operator_tasks__id__wake",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ForceWakeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ForceWakeAccepted"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Wake one agent about the task without reassigning it",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/usage": {
+      "get": {
+        "operationId": "get_operator_usage",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "The last this many days (default 7, at most 90).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Usage"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Token use and cost",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/wake-pause": {
+      "get": {
+        "operationId": "get_operator_wake_pause",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WakePauseState"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Whether wake-ups are paused",
+        "x-axl-min-role": "teammate"
+      },
+      "post": {
+        "operationId": "post_operator_wake_pause",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WakePause"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Pause or resume every wake-up",
+        "x-axl-min-role": "device"
+      }
+    }
+  }
+}

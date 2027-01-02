@@ -11,6 +11,8 @@ mod common;
 mod bench_stats;
 #[path = "../bench_ui.rs"]
 mod bench_ui;
+#[path = "../http_openapi_snapshot.rs"]
+mod http_openapi_snapshot;
 #[path = "../mcp_catalog.rs"]
 mod mcp_catalog;
 #[path = "../untrusted_lint.rs"]

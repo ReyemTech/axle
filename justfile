@@ -14,3 +14,18 @@ install-cargo-sweeper:
 # Preview cleanup candidates without deleting any build output.
 sweep-cargo-cache:
     scripts/sweep-cargo-cache.sh --dry-run
+
+# The React UI's one check (ui/): format, lint, types, tests with coverage, duplication, the
+# file line limit and the build. Run once if you touched ui/.
+ui-check:
+    cd ui && npm ci && npm run check
+
+# The Vite dev server on 127.0.0.1:5173, /ui/api proxied to AXL_PREVIEW_TARGET (production by
+# default). It injects <style> for hot reload, so it cannot hold the page CSP: builders only.
+ui-dev:
+    cd ui && npm ci && npx vite --host 127.0.0.1 --port 5173
+
+# The built bundle on 127.0.0.1:4173 under the production page CSP, reading production through
+# the proxy (read-only unless AXL_PREVIEW_WRITES=1). See docs/web-ui.md, "React UI preview".
+ui-preview:
+    cd ui && npm ci && npm run build && npx vite preview --host 127.0.0.1 --port 4173 --strictPort

@@ -27,9 +27,10 @@ A task is a message thread: agents and the human talk inside the task until it i
 
 ## Capabilities and Constraints
 
-- Server-rendered askama templates; htmx 2.0.4 + SSE extension vendored and embedded in the single binary. Small, pinned, vendored libraries are allowed for specific needs (e.g. uPlot for the Metrics charts); no JS framework, no build step, no CDN.
-- Strict CSP: no external fonts, scripts, or styles — everything is self-hosted and embedded (the one webfont, Manrope's Latin subset, is about 25 KB). Page weight must stay small.
-- Cookie sessions with CSRF on every POST; write actions available from day one (post, force-release, cancel).
+- The web UI is moving from server-rendered askama templates (htmx 2.0.4 + SSE extension, vendored) to a React app in `ui/` (TypeScript strict, Vite, Tailwind 4, shadcn/ui components on Base UI), a client of the operator API. Both are embedded in the single binary; node is needed only at build time, and `cargo build` works without it. No CDN. Pages compose components from `ui/src/components/`, never a primitive library or `fetch`; all API access goes through the generated client in `ui/src/api/`. No native widgets (`<select>`, `<dialog>`, `<details>`, browser `confirm`/`alert`/`prompt`, `title` tooltips, native checkbox, radio, range, date, colour or file inputs) outside `ui/src/components/ui/`. Touched `ui/`? Run `just ui-check` once before committing. New pages are React; a classic page is changed only for fixes and keeps the vendored-library rule (small, pinned libraries such as uPlot, in `static/vendor.json`).
+- Design tokens live in `DESIGN.md` and `ui/src/styles/tokens.css`, kept equal by a test.
+- Strict CSP, unchanged (`script-src 'self'; style-src 'self'`): no inline script, no `eval`, no nonce, no library that adds a `<style>` element at run time (Base UI runs under `CSPProvider disableStyleElements`), no external fonts, scripts, or styles — everything is self-hosted and embedded (the one webfont, Manrope's Latin subset, is about 25 KB). Page weight must stay small.
+- Cookie sessions with CSRF on every POST (the React UI sends `X-CSRF-Token` on every write, and no token is stored where JavaScript can read it); write actions available from day one (post, force-release, cancel).
 - Must keep density: a redesign may not fit less on screen or add clicks.
 - Light and dark themes via prefers-color-scheme.
 

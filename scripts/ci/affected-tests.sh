@@ -19,6 +19,7 @@
 #   helm=true|false     run the Helm chart job
 #   docker=true|false   run the Docker smoke test
 #   site=true|false     build the docs site (site/, from docs/)
+#   ui=true|false       run the React UI job (ui/: `just ui-check`)
 #
 # `--all` (merge queue, nightly, the `ci:full` label) turns everything on and ignores stdin:
 # every binary, the Postgres variants, the slow timing tests and eight shards.
@@ -85,6 +86,7 @@ code=false
 helm=false
 docker=false
 site=false
+ui=false
 pg=false
 # Test binary globs, one per line, in first-seen order.
 globs=""
@@ -166,6 +168,7 @@ if [[ $only_mode == true ]]; then
   docker=true
   helm=true
   site=true
+  ui=true
   for t in $only; do
     case $t in
       lib|axl) ;;
@@ -184,6 +187,11 @@ elif [[ $all == false ]]; then
         src/store/mod.rs | .github/workflows/ci.yml | .config/nextest.toml)
         pg=true
         ;;
+    esac
+    case $path in
+      # The React UI (ui/), and what its tests read: the design tokens (DESIGN.md), the page
+      # CSP (src/ui/mod.rs) and the font it bundles. ui/openapi.json is also a Rust test.
+      ui/* | justfile | DESIGN.md | src/ui/mod.rs | static/fonts/*) ui=true ;;
     esac
     case $path in
       # The docs site builds from these (.github/workflows/docs.yml deploys it).
@@ -220,6 +228,8 @@ elif [[ $all == false ]]; then
         name=${path#tests/}
         unit "${name%.rs}"
         ;;
+      ui/openapi.json) rust http_openapi_snapshot ;;
+      ui/*) ;;
       tests/helm.sh | deploy/helm/*) helm=true ;;
       tests/smoke.sh | Dockerfile | Dockerfile.runner | .dockerignore) docker=true ;;
 
@@ -327,6 +337,7 @@ if [[ $all == true && -z $only ]]; then
   echo "helm=true"
   echo "docker=true"
   echo "site=true"
+  echo "ui=true"
   exit 0
 fi
 
@@ -395,3 +406,4 @@ echo "shards=$shards"
 echo "helm=$helm"
 echo "docker=$docker"
 echo "site=$site"
+echo "ui=$ui"
