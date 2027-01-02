@@ -77,7 +77,7 @@ server can make from the card's state are offered (The State-Driven Actions Rule
 |---|---|
 | Open (not a work request) | **Move to Backlog** (parks it; no agent starts it), **Move to Done** (complete anyway) |
 | Work request | none (Approve or Decline on Needs you) |
-| Planning | **Move to Open** (releases the planner's claim) |
+| Planning | **Move to Open** (releases the planner's claim); planned from the Backlog (`plan_only`), also **Move to Backlog** |
 | Claimed, Blocked, Review, claimed with an open PR | **Move to Open** (releases the claim), **Move to Done** |
 | Delivering | **Move to the next stage** (advance), **Move to Open**, **Move to Done** (skips the remaining stages) |
 | Done | none (no button) |

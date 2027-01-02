@@ -745,7 +745,7 @@ allows, each saying what it does:
 | Card | Moves |
 |---|---|
 | Open | Move to Backlog, Move to Done |
-| Planning | Move to Open (releases the planner) |
+| Planning | Move to Open (releases the planner); planned from the Backlog, also Move to Backlog |
 | Claimed, Blocked, Review | Move to Open (releases the claim), Move to Done |
 | In delivery (Shipping) | Move to the next stage, Move to Open, Move to Done (skips the remaining stages) |
 | Work request, Done | none |

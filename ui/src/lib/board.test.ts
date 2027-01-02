@@ -20,6 +20,9 @@ describe("movesFor", () => {
     expect(to("open")).toEqual(["backlog", "done"]);
     expect(to("open", true)).toEqual([]);
     expect(to("planning")).toEqual(["open"]);
+    const planOnly = card("a", "planning");
+    planOnly.task.plan_only = true;
+    expect(movesFor(planOnly).map((m) => m.to)).toEqual(["open", "backlog"]);
     expect(to("claimed")).toEqual(["open", "done"]);
     expect(to("blocked")).toEqual(["open", "done"]);
     expect(to("review")).toEqual(["open", "done"]);

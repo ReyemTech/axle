@@ -15,6 +15,7 @@ export function task(id: string, status = "open", extra: object = {}) {
     options: [],
     requirements: [],
     requires_plan: false,
+    plan_only: false,
     size: "M",
     version: 1,
     ...extra,

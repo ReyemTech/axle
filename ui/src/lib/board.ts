@@ -17,6 +17,11 @@ const OPEN: MoveOption = {
   label: "Move to Open",
   detail: "Releases the claim: the agent stops holding it, and any agent may take it again.",
 };
+const BACKLOG: MoveOption = {
+  to: "backlog",
+  label: "Move to Backlog",
+  detail: "Parks it: no agent starts it until you press Start.",
+};
 const DONE: MoveOption = {
   to: "done",
   label: "Move to Done",
@@ -31,16 +36,10 @@ export function movesFor(card: BoardCard, requested = false): MoveOption[] {
   if (requested) return [];
   switch (card.task.status) {
     case "open":
-      return [
-        {
-          to: "backlog",
-          label: "Move to Backlog",
-          detail: "Parks it: no agent starts it until you press Start.",
-        },
-        DONE,
-      ];
+      return [BACKLOG, DONE];
     case "planning":
-      return [OPEN];
+      // A plan-only task (planned from the Backlog) can go back there.
+      return card.task.plan_only ? [OPEN, BACKLOG] : [OPEN];
     case "claimed":
     case "blocked":
     case "review":
