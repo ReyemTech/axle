@@ -950,7 +950,7 @@ pub static KEYS: [KeySpec; 94] = [
                task, not one each. Across a daylight-saving change a run can be an hour off.",
         kind: Kind::Schedules,
         per_project: true,
-        enforced: false,
+        enforced: true,
         gated: false,
         from_file: true,
         default: || json!({}),

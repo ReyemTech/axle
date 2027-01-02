@@ -2511,11 +2511,11 @@ The `ui.*`, `review.*`, `delivery.auto_complete`, `delivery.allow_ui_merge`,
 `work.quiet_hours`, `work.require_plan_default`, `work.planning_model`, `work.wake_on_new_task`, `work.stall_minutes`,
 `work.stall_release_hours`, `work.share_followups`, `work.followup_owner_grace`, the `work.autonomy*`
 keys, `done.auto_ack_days`, `needs_you.min_importance`, `needs_you.escalate_after_hours`,
-`needs_you.conflict_after_hours` and
+`needs_you.conflict_after_hours`, `work.schedules` and
 `handoff.*` keys work now
 (the review keys partly through the agents' rules: the server counts rounds and sorts findings,
-agents stop at the cap and fix or file findings). The others are stored and shown, marked
-"takes effect in a later release", and change nothing yet.
+agents stop at the cap and fix or file findings). A key that is stored but not yet acted on is
+marked "takes effect in a later release" and changes nothing until then.
 
 ## Keyboard
 
