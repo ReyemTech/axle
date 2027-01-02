@@ -586,6 +586,45 @@ pub(super) async fn usage(
     }))
 }
 
+pub(super) async fn usage_breakdown(
+    State(state): State<AppState>,
+    Query(q): Query<UsageBreakdownQuery>,
+) -> ApiResult<UsageBreakdown> {
+    let (group, name) = match q.group.as_deref().map(str::trim).unwrap_or("day") {
+        "day" => (UsageGroup::Day, "day"),
+        "project" => (UsageGroup::Project, "project"),
+        "model" => (UsageGroup::Model, "model"),
+        "harness" => (UsageGroup::Harness, "harness"),
+        "host" => (UsageGroup::Host, "host"),
+        other => return Err(invalid(format!("unknown group {other:?}"))),
+    };
+    let from =
+        state.clock.now() - time::Duration::days(i64::from(q.days.unwrap_or(7).clamp(1, 366)));
+    let filter = UsageFilter {
+        from: Some(from),
+        ..UsageFilter::default()
+    };
+    let mut rows = state
+        .usage
+        .summary(&filter, group)
+        .await
+        .map_err(ApiError::internal)?;
+    if group == UsageGroup::Day {
+        rows.sort_by(|a, b| a.key.cmp(&b.key));
+    } else {
+        rows.sort_by(|a, b| {
+            b.cost_micros
+                .total_cmp(&a.cost_micros)
+                .then(a.key.cmp(&b.key))
+        });
+    }
+    Ok(Json(UsageBreakdown {
+        from: ts(from),
+        group: name.to_string(),
+        rows: rows.iter().map(UsageView::from).collect(),
+    }))
+}
+
 pub(super) async fn stats(State(state): State<AppState>) -> ApiResult<Stats> {
     let mut tasks = std::collections::BTreeMap::new();
     for status in TaskStatus::ALL {

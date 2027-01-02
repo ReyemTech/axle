@@ -16,7 +16,7 @@
 //! `AppState`, the `Store` trait, `Event` variants and service internals are not. See
 //! `docs/embedding.md`.
 
-mod auth;
+pub(crate) mod auth;
 mod builder;
 pub(crate) mod builtin;
 mod context;

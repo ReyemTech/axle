@@ -31,7 +31,14 @@ const nativeWidgets = [
 ];
 
 export default defineConfig([
-  globalIgnores(["dist/**", "coverage/**", "node_modules/**", "src/api/schema.ts"]),
+  globalIgnores([
+    "dist/**",
+    "coverage/**",
+    "node_modules/**",
+    "playwright-report/**",
+    "test-results/**",
+    "src/api/schema.ts",
+  ]),
   js.configs.recommended,
   tseslint.configs.strictTypeChecked,
   tseslint.configs.stylisticTypeChecked,

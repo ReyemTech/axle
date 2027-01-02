@@ -11,7 +11,10 @@ query parameters, its JSON body, its answer and its least role (`x-axl-min-role`
 ## Tokens and roles
 
 Only an operator token reaches these routes, sent as `Authorization: Bearer axl_…`. A
-browser's UI session cookie is ignored, so there is no CSRF check. Get one by pairing a phone
+browser's UI session cookie is ignored, so there is no CSRF check. (The web UI reaches the
+same route table at `/ui/api/v1/operator/…` with its session cookie only, as the owner, a
+write needing `X-CSRF-Token` and a same-origin `Origin`; that mount reads no bearer token.
+See [the web UI](web-ui.md#react-ui).) Get one by pairing a phone
 on the Tokens page (**Devices**, a `device` token) or with the device login
 (`POST /v1/login/start` with `"purpose": "operator"`, approved on `/ui/connect`, which picks
 the role); see [the HTTP API](http-api.md#post-v1enroll). Revoking the token on the Tokens
@@ -75,6 +78,7 @@ RFC 3339.
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
 | `GET /v1/operator/usage` | `teammate` | query `days` (default 7) | `Usage`: the total and by project |
+| `GET /v1/operator/usage/breakdown` | `teammate` | query `days` (default 7, at most 366), `group` (`day` default, `project`, `model`, `harness`, `host`) | `UsageBreakdown`: one row per UTC day (oldest first) or per value (most expensive first); each row's `estimated_cost_micros` is the subscription estimate |
 | `GET /v1/operator/stats` | `teammate` | | `Stats`: tasks by status, unread mail |
 | `GET /v1/operator/wake-pause` | `teammate` | | `WakePauseState` (`paused`): whether wake-ups are paused, for every project in the scope |
 | `GET /v1/operator/events` | `teammate` | header `Last-Event-ID` | `text/event-stream` of `PublicEvent`; see [Events](#events) |

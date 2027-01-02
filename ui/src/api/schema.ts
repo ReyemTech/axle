@@ -1163,6 +1163,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/usage/breakdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Token use and cost by day, project, model, harness or host */
+        get: operations["get_operator_usage_breakdown"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/wake-pause": {
         parameters: {
             query?: never;
@@ -2112,6 +2129,15 @@ export interface components {
             from: string;
             total?: components["schemas"]["UsageView"] | (null);
         };
+        /**
+         * @description `GET /v1/operator/usage/breakdown`: usage since `from` by one dimension, most expensive
+         *     first (by day: oldest day first, days without usage left out).
+         */
+        UsageBreakdown: {
+            from: string;
+            group: string;
+            rows: components["schemas"]["UsageView"][];
+        };
         UsageView: {
             /** Format: double */
             cache_read: number;
@@ -2119,9 +2145,17 @@ export interface components {
             cache_write: number;
             /** Format: double */
             cost_micros: number;
+            /**
+             * Format: double
+             * @description The part of `cost_micros` from subscription (non-API) use: an estimate, not billed.
+             */
+            estimated_cost_micros: number;
             /** Format: double */
             input: number;
-            /** @description A project id; absent for the total and for usage without a project. */
+            /**
+             * @description A project id (or, in a breakdown, the group's value: a `YYYY-MM-DD` UTC day, a
+             *     model, harness or host); absent for the total and for usage without a project.
+             */
             key?: string | null;
             /** Format: double */
             output: number;
@@ -4885,6 +4919,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Usage"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_usage_breakdown: {
+        parameters: {
+            query?: {
+                days?: number | null;
+                group?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UsageBreakdown"];
                 };
             };
             /** @description No live operator token */

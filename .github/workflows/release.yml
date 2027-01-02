@@ -160,6 +160,17 @@ jobs:
           merge-multiple: true
       - name: Install cargo-auditable
         run: ${{ matrix.install_cargo_auditable.run }}
+      # Hand edit: .github/build-setup.yml (dist's github-build-setup), the React UI.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: ui/.nvmrc
+          # A release must not restore a cache another run could have written.
+          package-manager-cache: false
+      - name: Build the React UI
+        working-directory: ui
+        run: npm ci && npm run build
+      - name: Require the React UI in the build
+        run: echo "AXL_REQUIRE_UI=1" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
           ${{ matrix.packages_install }}

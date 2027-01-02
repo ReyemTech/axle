@@ -25,10 +25,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
+      # The React UI, built into ui/dist: the crate carries it (`include` in Cargo.toml), so
+      # `cargo install axle-mcp` embeds it without node.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: ui/.nvmrc
+          # A release must not restore a cache another run could have written.
+          package-manager-cache: false
+      - name: Build the React UI
+        working-directory: ui
+        run: npm ci && npm run build
       # Build and verify the package while dist still runs, so the publish after the wait
-      # only uploads.
+      # only uploads. AXL_REQUIRE_UI=1: the verify build fails if ui/dist did not make it in.
       - name: Package and verify
-        run: cargo package --locked
+        env:
+          AXL_REQUIRE_UI: "1"
+        run: |
+          cargo package --locked
+          cargo package --list --locked | grep -qx "ui/dist/app.js"
       - name: Wait for the matching dist release
         env:
           GH_TOKEN: ${{ github.token }}

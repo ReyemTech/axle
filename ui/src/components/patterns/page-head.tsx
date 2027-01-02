@@ -16,7 +16,7 @@ export function PageHead({
         <h1 className="font-display text-page-title">{title}</h1>
         {meta ? <p className="text-meta text-muted">{meta}</p> : null}
       </div>
-      {actions ? <div className="flex gap-sm">{actions}</div> : null}
+      {actions ? <div className="flex flex-wrap gap-sm">{actions}</div> : null}
     </header>
   );
 }

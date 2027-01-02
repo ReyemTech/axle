@@ -80,6 +80,8 @@ async fn app() -> App {
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        // The classic page; tests/ui/ui_api_mount.rs covers the React one.
+        "AXL_UI_REACT" => Some("off".into()),
         _ => None,
     })
     .unwrap();

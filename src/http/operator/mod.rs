@@ -42,6 +42,13 @@ pub struct Operator {
     pub label: String,
 }
 
+/// Set on a request that reached the table through `/ui/api` (`ui::react`): the UI session's
+/// cookie value. Such a request acts as the owner with no token, so `HUMAN_VIA` is not set
+/// (history says "you", as for the classic pages), and the event stream rechecks the
+/// session instead of a token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSession(pub String);
+
 type SchemaFn = fn(&mut SchemaGenerator) -> Schema;
 
 fn schema<T: JsonSchema>(g: &mut SchemaGenerator) -> Schema {
@@ -143,6 +150,9 @@ pub fn table() -> Vec<OperatorRoute> {
             q(schema::<ProjectQuery>), Autonomy, h::autonomy),
         op!(GET "/operator/usage", Teammate, "Token use and cost",
             q(schema::<UsageQuery>), Usage, h::usage),
+        op!(GET "/operator/usage/breakdown", Teammate,
+            "Token use and cost by day, project, model, harness or host",
+            q(schema::<UsageBreakdownQuery>), UsageBreakdown, h::usage_breakdown),
         op!(GET "/operator/stats", Teammate, "Task counts and unread mail", None, Stats,
             h::stats),
         op!(GET "/operator/wake-pause", Teammate, "Whether wake-ups are paused", None,
@@ -332,17 +342,20 @@ async fn require_operator(
     if !allows(op.role, min) {
         return ApiError::new(StatusCode::FORBIDDEN, "insufficient_role").into_response();
     }
+    let via_ui = req.extensions().get::<UiSession>().is_some();
     let token = op.token;
     let write = req.method() != Method::GET;
-    crate::store::HUMAN_VIA
-        .scope(token, async move {
-            if write {
-                state.autonomy.changing(next.run(req)).await
-            } else {
-                next.run(req).await
-            }
-        })
-        .await
+    let run = async move {
+        if write {
+            state.autonomy.changing(next.run(req)).await
+        } else {
+            next.run(req).await
+        }
+    };
+    if via_ui {
+        return run.await;
+    }
+    crate::store::HUMAN_VIA.scope(token, run).await
 }
 
 /// Whether `role` may call a route that takes at least `min`.

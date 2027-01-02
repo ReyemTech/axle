@@ -506,6 +506,10 @@ gh attestation verify oci://ghcr.io/reyemtech/axle:X.Y.Z -R ReyemTech/axle
   `axle-mcp.cdx.xml` (the full `axl`) and `axl.cdx.xml` (the thin `axl`, in the
   `axl-<target>.tar.xz` archives, which carry their own attestation and checksum). The image index also holds BuildKit's SBOM and provenance:
   `docker buildx imagetools inspect ghcr.io/reyemtech/axle:X.Y.Z --format '{{ json .SBOM }}'`.
+  **Gap: the React UI's npm packages are not in these SBOMs.** The web UI (`ui/`) is compiled
+  into the binary at build time, and cargo-cyclonedx sees only crates. Its dependencies are
+  pinned exactly in `ui/package-lock.json` at the release's tag; generate their SBOM from
+  that checkout with `cd ui && npm ci && npx @cyclonedx/cyclonedx-npm --omit dev`.
 - **Audit an installed binary.** Release binaries are built with `cargo auditable`, so the
   exact dependency list is embedded in `axl` itself. `cargo audit bin "$(which axl)"`
   (from [cargo-audit](https://crates.io/crates/cargo-audit)) checks it against the RustSec

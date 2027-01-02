@@ -648,10 +648,39 @@ table, list, card, confirm dialog, form rows, settings section, empty, loading a
 lines, flashes and toasts, composer, adopt notice) in each of its states, for reviewing a UI
 change in both themes. It is off by default.
 
-## React UI preview
+## React UI
 
-The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"). Until its pages
-are embedded in the binary, it runs as a preview beside production:
+The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
+binary embeds its bundle; a page it has taken over serves the React page, the rest stay
+classic. Today that is **Usage** (`/ui/usage`).
+
+- **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
+  migrated URL's classic page again; `?classic=1` does it for one request (the React Usage
+  page's **Open the classic page** links there). Classic pages stay until their React page
+  has shipped two releases.
+- **Shell.** The server renders the page around the app: your session's CSRF token in
+  `<meta name="csrf-token">`, the owner's theme (`data-theme`) and your card density
+  (`data-density`, from the Board's Detailed/Compact choice) on `<html>`, so nothing flashes,
+  and the bundle at hashed, immutable URLs under `/ui/static/react/`. It has no inline script,
+  so the page CSP is the classic pages' own.
+- **API.** The app reads and writes through the operator API mounted at
+  `/ui/api/v1/operator/…` with your session cookie: you act as the owner, and history says
+  "you" as on the classic pages. Every write needs the session's `X-CSRF-Token` and a
+  same-origin `Origin`, or it is a 403; a bearer token is not accepted there (use
+  `/v1/operator`, which stays bearer-only). Its event stream,
+  `/ui/api/v1/operator/events`, ends once you log out.
+- **Not built.** A binary built without node (`cargo build` with no `ui/dist`) embeds a stub:
+  a migrated page then says "React UI not built" and links to its classic page. Build the UI
+  with `just ui-check` or `npm ci && npm run build` in `ui/` and rebuild axl. Releases, the
+  Docker image and the crates.io package always carry it (`AXL_REQUIRE_UI=1`).
+- **Small screens.** From 360 px up the React pages are one column; a page's actions collapse
+  to its primary action plus **More actions**; dialogs become bottom sheets below 640 px;
+  tables become one card per row; charts stretch to the width. A touch screen gets 44 px
+  targets (a mouse keeps the dense sizes), and tooltips also open on a tap or on focus.
+
+### React UI preview
+
+Beside production, the React app also runs as a preview that reads the live server:
 
 ```sh
 just ui-preview    # builds ui/ and serves it on http://127.0.0.1:4173/ui/
@@ -673,7 +702,9 @@ The preview serves the built bundle under the server's own page CSP, and forward
 - It reads `AXL_*` variables from `.env.local` in `AXL_PREVIEW_ENV_DIR` (default `ui/`), so
   every worktree can share one token file.
 
-`/ui/dev/gallery` shows every component in every state, with theme and density switches.
+`/ui/dev/gallery` shows every component in every state, with theme and density switches and
+the page parts at a phone's width (390 px). The preview builds it in (`VITE_GALLERY=1`); the
+production bundle leaves it out, and a server serves it only with `AXL_UI_GALLERY=1`.
 `just ui-dev` runs the Vite dev server (port 5173) with the same proxy; it injects styles for
 hot reload, so it cannot run under the CSP.
 
@@ -915,8 +946,27 @@ names and logins from GitHub; they are shown as text.
 
 ## Usage
 
-**Usage** shows the tokens your agents' harnesses reported and what they would cost at API
-prices. "Estimated at API prices; subscription use is not billed per token." Days are UTC.
+**Usage** is the first React page ([React UI](#react-ui)). It shows, for a **Range** (the
+last 7, 30 or 90 days or 12 months) and a **Group by** (project, model, harness or host),
+both kept in the URL (`?days=30&group=model`):
+
+- the totals: input, output, cache write, cache read, the API-equivalent cost, the part of it
+  from subscription use (an estimate, not billed) and the requests, exact counts spelled out
+  under the short ones;
+- **Per day**: a bar chart of tokens per UTC day, and the same days as a table (newest
+  first) with their tokens and cost;
+- **By** the chosen dimension: requests, the four token kinds, the cost and its share of the
+  total, most expensive first.
+
+**Refresh** reads it again; **Open the classic page** opens the page below, which keeps
+every filter, the hourly Today view and the 12-month heatmap. On a phone the tables become
+one card per row. It reads the operator API's `usage/breakdown`
+([operator API](operator-api.md)).
+
+### Classic Usage page
+
+The classic page (`?classic=1`, or every request with `AXL_UI_REACT=off`) shows the tokens
+your agents' harnesses reported and what they would cost at API prices. "Estimated at API prices; subscription use is not billed per token." Days are UTC.
 All state is in the query string, so a view can be bookmarked. Without a `project=` URL
 override, Usage follows the project scope selected in the top bar. Metrics follows the same
 rule; its Project filter shows the current scope and can be overridden in the URL.

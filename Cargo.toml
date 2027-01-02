@@ -30,6 +30,9 @@ include = [
     "/migrations/**",
     "/templates/**",
     "/static/**",
+    # The built React UI (git-ignored; crates.yml builds it first), so `cargo install`
+    # needs no node.
+    "/ui/dist/**",
     "/build.rs",
     "/README.md",
     "/LICENSE",

@@ -262,6 +262,10 @@ impl Store for MeteredStore {
         self.timed("ping", self.inner.ping()).await
     }
 
+    fn scope_id(&self) -> ScopeId {
+        self.inner.scope_id()
+    }
+
     async fn insert_token(
         &self,
         id: TokenId,

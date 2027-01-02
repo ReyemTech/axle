@@ -13,6 +13,10 @@
 //! A stylesheet links the files it uses by their plain names, quoted and relative
 //! (`url("fonts/manrope-latin.woff2")`); they are rewritten to the hashed names before the
 //! stylesheet itself is hashed ([`link_hashed`]), so a font change changes the CSS URL too.
+//!
+//! The React bundle (`ui/dist`, copied by `build.rs`) is served under `react/`: `react/app.js`,
+//! `react/app.css` and the files Vite emits beside them; its stylesheet links them as
+//! `url(./<file>)`, rewritten the same way. Without a build it is a stub ([`REACT_BUILT`]).
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -175,15 +179,23 @@ const FILES: [(&str, &str, &[u8]); 28] = [
     ),
 ];
 
+// `REACT_BUILT` and `REACT_FILES`, written by build.rs.
+include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
+
+/// Every embedded file: the classic ones, then the React bundle.
+fn all_files() -> impl Iterator<Item = &'static (&'static str, &'static str, &'static [u8])> {
+    FILES.iter().chain(REACT_FILES.iter())
+}
+
 static ASSETS: LazyLock<Vec<Asset>> = LazyLock::new(|| {
     // Everything a stylesheet may link first, then the stylesheets with those links hashed.
-    let mut assets: Vec<Asset> = FILES
-        .iter()
+    let mut assets: Vec<Asset> = all_files()
         .filter(|f| f.1 != CSS)
         .map(|&(name, content_type, body)| Asset::new(name, content_type, Bytes::from_static(body)))
         .collect();
-    for &(name, content_type, body) in FILES.iter().filter(|f| f.1 == CSS) {
-        let linked = match link_hashed(body, &assets) {
+    for &(name, content_type, body) in all_files().filter(|f| f.1 == CSS) {
+        let dir = name.rsplit_once('/').map_or("", |(d, _)| d);
+        let linked = match link_hashed(body, dir, &assets) {
             Cow::Borrowed(b) => Bytes::from_static(b),
             Cow::Owned(v) => Bytes::from(v),
         };
@@ -205,17 +217,33 @@ impl Asset {
     }
 }
 
-/// `css` with each `url("<name>")` of an asset in `linked` pointing at its hashed name
-/// instead. Both are relative to `/ui/static/`, where the stylesheet is served.
-fn link_hashed(css: &'static [u8], linked: &[Asset]) -> Cow<'static, [u8]> {
+/// `css` with each `url("<name>")` (or Vite's `url(./<name>)`) of an asset in `linked`
+/// pointing at its hashed name instead. Names are relative to the stylesheet's folder `dir`
+/// under `/ui/static/` (`""` for the classic `app.css`, `react` for the bundle's).
+fn link_hashed(css: &'static [u8], dir: &str, linked: &[Asset]) -> Cow<'static, [u8]> {
     let Ok(text) = std::str::from_utf8(css) else {
         return Cow::Borrowed(css);
     };
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
     let mut out = Cow::Borrowed(text);
     for a in linked {
-        let plain = format!("url(\"{}\")", a.name);
-        if out.contains(&plain) {
-            out = Cow::Owned(out.replace(&plain, &format!("url(\"{}\")", a.hashed)));
+        let (Some(name), Some(hashed)) = (
+            a.name.strip_prefix(prefix.as_str()),
+            a.hashed.strip_prefix(prefix.as_str()),
+        ) else {
+            continue;
+        };
+        for (plain, to) in [
+            (format!("url(\"{name}\")"), format!("url(\"{hashed}\")")),
+            (format!("url(./{name})"), format!("url(./{hashed})")),
+        ] {
+            if out.contains(&plain) {
+                out = Cow::Owned(out.replace(&plain, &to));
+            }
         }
     }
     match out {
@@ -365,7 +393,7 @@ mod tests {
 
     #[test]
     fn urls_carry_the_current_hash() {
-        for (name, ty, body) in FILES {
+        for &(name, ty, body) in all_files() {
             // A stylesheet's hash is of its served bytes, links hashed.
             let served = ASSETS.iter().find(|a| a.name == name).unwrap();
             if ty != CSS {
@@ -403,6 +431,35 @@ mod tests {
             raw,
             "the rest of the stylesheet is served unchanged"
         );
+    }
+
+    #[test]
+    fn the_react_bundle_is_served_with_its_links_hashed() {
+        for name in ["react/app.js", "react/app.css"] {
+            let hashed = url(name);
+            assert!(unhashed(hashed.trim_start_matches("/ui/static/")).as_deref() == Some(name));
+        }
+        let css = ASSETS.iter().find(|a| a.name == "react/app.css").unwrap();
+        let css = std::str::from_utf8(&css.body).unwrap();
+        for a in ASSETS
+            .iter()
+            .filter(|a| a.name.starts_with("react/") && a.content_type != CSS)
+        {
+            let file = a.name.trim_start_matches("react/");
+            assert!(
+                !css.contains(&format!("url(./{file})")),
+                "{file} linked unhashed"
+            );
+            if css.contains(a.hashed.trim_start_matches("react/")) {
+                assert!(css.contains(&format!("url(./{})", a.hashed.trim_start_matches("react/"))));
+            }
+        }
+        // Built, the stylesheet links its font (Manrope) by the hashed name.
+        if REACT_BUILT && css.contains("manrope") {
+            assert!(css.contains(
+                url("react/manrope-latin.woff2").trim_start_matches("/ui/static/react/")
+            ));
+        }
     }
 
     #[test]

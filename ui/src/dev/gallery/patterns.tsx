@@ -59,6 +59,7 @@ const sampleRow: UsageRow = {
   output: 0,
   sessions: 3,
   unpriced: 0,
+  estimated_cost_micros: 0,
 };
 
 /** Real data through the client, the query hook and the preview proxy. */
@@ -78,6 +79,8 @@ function LiveUsage() {
     />
   );
 }
+
+export { usageColumns, sampleRow };
 
 export function Patterns() {
   const [project, setProject] = useState<string | null>("github.com/reyemtech/axle");

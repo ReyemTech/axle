@@ -485,6 +485,17 @@ pub struct UsageQuery {
     pub days: Option<u32>,
 }
 
+/// `GET /v1/operator/usage/breakdown`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct UsageBreakdownQuery {
+    /// The last this many days (default 7, at most 366).
+    #[serde(default)]
+    pub days: Option<u32>,
+    /// `day` (default), `project`, `model`, `harness` or `host`.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
 // ---------------------------------------------------------------- responses
 
 /// `GET /v1/operator/me`.
@@ -934,7 +945,8 @@ pub struct Autonomy {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UsageView {
-    /// A project id; absent for the total and for usage without a project.
+    /// A project id (or, in a breakdown, the group's value: a `YYYY-MM-DD` UTC day, a
+    /// model, harness or host); absent for the total and for usage without a project.
     pub key: Option<String>,
     pub requests: i64,
     pub sessions: i64,
@@ -944,6 +956,8 @@ pub struct UsageView {
     pub cache_read: f64,
     pub cost_micros: f64,
     pub unpriced: i64,
+    /// The part of `cost_micros` from subscription (non-API) use: an estimate, not billed.
+    pub estimated_cost_micros: f64,
 }
 
 impl From<&crate::store::UsageRow> for UsageView {
@@ -958,6 +972,7 @@ impl From<&crate::store::UsageRow> for UsageView {
             cache_read: r.cache_read,
             cost_micros: r.cost_micros,
             unpriced: r.unpriced,
+            estimated_cost_micros: r.estimated_cost_micros,
         }
     }
 }
@@ -968,6 +983,15 @@ pub struct Usage {
     pub from: String,
     pub total: Option<UsageView>,
     pub by_project: Vec<UsageView>,
+}
+
+/// `GET /v1/operator/usage/breakdown`: usage since `from` by one dimension, most expensive
+/// first (by day: oldest day first, days without usage left out).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UsageBreakdown {
+    pub from: String,
+    pub group: String,
+    pub rows: Vec<UsageView>,
 }
 
 /// `GET /v1/operator/stats`.

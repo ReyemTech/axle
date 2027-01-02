@@ -47,6 +47,7 @@ pub mod plan_auto;
 mod process_metrics;
 pub mod projects;
 mod queue;
+pub mod react;
 pub mod reason;
 pub mod registry;
 pub mod settings;
@@ -898,7 +899,7 @@ async fn load_session(
 /// Whether the session with cookie value `id` is still live (a live stream's recheck). A
 /// store error counts as live: the stream's own reads fail meanwhile, and a blip must not
 /// end every open page's stream.
-async fn still_live(state: &AppState, id: &str) -> bool {
+pub(crate) async fn still_live(state: &AppState, id: &str) -> bool {
     load_session(state, id, state.clock.now())
         .await
         .map_or(true, |s| s.is_some())
@@ -1220,6 +1221,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/move-grant/{id}/deny", post(move_grant::deny))
         .route("/ui/live", get(live))
         .route("/ui/logout", post(logout))
+        .merge(react::routes(state.clone()))
         .route_layer(middleware::from_fn_with_state(
             session_state,
             require_session,

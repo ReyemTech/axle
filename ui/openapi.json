@@ -2349,6 +2349,29 @@
         ],
         "type": "object"
       },
+      "UsageBreakdown": {
+        "description": "`GET /v1/operator/usage/breakdown`: usage since `from` by one dimension, most expensive\nfirst (by day: oldest day first, days without usage left out).",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "group": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/UsageView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "from",
+          "group",
+          "rows"
+        ],
+        "type": "object"
+      },
       "UsageView": {
         "properties": {
           "cache_read": {
@@ -2363,12 +2386,17 @@
             "format": "double",
             "type": "number"
           },
+          "estimated_cost_micros": {
+            "description": "The part of `cost_micros` from subscription (non-API) use: an estimate, not billed.",
+            "format": "double",
+            "type": "number"
+          },
           "input": {
             "format": "double",
             "type": "number"
           },
           "key": {
-            "description": "A project id; absent for the total and for usage without a project.",
+            "description": "A project id (or, in a breakdown, the group's value: a `YYYY-MM-DD` UTC day, a\nmodel, harness or host); absent for the total and for usage without a project.",
             "nullable": true,
             "type": "string"
           },
@@ -2397,7 +2425,8 @@
           "cache_write",
           "cache_read",
           "cost_micros",
-          "unpriced"
+          "unpriced",
+          "estimated_cost_micros"
         ],
         "type": "object"
       },
@@ -5861,6 +5890,66 @@
           }
         ],
         "summary": "Token use and cost",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/usage/breakdown": {
+      "get": {
+        "operationId": "get_operator_usage_breakdown",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "The last this many days (default 7, at most 366).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "`day` (default), `project`, `model`, `harness` or `host`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageBreakdown"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Token use and cost by day, project, model, harness or host",
         "x-axl-min-role": "teammate"
       }
     },

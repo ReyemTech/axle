@@ -190,8 +190,11 @@ elif [[ $all == false ]]; then
     esac
     case $path in
       # The React UI (ui/), and what its tests read: the design tokens (DESIGN.md), the page
-      # CSP (src/ui/mod.rs) and the font it bundles. ui/openapi.json is also a Rust test.
-      ui/* | justfile | DESIGN.md | src/ui/mod.rs | static/fonts/*) ui=true ;;
+      # CSP (src/ui/mod.rs) and the font it bundles. ui/openapi.json is also a Rust test. The
+      # server side of the React UI (the shell, the bundle's embedding, the /ui/api mount)
+      # runs it too: ui-e2e drives it in a browser.
+      ui/* | justfile | DESIGN.md | src/ui/mod.rs | static/fonts/* | src/ui/react.rs | \
+        src/ui/assets.rs | templates/components/react_shell.html | build.rs) ui=true ;;
     esac
     case $path in
       # The docs site builds from these (.github/workflows/docs.yml deploys it).

@@ -100,6 +100,21 @@
       semanticCommitScope: 'deps',
       groupName: 'docs site npm',
     },
+    {
+      // The React UI (ui/, npm): compiled into the binary, so a bump is a dependency update
+      // like a crate's (chore, no release of its own); one weekly PR for minor and patch.
+      matchManagers: ['npm'],
+      matchFileNames: ['ui/**'],
+      semanticCommitType: 'chore',
+      semanticCommitScope: 'deps',
+      rangeStrategy: 'pin',
+    },
+    {
+      matchManagers: ['npm'],
+      matchFileNames: ['ui/**'],
+      matchUpdateTypes: ['minor', 'patch'],
+      groupName: 'react ui npm minor and patch',
+    },
     // Breaking updates wait for a tick on the Dependency Dashboard and then open one PR
     // each. Renovate calls a 0.x minor (sqlx 0.9 -> 0.10) a `minor` update but flags it
     // `isBreaking`, so the second rule takes it back out of the minor and patch groups.

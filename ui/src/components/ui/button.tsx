@@ -15,7 +15,7 @@ export const buttonVariants = cva(
           "border-danger-border bg-danger-soft text-danger hover:not-data-disabled:border-danger",
         ghost: "border-transparent bg-transparent text-ink hover:not-data-disabled:bg-surface-2",
       },
-      size: { default: "", sm: "h-6 px-sm text-meta" },
+      size: { default: "", sm: "h-6 px-sm text-meta pointer-coarse:h-11" },
     },
     defaultVariants: { variant: "secondary", size: "default" },
   }

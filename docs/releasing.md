@@ -226,6 +226,28 @@ Ubuntu 22.04 runners (glibc 2.35, see above).
   check with `dist plan --output-format=json | jq -c '.ci.github.artifacts_matrix.include[] | {targets, runner}'`.
   Also drop the self-hosted note in [security.md](security.md#verifying-a-release).
 
+### The React UI in every release
+
+The full `axl` embeds the React UI (`ui/`, built to `ui/dist` by Vite; `build.rs` copies it
+into the binary). `ui/dist` is not committed, so every pipeline that builds a release binary
+builds it first and sets `AXL_REQUIRE_UI=1`, which makes a missing bundle a build error
+instead of shipping the "React UI not built" stub:
+
+- **dist** (`release.yml`): `.github/build-setup.yml` holds the steps (`setup-node` from
+  `ui/.nvmrc`, `npm ci && npm run build` in `ui/`, `AXL_REQUIRE_UI=1` into `GITHUB_ENV`);
+  `github-build-setup` in `dist-workspace.toml` points `dist generate` at it, and
+  `release.yml` carries the same steps as a hand edit in `build-local-artifacts`, before
+  `dist build`. On the MacMini `setup-node` installs node 22 into the runner's tool cache
+  (Homebrew's node there is 26; it is not used).
+- **Docker** (`Dockerfile`, the source build): a `node:22` stage builds `ui/dist`, copied into
+  the Rust builder. `Dockerfile.release` and the runner image package released binaries and
+  need nothing.
+- **crates.io** (`crates.yml`): the UI is built before `cargo package`; `/ui/dist/**` is in
+  the package's `include`, so `cargo install axle-mcp` needs no node. The step checks that
+  `cargo package --list` holds `ui/dist/app.js`.
+- The thin `axl` never builds the UI: `build.rs` embeds it only with the `server` feature.
+- The bundle's npm packages are not in the release SBOMs ([security](security.md#verifying-a-release)).
+
 ### Two apps: the full and the thin `axl`
 
 The workspace has two packages dist releases under the one `vX.Y.Z` tag:
