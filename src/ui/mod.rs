@@ -23,7 +23,7 @@ pub mod auto_merge;
 mod backlog;
 pub mod capabilities;
 pub mod chat;
-pub(crate) mod checks;
+mod checks;
 pub mod components;
 pub mod config_repo;
 pub mod connect;

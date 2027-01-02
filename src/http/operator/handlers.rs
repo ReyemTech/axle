@@ -60,6 +60,20 @@ fn task_err(e: TaskError) -> ApiError {
     }
 }
 
+impl From<crate::service::task_page::ActionError> for ApiError {
+    fn from(e: crate::service::task_page::ActionError) -> Self {
+        use crate::service::task_page::ActionError;
+        match e {
+            ActionError::NotFound(m) => ApiError::new(StatusCode::NOT_FOUND, m),
+            ActionError::Invalid(m) => invalid(m),
+            ActionError::Conflict(m) => conflict(&m),
+            ActionError::Internal(m) => ApiError::internal(m),
+            ActionError::Task(e) => task_err(e),
+            ActionError::Store(e) => ApiError::internal(e),
+        }
+    }
+}
+
 fn message_err(e: MessageError) -> ApiError {
     crate::ui::actions::message_error(e).into()
 }
@@ -388,34 +402,30 @@ pub(super) async fn checks(
 ) -> ApiResult<Checks> {
     let id: TaskId = parse(&id, "task")?;
     let task = existing(&state, id).await?;
-    let panel = crate::ui::checks::panel(&state, &task, state.clock.now())
+    let checks = crate::service::task_page::checks(&*state.store, task.id)
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(match panel {
+    Ok(Json(match checks {
         None => Checks {
             state: "absent".into(),
             head: None,
             check: None,
         },
-        Some(p) => Checks {
-            state: p.state.into(),
-            head: p.head,
-            check: p.check.map(|c| CheckRun {
-                head: c.head,
-                base_ref: c.base_ref,
-                at: c.at.iso,
-                passed: c.passed,
-                dirty: c.dirty,
-                rules: c
+        Some(c) => Checks {
+            state: c.state.into(),
+            head: c.head,
+            check: c.check.map(|k| CheckRun {
+                head: k.head,
+                base_ref: k.base_ref,
+                at: ts(k.at),
+                passed: k.passed,
+                dirty: k.dirty,
+                rules: k
                     .rules
                     .into_iter()
                     .map(|r| CheckRule {
-                        outcome: r
-                            .kind
-                            .strip_prefix("check-")
-                            .filter(|k| *k != "other")
-                            .map_or(r.word.clone(), str::to_string),
                         id: r.id,
+                        outcome: r.status,
                         reason: r.reason,
                     })
                     .collect(),
@@ -1454,9 +1464,7 @@ pub(super) async fn recheck(
 ) -> ApiResult<Done> {
     let id: TaskId = parse(&id, "task")?;
     existing(&state, id).await?;
-    crate::ui::actions::recheck_task(&state, id)
-        .await?
-        .map_err(conflict)?;
+    state.task_page().recheck(id).await?;
     Ok(Json(Done { ok: true }))
 }
 
@@ -1467,14 +1475,10 @@ pub(super) async fn estimate(
 ) -> ApiResult<TaskView> {
     let id: TaskId = parse(&id, "task")?;
     let b = body(b)?;
-    crate::ui::actions::revise_estimate_as_human(
-        &state,
-        id,
-        &b.size,
-        &b.rationale,
-        &b.requirements,
-    )
-    .await?;
+    state
+        .task_page()
+        .revise_estimate(id, &b.size, &b.rationale, &b.requirements)
+        .await?;
     task_view(&state, id).await
 }
 
@@ -1500,14 +1504,10 @@ pub(super) async fn add_related(
 ) -> ApiResult<TaskView> {
     let id: TaskId = parse(&id, "task")?;
     let b = body(b)?;
-    crate::ui::actions::add_related_as_human(
-        &state,
-        id,
-        &b.task,
-        &b.kind,
-        b.until.as_deref().unwrap_or_default(),
-    )
-    .await?;
+    state
+        .task_page()
+        .add_related(id, &b.task, &b.kind, b.until.as_deref().unwrap_or_default())
+        .await?;
     task_view(&state, id).await
 }
 
@@ -1531,7 +1531,7 @@ pub(super) async fn set_parent(
     b: Result<Json<SetParent>, JsonRejection>,
 ) -> ApiResult<TaskView> {
     let id: TaskId = parse(&id, "task")?;
-    let parent = crate::ui::actions::pasted_task(&body(b)?.parent)?;
+    let parent = crate::service::task_page::pasted_task(&body(b)?.parent)?;
     let task = state
         .tasks
         .move_under(Caller::Human, id, parent)
@@ -1611,7 +1611,7 @@ pub(super) async fn cancel_limit_continue(
 ) -> ApiResult<Done> {
     let id: TaskId = parse(&id, "task")?;
     let wait = body(b)?.wait_id;
-    crate::ui::actions::cancel_limit_continue_of(&state, id, &wait).await?;
+    state.task_page().cancel_limit_continue(id, &wait).await?;
     Ok(Json(Done { ok: true }))
 }
 
@@ -1622,14 +1622,10 @@ pub(super) async fn auto_merge_pause(
 ) -> ApiResult<Done> {
     let id: TaskId = parse(&id, "task")?;
     let b = body(b)?;
-    crate::ui::auto_merge::set_paused(
-        &state,
-        id,
-        b.pr,
-        b.repo.as_deref().unwrap_or_default(),
-        b.paused,
-    )
-    .await?;
+    state
+        .task_page()
+        .set_auto_merge_paused(id, b.pr, b.repo.as_deref().unwrap_or_default(), b.paused)
+        .await?;
     Ok(Json(Done { ok: true }))
 }
 
@@ -1640,14 +1636,10 @@ pub(super) async fn auto_merge_approval(
 ) -> ApiResult<Done> {
     let id: TaskId = parse(&id, "task")?;
     let b = body(b)?;
-    crate::ui::auto_merge::set_approval(
-        &state,
-        id,
-        b.pr,
-        b.repo.as_deref().unwrap_or_default(),
-        b.approved,
-    )
-    .await?;
+    state
+        .task_page()
+        .set_merge_approval(id, b.pr, b.repo.as_deref().unwrap_or_default(), b.approved)
+        .await?;
     Ok(Json(Done { ok: true }))
 }
 

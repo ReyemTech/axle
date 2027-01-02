@@ -278,6 +278,22 @@ pub fn table() -> Vec<OperatorRoute> {
     ]
 }
 
+impl AppState {
+    /// The task page's actions (`service::task_page`), for the classic UI and these routes.
+    pub fn task_page(&self) -> crate::service::task_page::TaskPage<'_> {
+        crate::service::task_page::TaskPage {
+            store: &self.store,
+            clock: &self.clock,
+            bus: &self.bus,
+            tasks: &self.tasks,
+            delivery: &self.delivery,
+            merger: self.merger.as_deref(),
+            host: crate::delivery::engine::github::github_host(&self.config.github.api_url),
+            engine_on: self.engine_handle.is_some(),
+        }
+    }
+}
+
 /// The operator routes, from [`table`]: each behind [`require_operator`] with its role.
 pub fn routes(state: AppState) -> Router<AppState> {
     let mut by_path: BTreeMap<&str, MethodRouter<AppState>> = BTreeMap::new();
