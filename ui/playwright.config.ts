@@ -7,8 +7,12 @@ import { defineConfig, devices } from "@playwright/test";
 // the built bundle: build it with `VITE_GALLERY=1 npm run build`, then `AXL_REQUIRE_UI=1
 // cargo build --bin axl` at the repo root. AXL_E2E_BIN names another binary.
 const port = Number(process.env.AXL_E2E_PORT ?? 7431);
-const db = join(mkdtempSync(join(tmpdir(), "axl-e2e-")), "axl.db");
-const bin = process.env.AXL_E2E_BIN ?? resolve(import.meta.dirname, "../target/debug/axl");
+// Set once in the runner: the workers load this file again and inherit its environment, so
+// a spec that seeds data (e2e/seed.ts) reaches the same database and binary.
+process.env.AXL_E2E_DB ??= join(mkdtempSync(join(tmpdir(), "axl-e2e-")), "axl.db");
+process.env.AXL_E2E_BIN ??= resolve(import.meta.dirname, "../target/debug/axl");
+const db = process.env.AXL_E2E_DB;
+const bin = process.env.AXL_E2E_BIN;
 
 export default defineConfig({
   testDir: "e2e",

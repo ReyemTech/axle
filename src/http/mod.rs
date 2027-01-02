@@ -389,6 +389,17 @@ impl AppState {
         }
     }
 
+    /// `ChatService` over this state's store, messages and bus (Chat, classic and React).
+    pub fn chat(&self) -> crate::service::chat::ChatService {
+        crate::service::chat::ChatService::new(
+            self.store.clone(),
+            self.clock.clone(),
+            self.messages.clone(),
+            self.bus.clone(),
+            self.config.presence_stale,
+        )
+    }
+
     /// Writes the forge webhook health this state buffered, then that of every scope its
     /// webhook fanned a delivery out to. A failed write is logged and kept for the next one.
     pub async fn flush_webhook_health(&self) {

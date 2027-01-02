@@ -22,6 +22,10 @@ export const queryKeys = {
   board: () => [...queryKeys.all, "board"] as const,
   inbox: () => [...queryKeys.all, "inbox"] as const,
   chats: () => [...queryKeys.all, "chats"] as const,
+  /** Chat's agent list (under `chats`, so `message.created` re-reads it). */
+  chatAgents: () => [...queryKeys.chats(), "agents"] as const,
+  /** One agent's conversation, every page loaded (under `chats`). */
+  conversation: (agent: string) => [...queryKeys.chats(), "conversation", agent] as const,
   settings: () => [...queryKeys.all, "settings"] as const,
   autonomy: () => [...queryKeys.all, "autonomy"] as const,
   engineHealth: () => [...queryKeys.all, "engine", "health"] as const,

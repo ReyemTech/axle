@@ -35,6 +35,7 @@ pub mod knowledge;
 pub(crate) mod labels;
 pub mod leader;
 pub mod lifecycle;
+pub mod markdown;
 pub mod mcp_proxy;
 pub mod messages;
 pub mod needs;

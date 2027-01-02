@@ -26,7 +26,7 @@ export const test = base.extend<{ violations: () => Promise<string[]> }>({
 export { expect };
 
 /** The React pages under test: each must load without a script error. */
-export const PAGES = ["/ui/usage", "/ui/dev/gallery"];
+export const PAGES = ["/ui/usage", "/ui/chat", "/ui/dev/gallery"];
 
 export async function open(page: Page, path: string) {
   const errors: string[] = [];

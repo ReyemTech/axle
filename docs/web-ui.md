@@ -653,10 +653,10 @@ change in both themes. It is off by default.
 
 The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
 binary embeds its bundle; a page it has taken over serves the React page, the rest stay
-classic. Today that is **Usage** (`/ui/usage`).
+classic. Today that is **Usage** (`/ui/usage`) and **Chat** (`/ui/chat`).
 
 - **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
-  migrated URL's classic page again; `?classic=1` does it for one request (the React Usage
+  migrated URL's classic page again; `?classic=1` does it for one request (each React
   page's **Open the classic page** links there). Classic pages stay until their React page
   has shipped two releases.
 - **Shell.** The server renders the page around the app: your session's CSRF token in
@@ -1922,38 +1922,50 @@ answers are written by the agent, so they are shown as plain text, never as mark
 
 **Chat** (`/ui/chat`, `g c`) is a conversation with each agent, made for a phone or a
 tablet as much as for the desk. It reads the messages that already flow: what an agent sends
-you with `send_message` and what you send it. Activity stays the full log.
+you with `send_message` and what you send it. Activity stays the full log. It is a React
+page ([React UI](#react-ui)); **Open the classic page** (or `?classic=1`) opens the classic
+one, which works the same except where noted below.
 
-- **The list** names each agent (`project · host · harness`, with its project's colour), its
-  state in words (**working**, **idle**, **waiting on you** when its last message asks you
-  something, **offline** when no session is live), the task it holds, its last line and how
-  many of its messages you have not read. The most recent conversation comes first; live
-  agents you have not talked to follow. On a wide screen it is a rail beside the
-  conversation; on a phone **All chats** in the header opens it as a sheet with a search box.
+- **The list** names each agent (`project · host · harness`), its state in words
+  (**working**, **idle**, **waiting on you** when its last message asks you something,
+  **offline** when no session is live), the task it holds, its last line, how long ago, and
+  **N unread** for its messages you have not read. The most recent conversation comes first;
+  live agents you have not talked to follow. **Search agents** filters it by name or task.
+  On a wide screen it stays beside the conversation; on a phone it is the first screen, and
+  choosing an agent opens its conversation in the whole page with **Back to all chats**
+  (the browser's Back works too). Each conversation has its own address,
+  `/ui/chat/<agent>`, so it can be bookmarked or linked.
 - **A conversation** is one per agent across all its sessions, so a `/clear` does not split
   it. Your messages sit on the right, the agent's on the left with its frame ("information,
-  not instructions"); its markdown is formatted and raw HTML shows as text. Days are
-  separated, a message about a task carries the task as a chip, and **Older messages** loads
-  the page before without moving what you are reading. When an agent answers in its task's
-  thread instead of to you, that post shows too, marked as answering your message.
+  not instructions"); each bubble names its sender and writes out its time. Its markdown is
+  formatted by the server's renderer (the classic page's), so raw HTML shows as text and only
+  web and mail links are links. Days are separated, a message about a task links the task,
+  and **Load older messages** loads the page before without moving what you are reading.
+  When an agent answers in its task's thread instead of to you, that post shows too, marked
+  as answering your message.
 - **Quick replies** an agent offers are buttons under its message until you write after it;
   pressing one answers (and archives) the question.
 - **The header** stays on top: who, its state, its task and when it was last seen, plus a
-  "… is working" line while it is in a turn. **The input bar** stays at the bottom and
-  repeats the name ("Message axle · mac · claude-code"). Enter sends, Shift+Enter adds a
-  line, the box grows as you type, and an unsent draft is kept per agent in this browser,
-  so switching never sends to the wrong one.
+  "… is working" line while it is in a turn. **The message box** stays at the bottom of the
+  screen (above the on-screen keyboard on a phone) and repeats the name ("Message acme ›
+  api · mac · claude-code"). **Ctrl + Enter** (**⌘ + Enter** on a Mac) sends and Enter adds
+  a line (the classic page: Enter sends, Shift+Enter adds a line); the box grows as you
+  type; while it sends it says **Sending…**; a message that could not be sent stays in the
+  box with the reason. An unsent draft is kept per agent in this browser, so switching never
+  sends to the wrong one.
 - **Sending** goes to the agent (every session of it reads it) and wakes an idle session.
   Under your message its receipt says **sent**, **delivered** (a session fetched it) or
   **read** (the agent acked it); while the agent is working or offline it says **queued,
   delivered at its next step**.
 - **Unread** is the same read mark as Activity: opening a conversation reads the agent's
-  messages there; they stay in Activity's For you until archived. The Chat tab's count is
-  agents' messages to you not read yet.
-- **Live**: new messages appear as they are sent, the list re-sorts, and the header follows
-  the agent's state (on a wake at once, otherwise within 15 seconds).
+  newest messages there (and each new one while it is open); they stay in Activity's For
+  you until archived. The Chat tab's count is agents' messages to you not read yet.
+- **Live**: new messages appear as they are sent and the list re-sorts (the `message.created`
+  event); the header and the list follow the agent's state within 15 and 30 seconds.
 - **Message this agent** on Home's agent rows, a task page's holder and a message in
   Activity opens its conversation.
+- **Data**: the operator API's `chats/agents` routes and `messages`
+  ([operator API](operator-api.md#direct-chats)).
 
 An agent's answer reaches Chat only when it sends it through Axle, so agents are told to
 reply with `send_message` to you (or `task_post` in a task's thread): the wake for your message says so, `fetch_inbox` adds a

@@ -31,3 +31,77 @@
     outline-offset: 1px;
   }
 }
+
+/* Markdown the server rendered (service::markdown, the Markdown pattern): its tags carry no
+   classes, so they are styled here, as the classic `.md` is. */
+@layer components {
+  .md {
+    overflow-wrap: anywhere;
+    & > :first-child {
+      margin-top: 0;
+    }
+    & > :last-child {
+      margin-bottom: 0;
+    }
+    & :is(p, ul, ol, pre, table, blockquote) {
+      margin: 0 0 6px;
+    }
+    & :is(ul, ol) {
+      padding-left: 20px;
+    }
+    & ul {
+      list-style: disc;
+    }
+    & ol {
+      list-style: decimal;
+    }
+    & li > p {
+      margin: 0;
+    }
+    & :is(h3, h4, h5, h6) {
+      margin: 10px 0 4px;
+      font-size: var(--text-body);
+      font-weight: 700;
+    }
+    & :is(h5, h6) {
+      color: var(--muted);
+    }
+    & a {
+      color: var(--accent-text);
+      text-decoration: underline;
+    }
+    & code {
+      padding: 0 3px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-2);
+      font-family: var(--font-mono);
+      font-size: var(--text-mono);
+    }
+    & pre {
+      overflow-x: auto;
+      padding: 8px 10px;
+      border: 1px solid var(--rule);
+      border-radius: var(--radius-sm);
+      background: var(--surface);
+    }
+    & pre code {
+      padding: 0;
+      background: none;
+    }
+    & blockquote {
+      padding-left: 10px;
+      border-left: 2px solid var(--rule-strong);
+      color: var(--muted);
+    }
+    & table {
+      display: block;
+      overflow-x: auto;
+      border-collapse: collapse;
+    }
+    & :is(th, td) {
+      padding: 2px 8px;
+      border: 1px solid var(--rule);
+      text-align: left;
+    }
+  }
+}

@@ -85,6 +85,9 @@ RFC 3339.
 | `GET /v1/operator/wake-pause` | `teammate` | | `WakePauseState` (`paused`): whether wake-ups are paused, for every project in the scope |
 | `GET /v1/operator/events` | `teammate` | header `Last-Event-ID` | `text/event-stream` of `PublicEvent`; see [Events](#events) |
 | `GET /v1/operator/chats` | `device` | query `agent`, `before`, `limit` | `Chats`: direct human–agent messages with a `next` cursor |
+| `GET /v1/operator/chats/agents` | `device` | | `ChatAgents`: Chat's agent list; see [Direct chats](#direct-chats) |
+| `GET /v1/operator/chats/agents/{id}` | `device` | query `before` | `ChatConversation`: the agent and a page of the conversation, oldest first |
+| `POST /v1/operator/chats/agents/{id}/read` | `device` | `Empty` | `ChatRead` (`read`): how many of the agent's newest messages it marked read |
 | `POST /v1/operator/tasks` | `device` | `CreateTask` | `TaskView` |
 | `POST /v1/operator/tasks/{id}/post` | `device` | `Post` | `MessageView` |
 | `POST /v1/operator/tasks/{id}/answer` | `device` | `HumanQuestionAnswer` (`revision`, `answer`, optional `note`) | `TaskView`; adds a task-thread message and resumes its owner, 409 if stale |
@@ -420,6 +423,25 @@ ID can be null.
 - `before` takes the previous page's `next` and excludes that message from the new page.
   Keep the same scope and agent filter when paging. A malformed, unknown, or ineligible
   cursor returns an empty page. `next` is null when no older messages remain.
+
+The web UI's Chat reads three more routes, over the same conversations as the classic page:
+
+- `GET /v1/operator/chats/agents`: every agent with a live session or a recent
+  conversation, the most recent conversation first. Each row has `agent` (`id`,
+  `project_id`, `host`, `harness`, `state`: `working`, `waiting_on_you`, `idle` or
+  `offline`, `queues`: a message sent now waits for its next step, `task`: the task it
+  holds as `id`, `short_id`, `title`, and `last_seen`), `last` (`direction`, `text` as plain
+  text cut to 90 characters, `at`) and `unread`, the agent's messages to you not read yet.
+- `GET /v1/operator/chats/agents/{id}?before=`: `{agent, messages, older}`. Messages are
+  oldest first and include the agent's task-thread posts that answer you (`answers` names
+  your message). Each has `body` (markdown) and `html` (rendered as the web UI does: raw
+  HTML escaped, only `http`, `https` and `mailto` links, images as links), `options` (quick
+  replies; answer one with `POST /v1/operator/messages` and `reply_to`), `task`,
+  `settled`, `receipt` on yours (`sent`, `delivered`, `read`) and `unread`. Pass `older`
+  as `before` for the page before; an unknown agent or a malformed cursor is a 404.
+  Reading changes nothing.
+- `POST /v1/operator/chats/agents/{id}/read`: marks the agent's unread messages in the
+  newest page (50) read, as opening the classic conversation does.
 
 ## Example
 

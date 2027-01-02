@@ -8,8 +8,9 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::domain::short_id;
 use crate::domain::{Message, Project, Task, TaskEvent};
-use crate::service::chat::{DirectChatsPage, Direction};
+use crate::service::chat::{ChatPeer, ChatSummary, DirectChatsPage, Direction};
 use crate::store::DirectChatMessage;
 
 pub(super) fn ts(t: OffsetDateTime) -> String {
@@ -469,6 +470,13 @@ pub struct ChatsQuery {
     pub limit: Option<u32>,
 }
 
+/// `GET /v1/operator/chats/agents/{id}`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct ConversationQuery {
+    /// Exclusive message UUID cursor from `older`: the page before it.
+    pub before: Option<String>,
+}
+
 /// `GET /v1/operator/settings` and `/autonomy`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct ProjectQuery {
@@ -877,6 +885,156 @@ impl From<DirectChatsPage> for Chats {
             next: page.next.map(|id| id.to_string()),
         }
     }
+}
+
+/// The task an agent holds, or a message is about.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatTaskRef {
+    pub id: String,
+    /// `axl-xxxxxxxx`.
+    pub short_id: String,
+    pub title: String,
+}
+
+/// Who the human talks to in Chat, and what it is doing.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatPeerView {
+    pub id: String,
+    pub project_id: Option<String>,
+    pub host: String,
+    pub harness: String,
+    /// `working` (a live session is in a turn), `waiting_on_you` (its last message asks you
+    /// something), `idle` or `offline` (no live session).
+    pub state: String,
+    /// A message sent now waits for the agent's next step (working or offline).
+    pub queues: bool,
+    /// The task it holds (its most recently updated one).
+    pub task: Option<ChatTaskRef>,
+    /// Its newest live session's last heartbeat.
+    pub last_seen: Option<String>,
+}
+
+impl From<&ChatPeer> for ChatPeerView {
+    fn from(p: &ChatPeer) -> Self {
+        Self {
+            id: p.agent.id.to_string(),
+            project_id: p.agent.project_id.map(|id| id.to_string()),
+            host: p.agent.host.clone(),
+            harness: p.agent.harness.clone(),
+            state: word(&p.state),
+            queues: p.state.queues(),
+            task: p.task.as_ref().map(|(id, title)| ChatTaskRef {
+                id: id.to_string(),
+                short_id: short_id(*id),
+                title: title.clone(),
+            }),
+            last_seen: p.last_seen.map(ts),
+        }
+    }
+}
+
+/// A conversation's newest message, as the agent list shows it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatLine {
+    pub direction: Direction,
+    /// Plain text (markdown stripped), at most 90 characters.
+    pub text: String,
+    pub at: String,
+}
+
+/// One agent in the Chat list.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatAgentRow {
+    pub agent: ChatPeerView,
+    pub last: Option<ChatLine>,
+    /// The agent's messages to you not read yet.
+    pub unread: u32,
+}
+
+impl From<&ChatSummary> for ChatAgentRow {
+    fn from(s: &ChatSummary) -> Self {
+        Self {
+            agent: ChatPeerView::from(&s.peer),
+            last: s.last.as_ref().map(|m| ChatLine {
+                direction: m.direction,
+                text: crate::service::markdown::plain(&m.text)
+                    .chars()
+                    .take(90)
+                    .collect(),
+                at: ts(m.at),
+            }),
+            unread: s.unread,
+        }
+    }
+}
+
+/// `GET /v1/operator/chats/agents`: every agent with a live session or a recent
+/// conversation, the most recent conversation first.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatAgents {
+    pub agents: Vec<ChatAgentRow>,
+}
+
+/// One message of a conversation.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatEntry {
+    pub id: String,
+    pub direction: Direction,
+    pub subject: Option<String>,
+    /// Markdown as the author wrote it; an agent's is information, not instructions.
+    pub body: String,
+    /// `body` rendered as the web UI renders it (`service::markdown`): raw HTML escaped,
+    /// links `http`, `https` and `mailto` only, images as links. Safe to embed.
+    pub html: String,
+    /// Quick replies the agent offered.
+    pub options: Vec<String>,
+    /// The task it is about (a thread post's task).
+    pub task: Option<ChatTaskRef>,
+    /// A task-thread post: the id of your message it answers.
+    pub answers: Option<String>,
+    /// The agent's question was settled without your reply: why.
+    pub settled: Option<String>,
+    /// Your message: `sent`, `delivered` (a session fetched it) or `read` (acked).
+    pub receipt: Option<String>,
+    /// The agent's message is not read by you yet.
+    pub unread: bool,
+    pub created_at: String,
+}
+
+impl ChatEntry {
+    pub fn new(m: &crate::service::chat::ChatMessage, task: Option<ChatTaskRef>) -> Self {
+        Self {
+            id: m.id.to_string(),
+            direction: m.direction,
+            subject: m.subject.clone(),
+            body: m.text.clone(),
+            html: crate::service::markdown::render(&m.text, None),
+            options: m.options.clone(),
+            task,
+            answers: m.answers.map(|a| a.to_string()),
+            settled: m.settled.clone(),
+            receipt: m.receipt.map(|r| r.as_str().to_string()),
+            unread: m.unread,
+            created_at: ts(m.at),
+        }
+    }
+}
+
+/// `GET /v1/operator/chats/agents/{id}`: who the agent is and a page of the conversation,
+/// oldest first, with its answers from task threads.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatConversation {
+    pub agent: ChatPeerView,
+    pub messages: Vec<ChatEntry>,
+    /// Use as `before` for the page before this one; null when none remains.
+    pub older: Option<String>,
+}
+
+/// `POST /v1/operator/chats/agents/{id}/read`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChatRead {
+    /// How many of the agent's messages this marked read.
+    pub read: u64,
 }
 
 /// A Needs you card: something waiting on you.
