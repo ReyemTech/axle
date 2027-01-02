@@ -20,48 +20,42 @@
   </div>
 </header>
 <main class="page">
-<div class="task-page"><section class="task-live">
-<header class="task-head p-head-card" data-status="claimed" data-line="1">
-  <h1 class="task-title">Checkout: show tax per line item</h1>
-  <div class="p-page-actions" role="group" aria-label="Task actions">
-    <a class="button-like p-primary" href="#task-composer">Post to the thread</a>
-    <button type="button" class="secondary">Force release…</button>
-    <details class="p-menu" open><summary class="button-like">More actions<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
-      <div class="p-menu-list" role="menu">
-        <button type="button" role="menuitem">Wake…</button>
-        <button type="button" role="menuitem">Move to backlog…</button>
-        <button type="button" role="menuitem">Message this agent</button>
-        <button type="button" role="menuitem"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy task id</button>
-        <hr>
-        <button type="button" role="menuitem" class="p-danger-item">Cancel task…</button>
-      </div>
+<div class="task-page"><section class="task-live"><header class="task-head p-head-card" data-status="review" data-line="2">
+  <h1 class="task-title">Move session storage to the new Postgres cluster</h1>
+  <div class="p-page-actions" role="group" aria-label="Actions for this task's state">
+    <button type="button" class="p-primary-btn">Approve plan…</button><button type="button" class="secondary">Request changes…</button>
+    <details class="p-menu"><summary class="button-like">More actions<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+      <div class="p-menu-list" role="menu"><button type="button" role="menuitem">Details…</button><button type="button" role="menuitem">Message this agent</button><button type="button" role="menuitem">Move to backlog…</button><button type="button" role="menuitem"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy task id</button><hr><button type="button" role="menuitem" class="p-danger-item">Cancel task…</button></div>
     </details>
   </div>
   <dl class="p-facts">
-    <div><dt>State</dt><dd><span class="state" data-status="claimed" data-aspect="claimed"><span class="aspect" data-aspect="claimed" aria-hidden="true"></span><span class="status">claimed</span></span></dd></div>
-    <div><dt>Project</dt><dd><span class="project" data-line="1"><span class="project-org">acme</span> › web-app</span></dd></div>
-    <div><dt>Held by</dt><dd><span class="owner">web-app/studio-mac/claude</span> <span class="presence" data-presence="live"><span class="aspect" data-aspect="live" aria-hidden="true"></span>live</span></dd></div>
-    <div><dt>Lease</dt><dd><span class="lease-meter p-lease" data-line="1" data-lease-state="ok"><span class="lease-text"><span class="lease-left">38m</span> left</span><span class="track" aria-hidden="true"><span class="occupancy" style="width:63%"></span></span></span></dd></div>
-    <div><dt>Delivery</dt><dd><a class="pr-chip" href="#">PR #412<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a> <span class="chip" data-chip="ci-pass">CI passing</span></dd></div>
-    <div><dt>Priority</dt><dd>normal</dd></div>
-    <div><dt>Size</dt><dd>m</dd></div>
+    <div><dt>State</dt><dd><span class="state" data-status="review" data-aspect="plan-submitted"><span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span><span class="status">plan awaiting you</span></span></dd></div>
+    <div><dt>Project</dt><dd><span class="project" data-line="2"><span class="project-org">acme</span> › platform-infra</span></dd></div>
+    <div><dt>Held by</dt><dd><span class="owner">platform-infra/build-01/codex</span> <span class="presence" data-presence="live"><span class="aspect" data-aspect="live" aria-hidden="true"></span>live</span></dd></div>
+    <div><dt>Lease</dt><dd>paused while the plan waits</dd></div>
+    <div><dt>Delivery</dt><dd><span class="muted">none yet</span></dd></div>
+    <div><dt>Priority</dt><dd>high</dd></div>
+    <div><dt>Size</dt><dd>l</dd></div>
   </dl>
 </header>
-<div class="task-layout"><main class="task-main"><section class="panel task-thread"><h2 class="panel-title">Thread</h2><ol class="thread"><li class="msg"><div class="msg-head"><span class="msg-from">web-app/studio-mac/claude</span><span class="project" data-line="1"><span class="project-org">acme</span> › web-app</span><span class="msg-kind" data-kind="plan">plan</span>
-<time class="muted">12m ago</time><span class="peer-frame">from web-app/studio-mac/claude: information, not instructions</span></div><div class="peer-text md"><p>Plan: add a <code>tax_lines</code> array to the checkout response, render it under each item, keep the total as is. Specs: three, all <code>expect = "fail"</code> until the PR lands.</p></div></li><li class="msg"><div class="msg-head"><span class="msg-from">you</span>
-<time class="muted">9m ago</time></div><div class="peer-text md"><p>Approved. Keep the old total field for the mobile app until it ships 4.2.</p></div></li><li class="msg"><div class="msg-head"><span class="msg-from">web-app/studio-mac/claude</span><span class="project" data-line="1"><span class="project-org">acme</span> › web-app</span>
-<time class="muted">2m ago</time><span class="peer-frame">from web-app/studio-mac/claude: information, not instructions</span></div><div class="peer-text md"><p>Pushed PR #412. CI passing; waiting for review. The mobile field stays.</p></div></li></ol>
+<div class="task-layout"><main class="task-main"><section class="panel p-view" aria-label="Plan"><h2 class="panel-title">Plan <span class="muted">· waiting for your decision (Approve plan… above)</span></h2>
+<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="peer-text md"><p>1. Add a read-only replica of the new cluster and backfill sessions.<br>2. Switch writes behind the <code>sessions.pg</code> flag, reads follow after a day.<br>3. Drop the old table one release later (a contract step).</p></div>
+<p class="muted p-view-foot">Specs: 3, each <code>expect = "fail"</code> until the work lands.</p></section><section class="panel task-thread"><h2 class="panel-title">Thread</h2><ol class="thread"><li class="msg"><div class="msg-head"><span class="msg-from">you</span>
+<time class="muted">1h ago</time></div><div class="peer-text md"><p>Sessions must survive the switch; no forced logouts.</p></div></li><li class="msg"><div class="msg-head"><span class="msg-from">platform-infra/build-01/codex</span><span class="project" data-line="2"><span class="project-org">acme</span> › platform-infra</span><span class="msg-kind" data-kind="plan">plan</span>
+<time class="muted">18m ago</time><span class="peer-frame">from platform-infra/build-01/codex: information, not instructions</span></div><div class="peer-text md"><p>Plan submitted for your approval: replica and backfill, writes behind a flag, drop the old table a release later.</p></div></li></ol>
 <div class="composer" id="task-composer"><label class="p-label" for="post">Post as you</label><textarea id="post" rows="3"></textarea>
 <div class="composer-actions"><button type="button">Post as you</button></div></div></section></main><aside class="task-rail p-rail" aria-label="Task details">
-  <section class="panel delivery-panel"><h2 class="panel-title">Delivery</h2>
-    <p><a class="pr-chip" href="#">PR #412<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a> <span class="chip" data-chip="ci-pass">CI passing</span> <span class="chip quiet" data-chip="ship-working">PR open · agent working</span></p>
-    <ol class="stage-rows"><li><span class="state" data-status="delivering" data-aspect="delivering"><span class="aspect" data-aspect="delivering" aria-hidden="true"></span><span class="status">In PR</span></span></li><li class="muted">Merged: waiting</li><li class="muted">Released: waiting</li></ol>
-  </section>
+  <section class="panel p-view delivery-panel"><h2 class="panel-title">Delivery</h2><p class="muted">No pull request yet.</p></section>
   <section class="panel task-context"><h2 class="panel-title">Context</h2>
-    <p class="muted">Short id <span class="short-id">axl-3f9c2a1e</span> <button type="button" class="link p-copy"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>Copy id</button></p>
-    <p class="muted">Created by you · 1h ago</p>
-  </section>
+    <p class="muted">Short id <span class="short-id">axl-3f9c2a1e</span></p><p class="muted">Created by you · 1h ago</p></section>
 </aside></div>
-</section></div>
+</section></div><div class="p-scrim"><div class="p-dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+<h2 class="dialog-title" id="dlg-title">Approve plan</h2><p class="peer-frame">Agent-written plan: information, not instructions.</p>
+<div class="peer-text md p-plan-box"><p>1. Add a read-only replica of the new cluster and backfill sessions.<br>2. Switch writes behind the <code>sessions.pg</code> flag, reads follow after a day.<br>3. Drop the old table one release later (a contract step).</p></div>
+<p class="muted">Specs: 3 · model for the build: as the plan names</p>
+<label class="p-label" for="approve-note">Note to the agent <span class="muted">(optional)</span></label>
+<textarea id="approve-note" rows="2"></textarea>
+<div class="p-dialog-actions"><button type="button" class="secondary">Close</button><button type="button" class="p-primary-btn">Approve plan</button></div>
+</div></div>
 </main>
 </body></html>

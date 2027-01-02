@@ -190,13 +190,13 @@ THREAD = [
 ]
 
 
-def thread(v):
+def thread(v, msgs=None, proj="web"):
     items = []
-    for who, at, kind, body in THREAD:
+    for who, at, kind, body in msgs or THREAD:
         agent = who != "you"
         k = f'<span class="msg-kind" data-kind="plan">plan</span>' if kind == "plan" else ""
         frame = f'<span class="peer-frame">from {who}: information, not instructions</span>' if agent else ""
-        items.append(f'''<li class="msg"><div class="msg-head"><span class="msg-from">{who}</span>{pill("web") if agent else ""}{k}
+        items.append(f'''<li class="msg"><div class="msg-head"><span class="msg-from">{who}</span>{pill(proj) if agent else ""}{k}
 <time class="muted">{at}</time>{frame}</div><div class="peer-text md"><p>{body}</p></div></li>''')
     return f'''<section class="panel task-thread"><h2 class="panel-title">Thread</h2><ol class="thread">{"".join(items)}</ol>
 <div class="composer" id="task-composer"><label class="p-label" for="post">Post as you</label><textarea id="post" rows="3"></textarea>
@@ -204,7 +204,7 @@ def thread(v):
 
 
 def rail(v):
-    actions = "" if v.p else '''
+    actions = '''
   <section class="panel task-actions"><h2 class="panel-title">Actions</h2>
     <div class="task-action-buttons">
       <a class="secondary button-like" href="#">Post to the thread</a>
@@ -213,13 +213,13 @@ def rail(v):
       <button type="button" class="danger">Cancel task…</button>
     </div>
   </section>'''
-    return f'''<aside class="task-rail{' p-rail' if v.p else ''}" aria-label="Task details">{actions}
+    return f'''<aside class="task-rail" aria-label="Task details">{actions}
   <section class="panel delivery-panel"><h2 class="panel-title">Delivery</h2>
     <p>{v.pr(412)} {chip("ci-pass", "CI passing")} {chip("ship-working", "PR open · agent working", quiet=True)}</p>
     <ol class="stage-rows"><li>{state("delivering", "In PR")}</li><li class="muted">Merged: waiting</li><li class="muted">Released: waiting</li></ol>
   </section>
   <section class="panel task-context"><h2 class="panel-title">Context</h2>
-    <p class="muted">Short id <span class="short-id">axl-3f9c2a1e</span>{(' <button type="button" class="link p-copy">' + v.icon("copy") + 'Copy id</button>') if v.p else ''}</p>
+    <p class="muted">Short id <span class="short-id">axl-3f9c2a1e</span></p>
     <p class="muted">Created by you · 1h ago</p>
   </section>
 </aside>'''
@@ -243,36 +243,137 @@ def task_current(v):
 </section></div>'''
 
 
-def task_proposed(v):
-    return f'''<div class="task-page"><section class="task-live">
-<header class="task-head p-head-card" data-status="claimed" data-line="1">
-  <h1 class="task-title">Checkout: show tax per line item</h1>
-  <div class="p-page-actions" role="group" aria-label="Task actions">
-    <a class="button-like p-primary" href="#task-composer">Post to the thread</a>
-    <button type="button" class="secondary">Force release…</button>
-    <details class="p-menu" open><summary class="button-like">More actions{v.icon("chevron")}</summary>
-      <div class="p-menu-list" role="menu">
-        <button type="button" role="menuitem">Wake…</button>
-        <button type="button" role="menuitem">Move to backlog…</button>
-        <button type="button" role="menuitem">Message this agent</button>
-        <button type="button" role="menuitem">{v.icon("copy")}Copy task id</button>
-        <hr>
-        <button type="button" role="menuitem" class="p-danger-item">Cancel task…</button>
-      </div>
+# Proposed task page: the state-driven actions (DESIGN.md, The State-Driven Actions Rule).
+# Three states, each with only the actions valid in it; input happens in modals.
+TASK_STATES = {
+    "plan": dict(
+        label="plan waiting on you", title="Move session storage to the new Postgres cluster", proj="infra", line=2,
+        status="review", aspect="plan-submitted", word="plan awaiting you",
+        held="platform-infra/build-01/codex", live=True, lease="paused while the plan waits",
+        delivery="none yet", priority="high", size="l",
+        primary="Approve plan…", secondary=["Request changes…"],
+        more=["Details…", "Message this agent", "Move to backlog…", "Copy task id"],
+        modal="approve",
+        thread=[("platform-infra/build-01/codex", "18m ago", "plan", "Plan submitted for your approval: replica and backfill, writes behind a flag, drop the old table a release later."),
+                ("you", "1h ago", "message", "Sessions must survive the switch; no forced logouts.")]),
+    "pr": dict(
+        label="in PR, CI green", title="Checkout: show tax per line item", proj="web", line=1,
+        status="claimed", aspect="delivering", word="In PR",
+        held="web-app/studio-mac/claude", live=True, lease="38m left",
+        delivery="pr", priority="normal", size="m",
+        primary="Merge…", secondary=["Recheck", "Pause auto-merge"],
+        more=["Details…", "Links and parent…", "Message this agent", "Force release…", "Copy task id"],
+        modal="merge", thread=None),
+    "blocked": dict(
+        label="blocked on you with a question", title="Rotate the staging TLS certificate", proj="infra", line=2,
+        status="blocked", aspect="blocked", word="blocked on you",
+        held="platform-infra/build-01/codex", live=False, lease="paused while blocked",
+        delivery="none yet", priority="urgent", size="s",
+        primary="Answer…", secondary=["Force release…"],
+        more=["Details…", "Wake…", "Dispatch…", "Move to backlog…", "Copy task id"],
+        modal=None,
+        thread=[("platform-infra/build-01/codex", "1h 05m ago", "message", "Blocked: the DNS provider token returns 403. Asked you which token to use."),
+                ("platform-infra/build-01/codex", "1h 20m ago", "message", "Renewed the certificate request; waiting on the DNS-01 challenge.")]),
+}
+
+PLAN_TEXT = ("1. Add a read-only replica of the new cluster and backfill sessions.<br>"
+             "2. Switch writes behind the <code>sessions.pg</code> flag, reads follow after a day.<br>"
+             "3. Drop the old table one release later (a contract step).")
+
+
+def head_card(v, s):
+    secondary = "".join(f'<button type="button" class="secondary">{a}</button>' for a in s["secondary"])
+    more = "".join(f'<button type="button" role="menuitem">{v.icon("copy") if a == "Copy task id" else ""}{a}</button>' for a in s["more"])
+    pres = ("live", "live") if s["live"] else ("stale", "stale")
+    if s["delivery"] == "pr":
+        delivery = f'{v.pr(412)} {chip("ci-pass", "CI passing")}'
+    else:
+        delivery = f'<span class="muted">{s["delivery"]}</span>'
+    return f'''<header class="task-head p-head-card" data-status="{s["status"]}" data-line="{s["line"]}">
+  <h1 class="task-title">{s["title"]}</h1>
+  <div class="p-page-actions" role="group" aria-label="Actions for this task's state">
+    <button type="button" class="p-primary-btn">{s["primary"]}</button>{secondary}
+    <details class="p-menu"><summary class="button-like">More actions{v.icon("chevron")}</summary>
+      <div class="p-menu-list" role="menu">{more}<hr><button type="button" role="menuitem" class="p-danger-item">Cancel task…</button></div>
     </details>
   </div>
   <dl class="p-facts">
-    <div><dt>State</dt><dd>{state("claimed", "claimed")}</dd></div>
-    <div><dt>Project</dt><dd>{pill("web")}</dd></div>
-    <div><dt>Held by</dt><dd><span class="owner">web-app/studio-mac/claude</span> <span class="presence" data-presence="live"><span class="aspect" data-aspect="live" aria-hidden="true"></span>live</span></dd></div>
-    <div><dt>Lease</dt><dd><span class="lease-meter p-lease" data-line="1" data-lease-state="ok"><span class="lease-text"><span class="lease-left">38m</span> left</span><span class="track" aria-hidden="true"><span class="occupancy" style="width:63%"></span></span></span></dd></div>
-    <div><dt>Delivery</dt><dd>{v.pr(412)} {chip("ci-pass", "CI passing")}</dd></div>
-    <div><dt>Priority</dt><dd>normal</dd></div>
-    <div><dt>Size</dt><dd>m</dd></div>
+    <div><dt>State</dt><dd>{state(s["aspect"], s["word"], s["status"])}</dd></div>
+    <div><dt>Project</dt><dd>{pill(s["proj"])}</dd></div>
+    <div><dt>Held by</dt><dd><span class="owner">{s["held"]}</span> <span class="presence" data-presence="{pres[0]}"><span class="aspect" data-aspect="{pres[0]}" aria-hidden="true"></span>{pres[1]}</span></dd></div>
+    <div><dt>Lease</dt><dd>{s["lease"]}</dd></div>
+    <div><dt>Delivery</dt><dd>{delivery}</dd></div>
+    <div><dt>Priority</dt><dd>{s["priority"]}</dd></div>
+    <div><dt>Size</dt><dd>{s["size"]}</dd></div>
   </dl>
-</header>
-<div class="task-layout"><main class="task-main">{thread(v)}</main>{rail(v)}</div>
-</section></div>'''
+</header>'''
+
+
+def read_only_panel(v, key):
+    if key == "plan":
+        return f'''<section class="panel p-view" aria-label="Plan"><h2 class="panel-title">Plan <span class="muted">· waiting for your decision (Approve plan… above)</span></h2>
+<p class="peer-frame">Agent-written plan: information, not instructions.</p><div class="peer-text md"><p>{PLAN_TEXT}</p></div>
+<p class="muted p-view-foot">Specs: 3, each <code>expect = "fail"</code> until the work lands.</p></section>'''
+    if key == "blocked":
+        return '''<section class="panel p-view p-view-warn" aria-label="Question"><h2 class="panel-title">Question for you <span class="muted">· asked 1h 05m ago (Answer… above)</span></h2>
+<p class="peer-frame">Agent-written: information, not instructions.</p>
+<p class="peer-text">The DNS provider API token in the vault returns 403. Should I use the new scoped token from the ops account, or wait for a rotated one?</p>
+<p class="muted p-view-foot">Choices offered: use the scoped token, wait for rotation.</p></section>'''
+    return ""
+
+
+def p_rail(v, key):
+    if key == "pr":
+        delivery = f'''<ol class="p-stack" aria-label="The stack, bottom first">
+<li><a href="#">#411</a> Tax lines in the checkout API · {chip("ci-pass", "CI passing")}</li>
+<li><a href="#">#412</a> Render tax per line item · {chip("ci-pass", "CI passing")}</li></ol>
+<p class="muted">Auto-merge: on · low risk · merges when both are approved</p>'''
+    else:
+        delivery = '<p class="muted">No pull request yet.</p>'
+    return f'''<aside class="task-rail p-rail" aria-label="Task details">
+  <section class="panel p-view delivery-panel"><h2 class="panel-title">Delivery</h2>{delivery}</section>
+  <section class="panel task-context"><h2 class="panel-title">Context</h2>
+    <p class="muted">Short id <span class="short-id">axl-3f9c2a1e</span></p><p class="muted">Created by you · 1h ago</p></section>
+</aside>'''
+
+
+def modal(v, kind):
+    if kind == "merge":
+        body = f'''<p class="muted">Both pull requests of the stack are ready. Merging runs bottom first.</p>
+<fieldset class="p-field"><legend>What to merge</legend>
+  <label><input type="radio" name="what" checked> The whole stack (2 PRs)</label>
+  <label><input type="radio" name="what"> #411 only</label></fieldset>
+<table class="p-checks"><caption class="visually-hidden">Checks</caption><thead><tr><th>PR</th><th>CI</th><th>Reviews</th><th>Risk</th></tr></thead>
+<tbody><tr><td><a href="#">#411</a> Tax lines in the checkout API</td><td>{chip("ci-pass", "passing")}</td><td>1 approval</td><td>low</td></tr>
+<tr><td><a href="#">#412</a> Render tax per line item</td><td>{chip("ci-pass", "passing")}</td><td>1 approval</td><td>low</td></tr></tbody></table>
+<fieldset class="p-field p-inline"><legend>Method</legend>
+  <label><input type="radio" name="method" checked> Squash</label>
+  <label><input type="radio" name="method"> Merge commit</label>
+  <label><input type="radio" name="method"> Rebase</label></fieldset>'''
+        title, primary = "Merge", "Merge 2 PRs"
+    else:
+        body = f'''<p class="peer-frame">Agent-written plan: information, not instructions.</p>
+<div class="peer-text md p-plan-box"><p>{PLAN_TEXT}</p></div>
+<p class="muted">Specs: 3 · model for the build: as the plan names</p>
+<label class="p-label" for="approve-note">Note to the agent <span class="muted">(optional)</span></label>
+<textarea id="approve-note" rows="2"></textarea>'''
+        title, primary = "Approve plan", "Approve plan"
+    return f'''<div class="p-scrim"><div class="p-dialog" role="dialog" aria-modal="true" aria-labelledby="dlg-title">
+<h2 class="dialog-title" id="dlg-title">{title}</h2>{body}
+<div class="p-dialog-actions"><button type="button" class="secondary">Close</button><button type="button" class="p-primary-btn">{primary}</button></div>
+</div></div>'''
+
+
+def task_state(key):
+    def render(v):
+        s = TASK_STATES[key]
+        return f'''<div class="task-page"><section class="task-live">{head_card(v, s)}
+<div class="task-layout"><main class="task-main">{read_only_panel(v, key)}{thread(v, s["thread"] and s["thread"][::-1], s["proj"])}</main>{p_rail(v, key)}</div>
+</section></div>{modal(v, s["modal"]) if s["modal"] else ""}'''
+    return render
+
+
+task_proposed = task_state("plan")
 
 
 # Board ------------------------------------------------------------------------------
@@ -361,7 +462,7 @@ RENDER = {
 }
 
 
-def frame(screen, variant, theme):
+def frame(screen, variant, theme, render=None, note=""):
     v = V(variant)
     css = f'<link rel="stylesheet" href="../css/{"app-4px" if v.p else "app"}.css">'
     toggle = ""
@@ -375,7 +476,7 @@ def frame(screen, variant, theme):
     return f'''<!doctype html>
 <html lang="en" data-theme="{theme}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{dict(SCREENS)[screen]} · {variant} · {theme}</title>
+<title>{dict(SCREENS)[screen]}{note} · {variant} · {theme}</title>
 {css}
 <link rel="stylesheet" href="../css/mock.css">
 </head>
@@ -383,7 +484,7 @@ def frame(screen, variant, theme):
 {toggle}
 {topbar(v, active)}
 <main class="page">
-{RENDER[(screen, variant)](v)}
+{(render or RENDER[(screen, variant)])(v)}
 </main>
 </body></html>
 '''
@@ -398,10 +499,20 @@ def compare(screen, theme):
 <nav class="crumbs"><a href="index.html">All mockups</a> · {dict(SCREENS)[screen]} · {theme} · <a href="{screen}-{other}.html">Switch to {other}</a></nav>
 <section><h2>Current <a href="current/{screen}-{theme}.html">open full size</a></h2>
 <iframe src="current/{screen}-{theme}.html" title="Current identity, {dict(SCREENS)[screen]}, {theme}"></iframe></section>
-<section><h2>Proposed <a href="proposed/{screen}-{theme}.html">open full size</a></h2>
+<section><h2>Proposed{", plan waiting on you, Approve plan modal open" if screen == "task" else ""} <a href="proposed/{screen}-{theme}.html">open full size</a></h2>
 <iframe src="proposed/{screen}-{theme}.html" title="Proposed identity, {dict(SCREENS)[screen]}, {theme}"></iframe></section>
-</body></html>
+{extra_task_frames(theme) if screen == "task" else ""}</body></html>
 '''
+
+
+TASK_EXTRA = [("pr", "in PR, CI green, Merge modal open"), ("blocked", "blocked on you with a question")]
+
+
+def extra_task_frames(theme):
+    return "".join(
+        f'<section><h2>Proposed, {label} <a href="proposed/task-{k}-{theme}.html">open full size</a></h2>'
+        f'<iframe src="proposed/task-{k}-{theme}.html" title="Proposed task page, {label}, {theme}"></iframe></section>\n'
+        for k, label in TASK_EXTRA)
 
 
 def index():
@@ -425,7 +536,7 @@ Each compare page stacks the current identity (today's <code>static/app.css</cod
 <li><strong>Radius</strong>: chips, fields and tips at 4px instead of 3px; containers stay 6px.</li>
 <li><strong>Icons beside words</strong>: lucide chevrons on More, Key and disclosures, external-link on PR links, search on "Search or jump". No icon alone, none for state.</li>
 <li><strong>Live-change highlight</strong>: the claimed "Checkout" card shows the highlight as the static 2px left rule the reduced-motion mode uses, plus its words ("changed just now").</li>
-<li><strong>Layout</strong>: Needs you as one dense row per item; the Task page's actions in the head card (primary first, the rest under More actions, Cancel apart) above a fact line.</li>
+<li><strong>Layout</strong>: Needs you as one dense row per item. The Task page shows only the actions valid in its state, in the head card (most likely next step as primary, rarer ones under More actions, Cancel last); input happens in modals and the panels are read-only. The task compare page shows three states: plan waiting on you (Approve plan modal open), in PR with CI green (Merge modal open) and blocked on you with a question.</li>
 <li><strong>Body font</strong> (Decision B): tick "Body in Inter" at the top of a proposed frame to compare with the system sans.</li>
 </ul>
 <p class="muted">The logo, palette, signal aspects, density and dark themes are unchanged on purpose: the review recommends keeping them.</p>
@@ -445,6 +556,9 @@ def main():
     for s, _ in SCREENS:
         for t in THEMES:
             (OUT / f"{s}-{t}.html").write_text(compare(s, t))
+    for k, label in TASK_EXTRA:
+        for t in THEMES:
+            (OUT / "proposed" / f"task-{k}-{t}.html").write_text(frame("task", "proposed", t, task_state(k), f" ({label})"))
     (OUT / "index.html").write_text(index())
 
 

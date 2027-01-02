@@ -312,14 +312,20 @@ briefs, not identity rules, and each keeps or raises density:
   the end and a disclosure for the plan or reply, instead of a grid of tall cards. This fits
   about twice as many items per screen with no extra click, because the action stays on the
   row.
-- **Task:** the page's actions move into the head card, beside the title, as the owner
-  asked after the first round. **Post to the thread** is primary and **Force release…** is
-  secondary. A **More actions** menu holds Wake…, Move to backlog…, Message this agent and
-  Copy task id, then Cancel task… below a divider in danger text. At 820px and below the
-  actions wrap under the title. A labelled fact line (state, project, held by, lease,
-  delivery, priority, size) sits under both. The right column keeps Delivery and Context
-  only, so the thread gets the space the Actions panel used. `DESIGN.md` records this as The
-  Actions In The Head Rule.
+- **Task:** after two rounds of owner feedback, the task page's actions are **state-driven**.
+  The head card shows only the actions valid in the current state, usually two to four,
+  with the most likely next step as primary. Rarer ones go under **More actions**, with
+  Cancel last. Nothing else on the page is an action. The plan, question and delivery
+  panels are read-only, and the fact line's values are plain text. Every action that needs
+  input opens a modal whose title is its verb. The composer stays inline. The mockups show
+  three states:
+  - plan waiting on you: **Approve plan…** and Request changes…, with the Approve plan modal
+    open;
+  - in PR with CI green: **Merge…**, Recheck and Pause auto-merge, with the Merge modal open
+    on a 2-PR stack;
+  - blocked on you with a question: **Answer…** and Force release….
+
+  `DESIGN.md`'s The State-Driven Actions Rule has the full table of states and actions.
 - **Board:** unchanged columns and cards, plus the live-change highlight on one card and the
   overlay elevation on the open Key popover. These are the two places the identity changes
   show.
