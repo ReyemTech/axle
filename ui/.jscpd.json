@@ -1,0 +1,8 @@
+{
+  "threshold": 1,
+  "minTokens": 50,
+  "reporters": ["console"],
+  "ignore": ["**/src/api/schema.ts"],
+  "exitCode": 1,
+  "gitignore": true
+}

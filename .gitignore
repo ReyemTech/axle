@@ -10,3 +10,9 @@
 .impeccable/hook.cache.json
 .impeccable/questions/
 /out/
+
+# The React UI (ui/): its dependencies, its build and the preview token.
+ui/node_modules
+ui/dist
+ui/coverage
+ui/.env.local
