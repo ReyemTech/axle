@@ -338,6 +338,19 @@ pub fn check_body(body: &str) -> Result<(), MessageError> {
     Ok(())
 }
 
+/// The recipient a human picked: `kind` (`project`, `agent` or `task`) and its id.
+pub fn address(kind: &str, id: &str) -> Result<Address, crate::service::task_page::ActionError> {
+    let bad =
+        || crate::service::task_page::ActionError::Invalid("Pick who the message is for.".into());
+    let id: uuid::Uuid = id.trim().parse().map_err(|_| bad())?;
+    Ok(match kind.trim() {
+        "project" => Address::Project(id.into()),
+        "agent" => Address::Agent(id.into()),
+        "task" => Address::Task(id.into()),
+        _ => return Err(bad()),
+    })
+}
+
 /// How `send_inner` writes a message.
 #[derive(Debug, Clone, Copy)]
 enum Insert {
@@ -479,6 +492,26 @@ impl MessageService {
             .await?;
         self.archived(vec![id]).await;
         Ok(message)
+    }
+
+    /// Posts `note` (when not blank) into task `id`'s thread as the human: what "Complete
+    /// anyway" records before a delivering task is marked done.
+    pub async fn post_human_note(&self, id: TaskId, note: &str) -> Result<(), MessageError> {
+        if note.trim().is_empty() {
+            return Ok(());
+        }
+        self.send(
+            &Actor::Human,
+            NewMessage {
+                to: Address::Task(id),
+                subject: Some("Completed without a merged PR".into()),
+                body: note.to_string(),
+                importance: Importance::Normal,
+                reply_to: None,
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     /// The human sends a message. When it replies to a message addressed to the human, it

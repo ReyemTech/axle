@@ -973,17 +973,6 @@ pub fn plan_model_words(event: Option<&TaskEvent>, plan: &Message) -> String {
         .map_or("Model not reported".into(), |m| format!("Planned on {m}"))
 }
 
-/// The latest `plan` message in a task's thread.
-pub async fn latest_plan(state: &AppState, task: TaskId) -> StoreResult<Option<Message>> {
-    Ok(state
-        .store
-        .task_thread(task)
-        .await?
-        .into_iter()
-        .rev()
-        .find(|m| m.kind == MessageKind::Plan))
-}
-
 /// Where cards come from: one builder each. Checking one card (`card_by_key`) runs only
 /// the builder its kind comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

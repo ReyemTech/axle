@@ -10,10 +10,13 @@ use time::OffsetDateTime;
 
 use crate::clock::Clock;
 use crate::delivery::github::client::GithubClient;
-use crate::domain::{DependUntil, LinkKind, Task, TaskEvent, TaskEventKind, TaskId, TaskPr};
+use crate::domain::{
+    DependUntil, LinkKind, Message, MessageKind, Task, TaskEvent, TaskEventKind, TaskId, TaskPr,
+};
 use crate::events::EventBus;
 use crate::service::delivery::DeliveryService;
 use crate::service::guardrails::short;
+use crate::service::messages::MessageError;
 use crate::service::tasks::{Caller, TaskError, TaskService};
 use crate::store::{PrKey, Store, StoreError, StoreResult, WorkOrigin};
 
@@ -39,6 +42,111 @@ pub enum ActionError {
 
 pub type ActionResult<T> = Result<T, ActionError>;
 
+/// A messages-service refusal in the UI's words (never `ActionError::Task`).
+pub fn message_refusal(e: MessageError) -> ActionError {
+    match e {
+        MessageError::BodyTooLarge { limit } => {
+            ActionError::Invalid(format!("The message is over {limit} bytes."))
+        }
+        e @ MessageError::TooLong { .. } => ActionError::Invalid(capitalise(&e.to_string())),
+        MessageError::NotFound(what) => {
+            ActionError::Invalid(format!("That {what} does not exist."))
+        }
+        MessageError::RequestChanged => ActionError::Conflict(
+            "Nothing was done: this request changed — review it again.".into(),
+        ),
+        MessageError::AlreadySettled => {
+            ActionError::Conflict("Nothing was done: that question is already settled.".into())
+        }
+        e @ (MessageError::MismatchedReply
+        | MessageError::BadOptions(_)
+        | MessageError::OptionsNeedHuman
+        | MessageError::TaskNeedsHuman
+        | MessageError::BadSettle(_)) => ActionError::Invalid(capitalise(&e.to_string())),
+        MessageError::Store(e) => ActionError::Store(e),
+    }
+}
+
+/// A tasks-service refusal in the UI's words (never `ActionError::Task`).
+pub fn task_refusal(e: TaskError) -> ActionError {
+    match e {
+        TaskError::NotFound => ActionError::NotFound("No such task."),
+        TaskError::Message(e) => message_refusal(e),
+        TaskError::Store(e) => ActionError::Store(e),
+        e @ (TaskError::InvalidTransition { .. }
+        | TaskError::Closed(_)
+        | TaskError::NotOwner
+        | TaskError::LeaseLost
+        | TaskError::PlanNotApproved(_)
+        | TaskError::NotPlanning(_)
+        | TaskError::NoPlanToReview(_)
+        | TaskError::PlanChanged
+        | TaskError::SpecChangeStale
+        | TaskError::DuplicateOfDone
+        | TaskError::TooManyLinks(_)
+        | TaskError::RequestChanged
+        | TaskError::Blocked { .. }
+        | TaskError::ReservedByFleet { .. }
+        | TaskError::OverLimit(_)
+        | TaskError::ParentChanged
+        | TaskError::ReleaseRefused
+        | TaskError::Unchecked(_)
+        | TaskError::PushChanged
+        | TaskError::SpecsPending(_)
+        | TaskError::BlockHasLiveDelegation
+        | TaskError::BlockHasOpenPr
+        | TaskError::TaskChanged) => ActionError::Conflict(capitalise(&e.to_string())),
+        e @ (TaskError::SelfLink
+        | TaskError::BlockCycle(_)
+        | TaskError::UnknownLinkTarget(_)
+        | TaskError::DuplicateTwice
+        | TaskError::OwnParent
+        | TaskError::UnknownParent
+        | TaskError::ParentIsDescendant
+        | TaskError::WaitOnDescendant) => ActionError::Invalid(capitalise(&e.to_string())),
+        e @ (TaskError::AlreadyAChild
+        | TaskError::ParentClosed(_)
+        | TaskError::ParentInBacklog
+        | TaskError::BacklogAction(_)
+        | TaskError::MoveMakesAncestorWait { .. }) => {
+            ActionError::Conflict(capitalise(&e.to_string()))
+        }
+        e @ (TaskError::ReasonRequired
+        | TaskError::NothingToUpdate
+        | TaskError::WaitOnSelf
+        | TaskError::WaitTargetNotFound
+        | TaskError::WaitOnClosed(_)
+        | TaskError::WaitAlreadySatisfied(..)
+        | TaskError::UntilWithoutDependency
+        | TaskError::WaitOnAncestor
+        | TaskError::WaitCycle(_)
+        | TaskError::EmptyPlan
+        | TaskError::InvalidSpecs(_)
+        | TaskError::InvalidOrder(_)
+        | TaskError::NoteRequired
+        | TaskError::UnknownProject
+        | TaskError::InvalidLeaseTtl
+        | TaskError::ChildExtraProjects
+        | TaskError::ChildProjectMismatch
+        | TaskError::InvalidField { .. }
+        | TaskError::Paths(_)
+        | TaskError::UrgentHumanOnly
+        | TaskError::SourceCapped
+        | TaskError::TaskNestingLimit(_)
+        | TaskError::OptionRequired
+        | TaskError::Guard(_)) => ActionError::Invalid(capitalise(&e.to_string())),
+    }
+}
+
+/// Service messages are lower-case fragments; pages show sentences.
+pub fn capitalise(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) => format!("{}{}.", c.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
 /// What the task page's actions need, borrowed from the server's state.
 pub struct TaskPage<'a> {
     pub store: &'a Arc<dyn Store>,
@@ -52,6 +160,16 @@ pub struct TaskPage<'a> {
     pub host: String,
     /// The delivery engine runs (a GitHub source is configured).
     pub engine_on: bool,
+}
+
+/// The latest `plan` message in a task's thread.
+pub async fn latest_plan(store: &dyn Store, task: TaskId) -> StoreResult<Option<Message>> {
+    Ok(store
+        .task_thread(task)
+        .await?
+        .into_iter()
+        .rev()
+        .find(|m| m.kind == MessageKind::Plan))
 }
 
 /// A task id typed or pasted by the human: a bare id or a link to its page.

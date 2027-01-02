@@ -93,3 +93,40 @@ fn every_test_file_is_in_an_area() {
          tests/areas/<area>.rs): {missing:?}"
     );
 }
+
+/// The operator API's handlers call services, never the classic UI's helpers: each
+/// `crate::ui::` use under `src/http/operator/` fails unless it is one of the Needs-you card
+/// builder's entry points, which have not moved to a service yet.
+#[test]
+fn operator_handlers_never_use_ui() {
+    // shortcut: the Needs-you card builder is still UI code; drop these once it is a service.
+    const NOT_MOVED_YET: [&str; 6] = [
+        "crate::ui::views::UiError",
+        "crate::ui::needs::shown",
+        "crate::ui::needs::Need::",
+        "crate::ui::needs::Class::",
+        "crate::ui::actions::hide_card",
+        "crate::ui::actions::unhide_card",
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http/operator");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            let mut rest = line;
+            while let Some(at) = rest.find("crate::ui::") {
+                rest = &rest[at..];
+                if !NOT_MOVED_YET.iter().any(|ok| rest.starts_with(ok)) {
+                    found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                }
+                rest = &rest["crate::ui::".len()..];
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "operator handlers use src/ui helpers; move them into src/service/:\n{}",
+        found.join("\n")
+    );
+}

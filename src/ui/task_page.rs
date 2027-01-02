@@ -13,7 +13,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::SessionCtx;
-use super::needs::latest_plan;
 use super::usage::{compact, cost_text, tokens};
 use super::views::{
     Labels, LeaseView, ProjectLabel, ProjectOption, UiError, UiResult, ago, html, lease_view,
@@ -1839,7 +1838,7 @@ pub(super) async fn render_task_page_with(
         });
     }
 
-    let plan = match latest_plan(state, id).await? {
+    let plan = match crate::service::task_page::latest_plan(&*state.store, id).await? {
         Some(m) => {
             let submitted = state
                 .store
