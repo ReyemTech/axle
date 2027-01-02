@@ -2,6 +2,8 @@ import { CSPProvider } from "@base-ui/react/csp-provider";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { lazy, Suspense, useState } from "react";
 import { createQueryClient } from "@/api/query";
+import { EventStreamProvider } from "@/app/event-stream";
+import { ScopeProvider } from "@/app/scope";
 import { EmptyState } from "@/components/patterns/empty-state";
 import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
@@ -55,7 +57,11 @@ export function App({ path = window.location.pathname }: { path?: string }) {
       <QueryClientProvider client={client}>
         <TooltipProvider>
           <ToastProvider>
-            <Page path={path} />
+            <ScopeProvider>
+              <EventStreamProvider>
+                <Page path={path} />
+              </EventStreamProvider>
+            </ScopeProvider>
           </ToastProvider>
         </TooltipProvider>
       </QueryClientProvider>

@@ -3,15 +3,15 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { App } from "@/App";
-import { json } from "@/test/render";
+import { json, shellData } from "@/test/render";
 import { render } from "@testing-library/react";
 
 describe("gallery", () => {
   it("renders every section and switches theme and density on <html>", async () => {
-    vi.spyOn(api, "GET").mockResolvedValue({
-      data: { from: "x", by_project: [] },
-      response: json({}),
-    } as never);
+    vi.spyOn(api, "GET").mockImplementation(((path: string) =>
+      Promise.resolve(
+        shellData(path) ?? { data: { from: "x", by_project: [] }, response: json({}) }
+      )) as never);
     const u = userEvent.setup();
     render(<App path="/ui/dev/gallery" />);
     // A lazy chunk: it appears once loaded.

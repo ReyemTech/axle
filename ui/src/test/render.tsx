@@ -26,3 +26,18 @@ export function json(body: unknown, status = 200): Response {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+/** The shell's own reads (who, counts), for a GET mock that serves a page's data too. */
+export function shellData(path: string): { data: unknown; response: Response } | undefined {
+  const data: Record<string, unknown> = {
+    "/v1/operator/me": {
+      token_id: "t",
+      label: "web UI",
+      role: "owner",
+      scope: { id: "s", name: "default" },
+    },
+    "/v1/operator/stats": { tasks: { blocked: 2, backlog: 1 }, unread: 0 },
+    "/v1/operator/needs": { needs: [{}, {}, {}] },
+  };
+  return path in data ? { data: data[path], response: json({}) } : undefined;
+}
