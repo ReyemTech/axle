@@ -99,6 +99,183 @@
         ],
         "type": "object"
       },
+      "Board": {
+        "description": "The board: its columns in order, each with every card (the client caps them at `cap`).",
+        "properties": {
+          "cap": {
+            "description": "How many cards a column shows until expanded (`ui.board_column_cap`).",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/BoardColumn"
+            },
+            "type": "array"
+          },
+          "stage_columns": {
+            "description": "One column per delivery stage (`ui.board_delivery_layout = stages`), else one\nShipping column.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "stage_columns",
+          "cap",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "BoardCard": {
+        "properties": {
+          "blocked_by": {
+            "description": "The ids of its unsatisfied blockers (open tasks).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "in_pr": {
+            "description": "A claimed task with an open PR, shown with the delivering work.",
+            "type": "boolean"
+          },
+          "lease": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoardLease"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "A claimed or planning task's lease: seconds left and its full length."
+          },
+          "stage": {
+            "description": "A delivering card's own stage column (by its project's stages).",
+            "nullable": true,
+            "type": "string"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskView"
+          },
+          "urgent": {
+            "description": "Its thread holds unarchived urgent mail for you.",
+            "type": "boolean"
+          },
+          "waiting_for": {
+            "description": "It has reached no enabled stage yet: waiting for `stage`.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "task",
+          "urgent",
+          "blocked_by",
+          "waiting_for",
+          "in_pr"
+        ],
+        "type": "object"
+      },
+      "BoardColumn": {
+        "properties": {
+          "cards": {
+            "description": "In board order: attention first (urgent mail, a plan awaiting you, blocked, review,\na lease running out), then priority. Done: newest first, at most 50.",
+            "items": {
+              "$ref": "#/components/schemas/BoardCard"
+            },
+            "type": "array"
+          },
+          "done": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BoardDone"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "Done only: what you have not acked."
+          },
+          "gated": {
+            "description": "Open only: tasks an unsatisfied `blocked-by` blocker gates, below the cards.",
+            "items": {
+              "$ref": "#/components/schemas/BoardCard"
+            },
+            "type": "array"
+          },
+          "label": {
+            "type": "string"
+          },
+          "requested": {
+            "description": "Open only: work requests awaiting approval, above the cards.",
+            "items": {
+              "$ref": "#/components/schemas/BoardCard"
+            },
+            "type": "array"
+          },
+          "stage": {
+            "description": "A stage column's stage (`in_pr`, `merged`, `released`, `deployed`).",
+            "nullable": true,
+            "type": "string"
+          },
+          "status": {
+            "description": "`open`, `claimed`, `blocked`, `review`, `delivering` or `done`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "label",
+          "cards",
+          "requested",
+          "gated"
+        ],
+        "type": "object"
+      },
+      "BoardDone": {
+        "properties": {
+          "auto_unseen": {
+            "description": "Auto-acked unseen done tasks, subtasks included.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unseen": {
+            "description": "Top-level unseen done tasks (may exceed the cards).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unseen",
+          "auto_unseen"
+        ],
+        "type": "object"
+      },
+      "BoardLease": {
+        "properties": {
+          "left": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ttl": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "left",
+          "ttl"
+        ],
+        "type": "object"
+      },
       "BulkPreview": {
         "description": "The preview: changes nothing.",
         "properties": {
@@ -1620,6 +1797,16 @@
         ],
         "type": "object"
       },
+      "Position": {
+        "description": "A keyboard or touch move within a Queue group (\"Move to…\"), instead of a drag.",
+        "enum": [
+          "top",
+          "up",
+          "down",
+          "bottom"
+        ],
+        "type": "string"
+      },
       "Post": {
         "description": "`POST /v1/operator/tasks/{id}/post`: a post into the task's thread as you.",
         "properties": {
@@ -1714,6 +1901,141 @@
           "occurred_at",
           "project",
           "data"
+        ],
+        "type": "object"
+      },
+      "Queue": {
+        "description": "The Queue: open tasks by priority (urgent first, empty ones left out), each group in the\norder autonomy offers them.",
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/QueueGroupView"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "groups"
+        ],
+        "type": "object"
+      },
+      "QueueGroupView": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QueueItem"
+            },
+            "type": "array"
+          },
+          "priority": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "priority",
+          "items"
+        ],
+        "type": "object"
+      },
+      "QueueItem": {
+        "properties": {
+          "ranked": {
+            "description": "You ranked it.",
+            "type": "boolean"
+          },
+          "reason": {
+            "description": "Why it sits here (\"3 tasks wait on it\", \"ranked by you\", …).",
+            "type": "string"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskView"
+          },
+          "unblocks": {
+            "description": "How many tasks wait on it.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task",
+          "reason",
+          "ranked",
+          "unblocks"
+        ],
+        "type": "object"
+      },
+      "QueueRank": {
+        "description": "`POST /v1/operator/queue/rank`: move an open task within its priority, by its new\nneighbours (a drop) or by `position` (Move to…), or clear its rank.",
+        "properties": {
+          "after": {
+            "default": null,
+            "description": "The task now above it, as your Queue shows it; absent: none.",
+            "nullable": true,
+            "type": "string"
+          },
+          "before": {
+            "default": null,
+            "description": "The task now below it; absent: none.",
+            "nullable": true,
+            "type": "string"
+          },
+          "clear": {
+            "default": false,
+            "description": "Clear its rank instead: it goes back among the unranked, oldest first.",
+            "type": "boolean"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Position"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "Instead of `after`/`before`: `top`, `up`, `down` or `bottom` within its group as the\nQueue (with `project`) shows it."
+          },
+          "project": {
+            "default": null,
+            "description": "The Queue's project filter, a project id or key: `position` and the answer's place\nare within it.",
+            "nullable": true,
+            "type": "string"
+          },
+          "task": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "type": "object"
+      },
+      "QueueRanked": {
+        "properties": {
+          "of": {
+            "description": "How many tasks its group holds.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "position": {
+            "description": "Its place in its group now, from 1 (for \"now 2 of 5 in high priority\").",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "task": {
+            "$ref": "#/components/schemas/TaskView"
+          }
+        },
+        "required": [
+          "task",
+          "of"
         ],
         "type": "object"
       },
@@ -2605,6 +2927,64 @@
         "x-axl-min-role": "device"
       }
     },
+    "/v1/operator/board": {
+      "get": {
+        "operationId": "get_operator_board",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "priority",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "`low`, `normal`, `high` or `urgent`; absent: any.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project id or key; absent: every project.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Board"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The board's columns with their cards, optionally one project's",
+        "x-axl-min-role": "teammate"
+      }
+    },
     "/v1/operator/chats": {
       "get": {
         "operationId": "get_operator_chats",
@@ -3410,6 +3790,92 @@
           }
         ],
         "summary": "File (or return) the project's reprioritize task",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/queue": {
+      "get": {
+        "operationId": "get_operator_queue",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "default": null,
+              "description": "A project id or key; absent: every project.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Queue"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Open tasks by priority, in pick order",
+        "x-axl-min-role": "teammate"
+      }
+    },
+    "/v1/operator/queue/rank": {
+      "post": {
+        "operationId": "post_operator_queue_rank",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueRank"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueRanked"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Move an open task within its priority, or clear its rank",
         "x-axl-min-role": "device"
       }
     },

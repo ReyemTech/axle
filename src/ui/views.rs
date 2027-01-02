@@ -26,11 +26,10 @@ use crate::http::AppState;
 use crate::service::delivery::readiness::{Blocker, MergeReason, Readiness};
 use crate::service::settings;
 use crate::service::tasks::Progress;
-use crate::store::{Store, StoreError, StoreResult, TaskFilter, TaskOrder};
+use crate::store::{Store, StoreError, StoreResult, TaskFilter};
 use crate::ui::auto_merge::MergeRisk;
 
-/// The Done column shows at most this many cards (`Ack all` acks exactly these).
-pub const DONE_COLUMN_LIMIT: u32 = 50;
+pub use crate::service::board::DONE_COLUMN_LIMIT;
 /// The cookie holding the viewer's card density (`compact` or `detailed`).
 pub const DENSITY_COOKIE: &str = "axl_density";
 /// Replaced with the requesting session's token after reading or rendering a cached fragment.
@@ -40,13 +39,7 @@ pub const AGENT_WINDOW: Duration = Duration::hours(24);
 /// The deepest parent chain the live stream walks up to find a card.
 const MAX_DEPTH: usize = 16;
 
-const COLUMNS: [(TaskStatus, &str); 5] = [
-    (TaskStatus::Open, "Open"),
-    (TaskStatus::Claimed, "Claimed"),
-    (TaskStatus::Blocked, "Blocked"),
-    (TaskStatus::Review, "Review"),
-    (TaskStatus::Done, "Done"),
-];
+use crate::service::board::COLUMNS;
 
 // ---------------------------------------------------------------- errors
 
@@ -1903,32 +1896,16 @@ fn activity_href(scope: Scope, auto: bool) -> String {
     super::activity::href(&pairs)
 }
 
-/// How urgently a card asks for attention (lower first): urgent mail in its thread, a plan
-/// awaiting the human, blocked (itself or a subtask), in review (itself or a subtask), a
-/// lease expired or under a fifth left, then everything else.
+/// How urgently a card asks for attention (`service::board::attention`), its subtasks read
+/// from its progress line.
 fn attention(task: &Task, card: &CardView, urgent: &HashSet<TaskId>) -> u8 {
     let sub = |status: &str| {
         card.progress
             .as_ref()
             .is_some_and(|p| p.stations.iter().any(|s| s.status == status))
     };
-    if urgent.contains(&task.id) {
-        0
-    } else if task.status == TaskStatus::Planning && task.plan_state == PlanState::Submitted {
-        1
-    } else if task.status == TaskStatus::Blocked || sub("blocked") {
-        2
-    } else if task.status == TaskStatus::Review || sub("review") {
-        3
-    } else if card
-        .lease
-        .as_ref()
-        .is_some_and(|l| l.left <= 0 || l.left * 5 < l.ttl)
-    {
-        4
-    } else {
-        5
-    }
+    let lease = card.lease.as_ref().map(|l| (l.left, l.ttl));
+    crate::service::board::attention(task, urgent.contains(&task.id), sub, lease)
 }
 
 /// The Done column's head: what you have not acked, and the History links.
@@ -2327,76 +2304,23 @@ async fn columns(
                 );
             }
         }
-        let mut done = None;
-        let mut tasks: Vec<Task> = if status == TaskStatus::Done {
-            let mut unseen = TaskFilter {
-                project,
-                priority,
-                status: Some(TaskStatus::Done),
-                top_level: true,
-                order: TaskOrder::DoneNewest,
-                ..TaskFilter::default()
-            };
-            all_settings.done_filter(&mut unseen, false, ctx.now);
-            let mut auto = TaskFilter {
-                project,
-                priority,
-                status: Some(TaskStatus::Done),
-                ..TaskFilter::default()
-            };
-            all_settings.done_filter(&mut auto, true, ctx.now);
-            let auto_unseen = state.store.count_tasks(&auto).await?;
-            done = Some(DoneHead {
-                unseen: state.store.count_tasks(&unseen).await?,
-                auto_unseen,
-                ack_all_label: String::new(),
-                history_href: activity_href(scope, false),
-                auto_href: activity_href(scope, true),
-            });
-            state
-                .store
-                .list_tasks(&TaskFilter {
-                    limit: Some(DONE_COLUMN_LIMIT),
-                    ..unseen
-                })
-                .await?
-        } else {
-            state
-                .store
-                .list_tasks(&TaskFilter {
-                    project,
-                    priority,
-                    status: Some(status),
-                    ..TaskFilter::default()
-                })
-                .await?
-        };
-        if status == TaskStatus::Claimed {
-            tasks.extend(
-                state
-                    .store
-                    .list_tasks(&TaskFilter {
-                        project,
-                        priority,
-                        status: Some(TaskStatus::Planning),
-                        ..TaskFilter::default()
-                    })
-                    .await?,
-            );
-            tasks.sort_by_key(|t| (t.created_at, t.id));
-        }
-        let mut tasks: Vec<Task> = tasks
-            .into_iter()
-            .filter(|t| {
-                t.parent_id.is_none() || matches!(status, TaskStatus::Blocked | TaskStatus::Review)
-            })
-            // A claimed task with an open PR shows in Shipping or In PR instead.
-            .filter(|t| !stages.in_pr_claimed.contains(&t.id))
-            .collect();
-        if status == TaskStatus::Review && stage_columns {
-            // A delivering task with no stage column to sit in must never be invisible.
-            tasks.extend(stages.stranded.iter().cloned());
-        }
+        let (tasks, counts) = crate::service::board::status_tasks(
+            &*state.store,
+            crate::service::board::Filter { project, priority },
+            status,
+            &stages.d,
+            stage_columns,
+            &all_settings,
+            ctx.now,
+        )
+        .await?;
+        let mut done = counts.map(|c| DoneHead {
+            unseen: c.unseen,
+            auto_unseen: c.auto_unseen,
+            ack_all_label: String::new(),
+            history_href: activity_href(scope, false),
+            auto_href: activity_href(scope, true),
+        });
         // One read of the blockers of every open card in the column.
         let blocked_by = BlockedBy::load(&*state.store, &tasks).await?;
         let mut cards = Vec::with_capacity(tasks.len());
@@ -2446,17 +2370,11 @@ async fn columns(
         }
         let mut requested = Vec::new();
         if status == TaskStatus::Open {
-            let mut asks = state
-                .store
-                .list_tasks(&TaskFilter {
-                    project,
-                    priority,
-                    status: Some(TaskStatus::Requested),
-                    ..TaskFilter::default()
-                })
-                .await?;
-            asks.retain(|t| t.parent_id.is_none());
-            asks.sort_by_key(|t| (Reverse(t.priority.rank()), t.created_at, t.id));
+            let asks = crate::service::board::requested(
+                &*state.store,
+                crate::service::board::Filter { project, priority },
+            )
+            .await?;
             labels
                 .prefetch_children_with_settings(&asks, Some(&all_settings))
                 .await?;
@@ -2717,139 +2635,46 @@ fn stage_empty_text(stage: DeliveryStage) -> &'static str {
     }
 }
 
-/// The delivery side of the board: which stage columns exist, and which `delivering` task
-/// sits in which. A task is placed by its own project's stages (`column`). On a board
-/// filtered to another project it spans, that column may be missing: the task then sits in
-/// the board's nearest stage column below it, keeping its own stage word, or in Review.
+/// The delivery side of the board (`service::board::Delivery`), with each Shipping card's
+/// ship tag and what the cards' decoration reads.
 struct StageBoard {
     store: std::sync::Arc<dyn Store>,
     now: OffsetDateTime,
     health: super::delivery::SourceHealth,
-    /// The stage columns, in stage order: the project's enabled stages, or the union.
-    stages: Vec<DeliveryStage>,
-    /// Delivering tasks per stage column: the column, the task's own stage column, the task,
-    /// and whether it is "waiting for" its own stage.
-    placed: Vec<(DeliveryStage, DeliveryStage, Task, bool)>,
-    /// Delivering tasks with no stage column on this board: their project has no enabled
-    /// stage (should not happen), or the board shows none at or below theirs.
-    stranded: Vec<Task>,
-    /// Every delivering task shown, in the store's order, with its ship tag (by its own
-    /// project's stages), then the claimed tasks with an open PR, for the single Shipping
-    /// column.
+    d: crate::service::board::Delivery,
+    /// The Shipping column's tasks (`Delivery::shipping`) with their ship tags, by their own
+    /// project's stages.
     tagged: Vec<(Task, ShipTag)>,
-    /// Top-level `claimed` tasks with an open linked PR, shown with the delivering work
-    /// (Shipping, or the In PR column) instead of in Claimed. Board placement only.
-    in_pr_claimed: HashSet<TaskId>,
-    /// The projects whose delivery reads GitHub: their merge tags are judged by the PR rows.
-    github: HashSet<ProjectId>,
     engine_host: String,
 }
 
 impl StageBoard {
     /// `stage_columns`: the board shows one column per stage (else the Shipping column).
     async fn load(state: &AppState, scope: Scope, stage_columns: bool) -> StoreResult<Self> {
-        let (project, priority) = (scope.project, scope.priority);
-        let deliveries = state.store.list_project_delivery().await?;
-        let github: HashSet<ProjectId> = deliveries
-            .iter()
-            .filter(|d| d.github_enabled)
-            .map(|d| d.project_id)
-            .collect();
-        let enabled: HashMap<ProjectId, Vec<DeliveryStage>> = deliveries
-            .into_iter()
-            .map(|d| (d.project_id, d.stages))
-            .collect();
-        let mut stages: Vec<DeliveryStage> = enabled
-            .iter()
-            .filter(|(id, _)| project.is_none_or(|p| p == **id))
-            .flat_map(|(_, s)| s.iter().copied())
-            .collect();
-        stages.sort();
-        stages.dedup();
-        let delivering = state
-            .store
-            .list_tasks(&TaskFilter {
-                project,
-                priority,
-                status: Some(TaskStatus::Delivering),
-                ..TaskFilter::default()
-            })
-            .await?;
-        let ids: HashSet<TaskId> = delivering.iter().map(|t| t.id).collect();
-        let mut placed = Vec::new();
-        let mut stranded = Vec::new();
-        let mut tagged = Vec::new();
-        for t in delivering {
-            // A parent that follows its children shows once.
-            if t.parent_id.is_some_and(|p| ids.contains(&p)) {
-                continue;
-            }
-            let own = enabled.get(&t.project_id).map_or(&[][..], Vec::as_slice);
-            tagged.push((t.clone(), ShipTag::of(own, t.delivery_stage)));
-            let shown = stage_column(own, t.delivery_stage).and_then(|(stage, waiting)| {
-                let column = stages.iter().copied().rfind(|s| *s <= stage)?;
-                Some((column, stage, waiting))
-            });
-            match shown {
-                Some((column, stage, waiting)) => placed.push((column, stage, t, waiting)),
-                None => stranded.push(t),
-            }
-        }
-        // Claimed tasks with an open PR (kept claimed through review rounds) are in PR in
-        // all but status: they sit where a delivering task in PR would, when their project
-        // has delivery stages and, with stage columns, the board has a column for them.
-        let mut claimed = state
-            .store
-            .list_tasks(&TaskFilter {
-                project,
-                priority,
-                status: Some(TaskStatus::Claimed),
-                top_level: true,
-                ..TaskFilter::default()
-            })
-            .await?;
-        claimed.retain(|t| enabled.get(&t.project_id).is_some_and(|s| !s.is_empty()));
-        let ids: Vec<TaskId> = claimed.iter().map(|t| t.id).collect();
-        let open: HashSet<TaskId> = if ids.is_empty() {
-            HashSet::new()
-        } else {
-            state
-                .store
-                .task_prs(&ids)
-                .await?
-                .into_iter()
-                .filter(|p| p.state == PrState::Open && p.merged_at.is_none())
-                .map(|p| p.task_id)
-                .collect()
+        let filter = crate::service::board::Filter {
+            project: scope.project,
+            priority: scope.priority,
         };
-        let mut in_pr_claimed = HashSet::new();
-        for t in claimed.into_iter().filter(|t| open.contains(&t.id)) {
-            let own = enabled.get(&t.project_id).map_or(&[][..], Vec::as_slice);
-            if stage_columns {
-                let shown =
-                    stage_column(own, Some(DeliveryStage::InPr)).and_then(|(stage, waiting)| {
-                        let column = stages.iter().copied().rfind(|s| *s <= stage)?;
-                        Some((column, stage, waiting))
-                    });
-                if let Some((column, stage, waiting)) = shown {
-                    in_pr_claimed.insert(t.id);
-                    placed.push((column, stage, t, waiting));
-                }
-            } else {
-                in_pr_claimed.insert(t.id);
-                tagged.push((t, ShipTag::AgentWorking));
-            }
-        }
+        let d = crate::service::board::Delivery::load(&*state.store, filter, stage_columns).await?;
+        let tagged = d
+            .shipping
+            .iter()
+            .map(|t| {
+                let tag = if t.status == TaskStatus::Delivering {
+                    let own = d.enabled.get(&t.project_id).map_or(&[][..], Vec::as_slice);
+                    ShipTag::of(own, t.delivery_stage)
+                } else {
+                    ShipTag::AgentWorking
+                };
+                (t.clone(), tag)
+            })
+            .collect();
         Ok(Self {
             store: state.store.clone(),
             now: state.clock.now(),
             health: super::delivery::SourceHealth::of(state).await?,
-            stages,
-            placed,
-            stranded,
+            d,
             tagged,
-            in_pr_claimed,
-            github,
             engine_host: crate::delivery::engine::github::github_host(&state.config.github.api_url),
         })
     }
@@ -2867,7 +2692,7 @@ impl StageBoard {
         board: ShippingCtx<'_>,
         all_settings: &crate::service::settings::AllEffective,
     ) -> StoreResult<Option<ColumnView>> {
-        if self.stages.is_empty() && self.tagged.is_empty() {
+        if self.d.stages.is_empty() && self.tagged.is_empty() {
             return Ok(None);
         }
         let mut ranked = Vec::with_capacity(self.tagged.len());
@@ -2888,7 +2713,7 @@ impl StageBoard {
         let github_tasks: HashSet<TaskId> = self
             .tagged
             .iter()
-            .filter(|(task, _)| self.github.contains(&task.project_id))
+            .filter(|(task, _)| self.d.github.contains(&task.project_id))
             .map(|(task, _)| task.id)
             .collect();
         let removal_rows: Vec<TaskPr> = rows
@@ -2936,7 +2761,7 @@ impl StageBoard {
                 .with_snapshot_blockers(
                     stack,
                     &removals,
-                    self.github.contains(&t.project_id),
+                    self.d.github.contains(&t.project_id),
                     t.status,
                 )
                 .with_merge_risk(stack, &risks);
@@ -3014,20 +2839,18 @@ impl StageBoard {
             show_project,
             all_settings,
         } = options;
-        let mut out = Vec::with_capacity(self.stages.len());
-        let tasks: Vec<Task> = self.placed.iter().map(|p| p.2.clone()).collect();
+        let mut out = Vec::with_capacity(self.d.stages.len());
+        let tasks: Vec<Task> = self.d.placed.iter().map(|p| p.task.clone()).collect();
         labels
             .prefetch_children_with_settings(&tasks, Some(all_settings))
             .await?;
-        for stage in &self.stages {
+        for stage in &self.d.stages {
             let mut cards = Vec::new();
-            let mut here: Vec<_> = self.placed.iter().filter(|p| p.0 == *stage).collect();
-            // Highest priority first; ties keep the store's order.
-            here.sort_by_key(|(_, _, t, _)| Reverse(t.priority.rank()));
-            for (_, own, t, waiting) in here {
+            for p in self.d.in_stage(*stage) {
+                let t = &p.task;
                 let mut c = card(labels, ctx, t).await?;
-                c.stage = Some(own.label());
-                c.waiting_for = waiting.then(|| own.label());
+                c.stage = Some(p.own.label());
+                c.waiting_for = p.waiting.then(|| p.own.label());
                 c.compact = compact;
                 c.urgent = urgent.contains(&t.id);
                 c.overlaps = overlaps.of(t.id);

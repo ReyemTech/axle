@@ -12,6 +12,7 @@
 //! device's token, so the human's writes record it, and every write runs under
 //! [`crate::service::autonomy::AutonomyService::changing`], as the UI's POSTs do.
 
+mod board;
 mod events;
 mod handlers;
 pub mod views;
@@ -141,6 +142,11 @@ pub fn table() -> Vec<OperatorRoute> {
         op!(GET "/operator/backlog/bulk", Teammate,
             "What Start or Plan this would do to each of several backlog tasks",
             q(schema::<BulkQuery>), BulkPreview, h::bulk_preview),
+        op!(GET "/operator/board", Teammate,
+            "The board's columns with their cards, optionally one project's",
+            q(schema::<board::BoardQuery>), board::Board, board::board),
+        op!(GET "/operator/queue", Teammate, "Open tasks by priority, in pick order",
+            q(schema::<board::QueueQuery>), board::Queue, board::queue),
         op!(GET "/operator/needs", Teammate, "What needs you now", None, Needs, h::needs),
         op!(GET "/operator/inbox", Teammate, "Your unarchived mail",
             q(schema::<InboxQuery>), Inbox, h::inbox),
@@ -195,6 +201,9 @@ pub fn table() -> Vec<OperatorRoute> {
             MergeApproved, h::merge_approve),
         op!(POST "/operator/tasks/{id}/merge/cancel", Device,
             "Cancel the merge run under way", Empty, Done, h::merge_cancel),
+        op!(POST "/operator/queue/rank", Device,
+            "Move an open task within its priority, or clear its rank", board::QueueRank,
+            board::QueueRanked, board::rank_task),
         op!(POST "/operator/backlog/bulk", Device,
             "Start or Plan this on several backlog tasks, each on its own", BulkRequest,
             BulkResult, h::bulk_apply),

@@ -48,7 +48,7 @@ Every error is `{"error": "<text>"}`.
 | 401 | No live operator token. |
 | 403 | `insufficient_role`, or `wrong_token_kind` (not an operator token). |
 | 404 | `unknown task`, `unknown project`, `unknown device`, … |
-| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `spec_change_changed` (the spec change you read was replaced or decided), `owner_changed` (another session holds the task), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch, wake or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)). A reused id does not perform a second action. |
+| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `spec_change_changed` (the spec change you read was replaced or decided), `owner_changed` (another session holds the task), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch, wake or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)), and for a Queue rank `queue_changed` and `not_open` (see [Board and Queue](#board-and-queue)). A reused id does not perform a second action. |
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
@@ -73,6 +73,8 @@ RFC 3339.
 | `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
 | `GET /v1/operator/tasks/{id}/merge` | `teammate` | | `MergeStatusView`: whether the stack holding the task's PR is ready to merge, and a run's progress |
 | `GET /v1/operator/backlog/bulk` | `teammate` | query `action` (`start` or `plan`), `ids` (comma-separated, at most 50) | `BulkPreview`: what the action would do to each task; changes nothing |
+| `GET /v1/operator/board` | `teammate` | query `project` (id or key), `priority` | `Board`: every column with all its cards; see [Board and Queue](#board-and-queue) |
+| `GET /v1/operator/queue` | `teammate` | query `project` (id or key) | `Queue`: open tasks by priority, in pick order |
 | `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge`, a `spec-change` card `pending_spec_change` |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
@@ -97,6 +99,7 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/merge` | `device` | `MergeRequest` (`request_id`, `fingerprint`, `approve_high_risk`) | `MergeAccepted` |
 | `POST /v1/operator/tasks/{id}/merge/approve` | `device` | `MergeApprove` (`fingerprint`) | `MergeApproved`: the high-risk PRs approved for auto-merge |
 | `POST /v1/operator/tasks/{id}/merge/cancel` | `device` | none | `Done` |
+| `POST /v1/operator/queue/rank` | `device` | `QueueRank` (`task`, and `after`/`before`, or `position`, or `clear`; `project`) | `QueueRanked`: the task, its place and its group's size; see [Board and Queue](#board-and-queue) |
 | `POST /v1/operator/backlog/bulk` | `device` | `BulkRequest` (`request_id`, `action`, `ids`) | `BulkResult`: each task's outcome and the counts |
 | `POST /v1/operator/tasks/{id}/plan-this` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/backlog` | `device` | none | `TaskView` |
@@ -139,6 +142,41 @@ RFC 3339.
 | `POST /v1/operator/projects/{id}/hidden` | `owner` | `Hidden` (`hidden`) | `ProjectView` |
 
 A route without a body takes none (an empty body, or `{}`).
+
+## Board and Queue
+
+`GET /v1/operator/board` is the board in one read, placed as the web UI's board places it:
+Open, Claimed, Blocked, Review, then the delivery columns (one Shipping column, or one per
+delivery stage with `ui.board_delivery_layout = stages`; `stage_columns` says which), then
+Done. Each column holds every card, in the board's order; `cap` is how many the web UI
+shows before "Show more". Open also has `requested` (work requests awaiting approval) and
+`gated` (tasks a `blocked-by` blocker holds); Done has `done` (`unseen`, `auto_unseen`) and
+at most 50 cards. A card is its `task` with its state: `urgent` (urgent mail in its
+thread), `blocked_by` (blocker ids), `stage` and `waiting_for` (a delivering card's own
+stage), `in_pr` (a claimed task with an open PR, shown with the delivering work) and
+`lease` (`left`, `ttl` seconds). Two orders differ from the web UI's: a parent is not lifted
+by a subtask's state, and Shipping orders urgent mail, then priority, not by ship tag.
+
+`GET /v1/operator/queue` is the Queue: open tasks by priority, urgent first, each group in
+the order autonomy offers them, with the `reason`, whether you `ranked` it and how many
+tasks wait on it (`unblocks`).
+
+`POST /v1/operator/queue/rank` moves an open task within its priority, as a drag on the
+Queue does:
+- a drop: `after` and `before` are its new neighbours as your Queue shows them (absent: an
+  end). A rank orders a task only among those as many others wait on, so the move lands
+  there.
+- "Move to…" for touch and the keyboard: `position` is `top`, `up`, `down` or `bottom`
+  within its group as the Queue with `project` shows it. Already there, nothing changes.
+- `clear: true` puts it back among the unranked, oldest first.
+
+Give one of `after`/`before`, `position` or `clear` (422 otherwise). With `project`, the
+neighbours come from that project's Queue, but a rank orders the priority across every
+project, as the web UI's filtered Queue does. A neighbour that is no longer
+an open task of that priority, or a move a concurrent one beat three times, is 409
+`queue_changed`: nothing moved, read the Queue again. A task that is not open is 409
+`not_open` (a backlog task ranks on the Backlog page). The answer's `position` (from 1) and
+`of` word the announcement: "now 2 of 5 in high priority".
 
 ## Dispatch a task to a selected target
 
