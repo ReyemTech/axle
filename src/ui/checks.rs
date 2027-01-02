@@ -10,7 +10,6 @@ use time::OffsetDateTime;
 use super::task_page::Stamp;
 use crate::domain::{Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus};
 use crate::http::AppState;
-use crate::service::guardrails::short;
 use crate::store::StoreResult;
 
 /// Batch the board's spec waits for claimed cards with open PRs.
@@ -164,76 +163,49 @@ fn outcome(status: &str) -> (String, String) {
     (format!("check-{status}"), word.to_string())
 }
 
-fn check_view(now: OffsetDateTime, e: &TaskEvent, metrics: &str) -> CheckView {
-    let p = e.payload.as_ref().unwrap_or(&Value::Null);
-    let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-    let rules = p
-        .get("rules")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .map(|r| {
-            let id = text(r, "id").unwrap_or_default();
-            let (kind, word) = outcome(&text(r, "status").unwrap_or_default());
-            RuleOutcome {
-                href: format!("{metrics}#{}", rule_anchor(&id)),
-                id,
-                kind,
-                word,
-                reason: text(r, "reason").filter(|s| !s.is_empty()),
-            }
-        })
-        .collect();
+fn check_view(
+    now: OffsetDateTime,
+    c: crate::service::task_page::CheckRun,
+    metrics: &str,
+) -> CheckView {
     CheckView {
-        head: short(&text(p, "head").unwrap_or_default()).to_string(),
-        base_ref: text(p, "base_ref").unwrap_or_default(),
-        at: Stamp::new(now, e.at),
-        passed: p.get("passed").and_then(Value::as_bool).unwrap_or(false),
-        dirty: p.get("dirty").and_then(Value::as_bool).unwrap_or(false),
-        rules,
+        head: c.head,
+        base_ref: c.base_ref,
+        at: Stamp::new(now, c.at),
+        passed: c.passed,
+        dirty: c.dirty,
+        rules: c
+            .rules
+            .into_iter()
+            .map(|r| {
+                let (kind, word) = outcome(&r.status);
+                RuleOutcome {
+                    href: format!("{metrics}#{}", rule_anchor(&r.id)),
+                    id: r.id,
+                    kind,
+                    word,
+                    reason: r.reason,
+                }
+            })
+            .collect(),
     }
 }
 
-/// The panel for `task`, or `None` when it has neither a push nor a check. Two reads: the
-/// task's `checked` events and its last push.
+/// The panel for `task`, or `None` when it has neither a push nor a check
+/// (`service::task_page::checks`).
 pub async fn panel(
     state: &AppState,
     task: &Task,
     now: OffsetDateTime,
 ) -> StoreResult<Option<ChecksPanel>> {
-    let events = state
-        .store
-        .task_events_of_kind(&[task.id], TaskEventKind::Checked)
-        .await?;
-    let push = state.store.task_push(task.id).await?;
-    let head_of = |e: &&TaskEvent| {
-        e.payload
-            .as_ref()
-            .and_then(|p| p.get("head"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    // Oldest first: the newest check, and the newest of the pushed head.
-    let newest = events.last();
-    let of_head = push.as_ref().and_then(|p| {
-        events
-            .iter()
-            .rev()
-            .find(|e| head_of(e).as_deref() == Some(&p.head))
-    });
-    let (state, shown) = match (&push, of_head, newest) {
-        (None, _, None) => return Ok(None),
-        (None, _, Some(e)) => ("unpushed", Some(e)),
-        (Some(_), Some(e), _) => ("current", Some(e)),
-        (Some(_), None, Some(e)) => ("stale", Some(e)),
-        (Some(_), None, None) => ("none", None),
+    let Some(c) = crate::service::task_page::checks(&*state.store, task.id).await? else {
+        return Ok(None);
     };
     let metrics = format!("/ui/metrics?project={}", task.project_id);
     Ok(Some(ChecksPanel {
-        head: push.map(|p| short(&p.head).to_string()),
-        state,
-        check: shown.map(|e| check_view(now, e, &metrics)),
+        head: c.head,
+        state: c.state,
+        check: c.check.map(|k| check_view(now, k, &metrics)),
     }))
 }
 

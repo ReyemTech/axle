@@ -21,8 +21,8 @@ Each route takes a least role. A token below it gets 403 `{"error":"insufficient
 
 | Role | May |
 |---|---|
-| `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, what a bulk Start or Plan this would do, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
-| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks (backlog tasks several at once too), dispatch tasks to an explicitly selected eligible agent or fleet destination, wake an agent about a task without reassigning it, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
+| `teammate` | Read: who it is, projects, tasks, a task with its plan, history and thread, its subtasks, its history page by page, its checks, what a bulk Start or Plan this would do, Needs you, your inbox, settings, autonomy, usage, stats, whether wake-ups are paused. |
+| `device` | Everything a teammate may, plus read direct agent chats and act as you: create tasks, post, approve plans and ask for changes, approve, decline and answer work requests, start, plan, park, reprioritise, cancel and ack tasks (backlog tasks several at once too), act on the task page's panels (link and unlink a PR, advance a stage, recheck, revise the estimate, add a project, link tasks and move one under a parent, decide a spec change, stop a plan's automatic approval, cancel a reset continuation, pause auto-merge or approve a high-risk PR, ask the owner session to hand off), dispatch tasks to an explicitly selected eligible agent or fleet destination, wake an agent about a task without reassigning it, merge a stack's ready PRs and approve high-risk ones, send and archive mail, snooze and restore Needs you cards, pause wake-ups, write and reset settings, turn a project's autonomy off or wake its waiting tasks. |
 | `owner` | Everything a device may, and list and revoke paired devices, rename and hide projects. |
 
 What a stolen device token can and cannot do is in
@@ -45,11 +45,13 @@ Every error is `{"error": "<text>"}`.
 | 401 | No live operator token. |
 | 403 | `insufficient_role`, or `wrong_token_kind` (not an operator token). |
 | 404 | `unknown task`, `unknown project`, `unknown device`, … |
-| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch, wake or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)). A reused id does not perform a second action. |
+| 409 | The state does not allow it, or what you read changed: `plan_changed` (a newer plan was submitted), `request_changed` (the request moved past the version you read), `spec_change_changed` (the spec change you read was replaced or decided), `owner_changed` (another session holds the task), `card_changed` (the Needs you card is not the situation you saw), `task_not_dispatchable`, `target_ineligible`, `request_id_reused` (a dispatch, wake or merge request id was reused with a changed task, target or fingerprint), and for Merge `not_ready`, `approval_required`, `merge_unavailable` and `merge_in_progress` (see [Merge](#merge-a-ready-stack)), and `bulk_in_progress` (see [Several backlog tasks at once](#several-backlog-tasks-at-once)). A reused id does not perform a second action. |
 | 422 | A value the action cannot use (an empty title, an unknown priority, a setting value the key refuses). |
 
 Stale guards are not optional: a plan decision names the plan you read (`plan`), a request
-decision or reply the task version you read (`version`), a snooze the card's `fingerprint`.
+decision or reply the task version you read (`version`), a snooze the card's `fingerprint`, a
+spec change decision the proposal you read (`proposal`), a reset-continuation cancel its
+`wait_id`.
 
 ## Routes
 
@@ -61,11 +63,14 @@ RFC 3339.
 | `GET /v1/operator/me` | `teammate` | | `Me`: token id, label, role, scope |
 | `GET /v1/operator/projects` | `teammate` | | `Projects` |
 | `GET /v1/operator/tasks` | `teammate` | query `project`, `status`, `priority`, `title`, `after`, `limit` | `Tasks`, with `next` for the next page |
-| `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task, its latest plan, its last 100 events, its thread |
+| `GET /v1/operator/tasks/{id}` | `teammate` | | `TaskDetail`: the task (with `size`, `requirements`, `owner_session_id`), its latest plan, its last 100 events, its thread, its other `projects`, its `related` links, its `prs` (each with `auto_merge_paused`), the owner session's pending `limit_continue` (`wait_id`, `continue_at`) and live `handoff` id, and a claimed task's `pending_spec_change` (`proposal`, `at`, `reason`, `proposer_agent_id`, the `proposed` specs and the approved `current` ones) |
+| `GET /v1/operator/tasks/{id}/children` | `teammate` | | `Tasks`: its subtasks |
+| `GET /v1/operator/tasks/{id}/events` | `teammate` | query `before` (the previous page's `next`), `limit` (default 100, at most 500) | `Events`: its history, newest first, with `next` for the older page; a `before` that is no event id is a 422 |
+| `GET /v1/operator/tasks/{id}/checks` | `teammate` | | `Checks`: the newest `axl check` run and its rules; `state` is `current`, `stale` (of another head), `none` (a push, no check), `unpushed` or `absent` |
 | `GET /v1/operator/tasks/{id}/dispatch-targets` | `device` | | `DispatchTargets`: eligible live agent sessions and online fleet nodes for this task |
 | `GET /v1/operator/tasks/{id}/merge` | `teammate` | | `MergeStatusView`: whether the stack holding the task's PR is ready to merge, and a run's progress |
 | `GET /v1/operator/backlog/bulk` | `teammate` | query `action` (`start` or `plan`), `ids` (comma-separated, at most 50) | `BulkPreview`: what the action would do to each task; changes nothing |
-| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge` |
+| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge`, a `spec-change` card `pending_spec_change` |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
@@ -96,6 +101,23 @@ RFC 3339.
 | `POST /v1/operator/tasks/{id}/ack` | `device` | none | `TaskView` |
 | `POST /v1/operator/tasks/{id}/mark-done` | `device` | `MarkDone` (`note`, optional): Complete anyway. A delivering task skips its remaining stages, the note posted into its thread first; a task already done is returned as it is | `TaskView` |
 | `POST /v1/operator/tasks/{id}/reopen` | `device` | none: Back to open (force release); an open task is returned as it is | `TaskView` |
+| `POST /v1/operator/tasks/{id}/pr` | `device` | `LinkPr` (`url`); a URL that is no PR is a 422 | `TaskView` |
+| `POST /v1/operator/tasks/{id}/pr/unlink` | `device` | none | `TaskView` |
+| `POST /v1/operator/tasks/{id}/advance` | `device` | none: a delivering task moves to its next enabled stage; else 409 | `TaskView` |
+| `POST /v1/operator/tasks/{id}/recheck` | `device` | none: the delivery engine observes the PR's repo now; 409 without a GitHub source or PR | `Done` |
+| `POST /v1/operator/tasks/{id}/estimate` | `device` | `Estimate` (`size`, `rationale` when it changes, `requirements`) | `TaskView` |
+| `POST /v1/operator/tasks/{id}/projects` | `device` | `AddProject` (`project`: id or key) | `TaskView` |
+| `POST /v1/operator/tasks/{id}/related` | `device` | `AddRelated` (`task`, `kind`: `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`, optional `until`) | `TaskView` |
+| `POST /v1/operator/tasks/{id}/related/{other}/remove` | `device` | none | `TaskView` |
+| `POST /v1/operator/tasks/{id}/parent` | `device` | `SetParent` (`parent`) | `TaskView` |
+| `POST /v1/operator/tasks/{id}/spec-change/approve` | `device` | `SpecChangeDecision` (`proposal`: `pending_spec_change.proposal` as you read it, `note`) | `TaskView`; 409 `spec_change_changed` if stale |
+| `POST /v1/operator/tasks/{id}/spec-change/reject` | `device` | `SpecChangeDecision` | `TaskView` |
+| `POST /v1/operator/tasks/{id}/plan/stop` | `device` | `PlanStop` (`plan`) | `PlanStopped`: `outcome` `stopped`, `already_approved` or `nothing_pending` |
+| `POST /v1/operator/tasks/{id}/limit-continue/cancel` | `device` | `LimitContinueCancel` (`wait_id`) | `Done`; 409 if it already ended |
+| `POST /v1/operator/tasks/{id}/auto-merge` | `device` | `AutoMergePause` (`pr`, optional `repo`, `paused`) | `Done`; 422 while auto-merge is off for the project |
+| `POST /v1/operator/tasks/{id}/auto-merge/approval` | `device` | `AutoMergeApproval` (`pr`, optional `repo`, `approved`): one high-risk PR's approval, or its withdrawal | `Done` |
+| `POST /v1/operator/tasks/{id}/handoff` | `device` | `HandOff` (optional `session`: the `owner_session_id` you read): asks the owner session for a session handoff | `Done`; 409 `owner_changed`, or the refusal in words |
+| `POST /v1/operator/tasks/{id}/handoff/cancel` | `device` | none: cancels the owner session's live handoff | `Done`; 409 if none is live |
 | `POST /v1/operator/messages` | `device` | `SendMessage` (`to`: `project:<id>`, `agent:<id>` or `task:<id>`) | `MessageView` |
 | `POST /v1/operator/inbox/{id}/archive` | `device` | none | `Done` |
 | `POST /v1/operator/needs/hide` | `device` | `NeedsHide` (`key`, `fingerprint`, `for`: `1h`, `4h`, `tomorrow`, `1w` or `dismiss`) | `Done` |

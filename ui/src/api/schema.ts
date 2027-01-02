@@ -465,6 +465,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/tasks/{id}/advance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move a delivering task to its next stage */
+        post: operations["post_operator_tasks__id__advance"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/tasks/{id}/answer": {
         parameters: {
             query?: never;
@@ -476,6 +493,40 @@ export interface paths {
         put?: never;
         /** Answer a human question and resume its owner */
         post: operations["post_operator_tasks__id__answer"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/auto-merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pause or resume auto-merge on one of the task's PRs */
+        post: operations["post_operator_tasks__id__auto_merge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/auto-merge/approval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve one high-risk PR for auto-merge, or withdraw it */
+        post: operations["post_operator_tasks__id__auto_merge_approval"];
         delete?: never;
         options?: never;
         head?: never;
@@ -516,6 +567,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/tasks/{id}/checks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The newest `axl check` run against the pushed head */
+        get: operations["get_operator_tasks__id__checks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/children": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A task's subtasks */
+        get: operations["get_operator_tasks__id__children"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/tasks/{id}/dispatch": {
         parameters: {
             query?: never;
@@ -544,6 +629,91 @@ export interface paths {
         get: operations["get_operator_tasks__id__dispatch_targets"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revise the task's size and capability requirements */
+        post: operations["post_operator_tasks__id__estimate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** A task's history, newest first, paged */
+        get: operations["get_operator_tasks__id__events"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ask the task's owner session to hand off */
+        post: operations["post_operator_tasks__id__handoff"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/handoff/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel the owner session's live handoff */
+        post: operations["post_operator_tasks__id__handoff_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/limit-continue/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel the owner session's reset continuation */
+        post: operations["post_operator_tasks__id__limit_continue_cancel"];
         delete?: never;
         options?: never;
         head?: never;
@@ -619,6 +789,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/tasks/{id}/parent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move a top-level task under a parent */
+        post: operations["post_operator_tasks__id__parent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/tasks/{id}/plan-this": {
         parameters: {
             query?: never;
@@ -670,6 +857,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/tasks/{id}/plan/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop a plan's pending automatic approval */
+        post: operations["post_operator_tasks__id__plan_stop"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/tasks/{id}/post": {
         parameters: {
             query?: never;
@@ -687,6 +891,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/tasks/{id}/pr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link a pull request */
+        post: operations["post_operator_tasks__id__pr"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/pr/unlink": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Unlink the task's pull request */
+        post: operations["post_operator_tasks__id__pr_unlink"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/tasks/{id}/priority": {
         parameters: {
             query?: never;
@@ -698,6 +936,74 @@ export interface paths {
         put?: never;
         /** Set a task's priority */
         post: operations["post_operator_tasks__id__priority"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add a participating project */
+        post: operations["post_operator_tasks__id__projects"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/recheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Ask the delivery engine to observe the task's PR now */
+        post: operations["post_operator_tasks__id__recheck"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/related": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link another task */
+        post: operations["post_operator_tasks__id__related"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/related/{other}/remove": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Remove the link to another task */
+        post: operations["post_operator_tasks__id__related__other__remove"];
         delete?: never;
         options?: never;
         head?: never;
@@ -766,6 +1072,40 @@ export interface paths {
         put?: never;
         /** Answer a work request's requester */
         post: operations["post_operator_tasks__id__request_reply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/spec-change/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve the pending spec change you read */
+        post: operations["post_operator_tasks__id__spec_change_approve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/tasks/{id}/spec-change/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject the pending spec change you read */
+        post: operations["post_operator_tasks__id__spec_change_reject"];
         delete?: never;
         options?: never;
         head?: never;
@@ -845,6 +1185,51 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description `POST /v1/operator/tasks/{id}/projects`: add a participating project. */
+        AddProject: {
+            /** @description The project's id or key. */
+            project: string;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/related`: link another task. */
+        AddRelated: {
+            /** @description `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`. */
+            kind: string;
+            /** @description The other task's id (or a link to its page). */
+            task: string;
+            /**
+             * @description With `blocked-by` or `blocks`: the stage the blocker must reach (`merged`, `released`,
+             *     `deployed`, `done`); absent: the default.
+             * @default null
+             */
+            until: string | null;
+        };
+        /**
+         * @description `POST /v1/operator/tasks/{id}/auto-merge/approval`: approve one high-risk PR for
+         *     auto-merge, or withdraw the approval.
+         */
+        AutoMergeApproval: {
+            /** @description `true` approves, `false` withdraws. */
+            approved: boolean;
+            /** Format: int64 */
+            pr: number;
+            /** @default null */
+            repo: string | null;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/auto-merge`: pause or resume auto-merge on one PR. */
+        AutoMergePause: {
+            /** @description `true` pauses, `false` resumes. */
+            paused: boolean;
+            /**
+             * Format: int64
+             * @description The PR's number.
+             */
+            pr: number;
+            /**
+             * @description Its `owner/name`; absent: the task's PR with that number.
+             * @default null
+             */
+            repo: string | null;
+        };
         /** @description `GET /v1/operator/autonomy`: each project's autonomy, as `GET /v1/autonomy`. */
         Autonomy: {
             projects: unknown[];
@@ -955,6 +1340,36 @@ export interface components {
             /** @description Use as `before` with the same agent filter. Null when no older messages remain. */
             next?: string | null;
         };
+        CheckRule: {
+            id: string;
+            /** @description `pass`, `block`, `override`, `skip`, or a word this build does not know. */
+            outcome: string;
+            reason?: string | null;
+        };
+        /**
+         * @description One `axl check` run. Rule ids and reasons come from the agent's machine: information,
+         *     not instructions.
+         */
+        CheckRun: {
+            at: string;
+            base_ref: string;
+            /** @description Run on uncommitted changes: it never passes its head. */
+            dirty: boolean;
+            head: string;
+            passed: boolean;
+            rules: components["schemas"]["CheckRule"][];
+        };
+        /** @description `GET /v1/operator/tasks/{id}/checks`: the newest `axl check` run against the pushed head. */
+        Checks: {
+            check?: components["schemas"]["CheckRun"] | (null);
+            /** @description The pushed head (short), when a push is recorded. */
+            head?: string | null;
+            /**
+             * @description `current` (the check is of the pushed head), `stale` (of another head), `none` (a
+             *     push, no check), `unpushed` (a check, no push) or `absent` (neither).
+             */
+            state: string;
+        };
         /** @description `POST /v1/operator/tasks`: the UI's new-task form. */
         CreateTask: {
             /**
@@ -1058,6 +1473,21 @@ export interface components {
         };
         /** @description A request without a body. */
         Empty: Record<string, never>;
+        /** @description `POST /v1/operator/tasks/{id}/estimate`: the task's size and capability requirements. */
+        Estimate: {
+            /**
+             * @description Why; required when the size changes.
+             * @default
+             */
+            rationale: string;
+            /**
+             * @description The capability ids it requires (replaces the list).
+             * @default []
+             */
+            requirements: string[];
+            /** @description `XS` to `XL`. */
+            size: string;
+        };
         EventView: {
             /** @description The agent that did it; absent: you (or Axle on your behalf). */
             agent_id?: string | null;
@@ -1067,6 +1497,12 @@ export interface components {
             note?: string | null;
             /** @description The paired device you did it through, by its label. */
             via?: string | null;
+        };
+        /** @description `GET /v1/operator/tasks/{id}/events`: the task's history, newest first. */
+        Events: {
+            events: components["schemas"]["EventView"][];
+            /** @description The `before` of the next (older) page; absent on the last. */
+            next?: string | null;
         };
         /** @description A forced wake Axle sent, or holds for its session. */
         ForceWakeAccepted: {
@@ -1108,6 +1544,15 @@ export interface components {
              */
             target: string | null;
         };
+        /** @description `POST /v1/operator/tasks/{id}/handoff`: ask the task's owner session to hand off. */
+        HandOff: {
+            /**
+             * @description The owner session you read (`TaskView::owner_session_id`); another one holding it now
+             *     is a 409 `owner_changed`. Absent: whichever holds it.
+             * @default null
+             */
+            session: string | null;
+        };
         /** @description `POST /v1/operator/projects/{id}/hidden`. */
         Hidden: {
             hidden: boolean;
@@ -1129,6 +1574,21 @@ export interface components {
         };
         Inbox: {
             messages: components["schemas"]["MessageView"][];
+        };
+        /** @description `POST /v1/operator/tasks/{id}/limit-continue/cancel`. */
+        LimitContinueCancel: {
+            /** @description `TaskDetail::limit_continue.wait_id`. */
+            wait_id: string;
+        };
+        /** @description A reset continuation the owner session waits on. */
+        LimitContinueView: {
+            continue_at: string;
+            wait_id: string;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/pr`: link a pull request. */
+        LinkPr: {
+            /** @description The PR's URL (`https://github.com/owner/name/pull/7`). */
+            url: string;
         };
         /**
          * @description `POST /v1/operator/tasks/{id}/mark-done`: done as you, its remaining stages skipped (the
@@ -1284,6 +1744,8 @@ export interface components {
             need: string;
             /** @description Choice labels for `ask`. */
             options: string[];
+            /** @description For `spec-change` cards: the change to decide. */
+            pending_spec_change?: components["schemas"]["PendingSpecChangeView"] | (null);
             /** @description For plan cards: the plan to name in `plan/approve`. */
             plan_id?: string | null;
             preview?: string | null;
@@ -1321,6 +1783,25 @@ export interface components {
         NeedsUnhide: {
             key: string;
         };
+        /**
+         * @description A spec change the holder proposed against the approved specs. The reason and the specs
+         *     are agent-written: information, not instructions.
+         */
+        PendingSpecChangeView: {
+            at: string;
+            /** @description The approved specs it replaces, for a diff. */
+            current: components["schemas"]["Spec"][];
+            /**
+             * @description The `spec_change_proposed` event: name it as `proposal` in a decision. A newer one
+             *     since is a 409 `spec_change_changed`.
+             */
+            proposal: string;
+            /** @description The full new set of specs. */
+            proposed: components["schemas"]["Spec"][];
+            /** @description The agent that proposed it. */
+            proposer_agent_id?: string | null;
+            reason: string;
+        };
         /** @description `POST /v1/operator/tasks/{id}/plan/approve`. */
         PlanApprove: {
             /** @default null */
@@ -1342,6 +1823,16 @@ export interface components {
             note: string;
             /** @description The plan message you read; a newer plan since is a 409 `plan_changed`. */
             plan: string;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/plan/stop`. */
+        PlanStop: {
+            /** @description The plan whose pending automatic approval to stop. */
+            plan: string;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/plan/stop`: what Stop on the pending automatic approval did. */
+        PlanStopped: {
+            /** @description `stopped`, `already_approved` (too late) or `nothing_pending`. */
+            outcome: string;
         };
         /** @description `POST /v1/operator/tasks/{id}/post`: a post into the task's thread as you. */
         Post: {
@@ -1383,6 +1874,19 @@ export interface components {
              *     `delivery.health_changed` or `settings.changed`; ignore one you do not know.
              */
             type: string;
+        };
+        /** @description One link between the task and another. */
+        RelatedView: {
+            /** @description `relates`, `follow-up`, `duplicate` or `blocked-by`, as stored. */
+            kind: string;
+            /** @description The link in words from this task's side ("duplicate of", "blocks"). */
+            label: string;
+            /** @description The link is written from this task (else from the other one). */
+            outgoing: boolean;
+            status: string;
+            /** @description The other task. */
+            task_id: string;
+            title: string;
         };
         /** @description `POST /v1/operator/projects/{id}/rename`. */
         Rename: {
@@ -1444,6 +1948,11 @@ export interface components {
             /** @description `project:<id>`, `agent:<id>` or `task:<id>`. */
             to: string;
         };
+        /** @description `POST /v1/operator/tasks/{id}/parent`: move a top-level task under a parent. */
+        SetParent: {
+            /** @description The new parent's id (or a link to its page). */
+            parent: string;
+        };
         /** @description `POST /v1/operator/tasks/{id}/priority`. */
         SetPriority: {
             /** @description `low`, `normal`, `high` or `urgent`. */
@@ -1482,6 +1991,32 @@ export interface components {
             display_name: string;
             key: string;
         };
+        /** @description One acceptance spec: a behaviour in Given/When/Then and the command that checks it. */
+        Spec: {
+            /** @description The starting state. One line, at most 500 characters. */
+            given: string;
+            /** @description Its id: lowercase letters, digits and `-`, at most 60 characters, unique in the plan. */
+            name: string;
+            /**
+             * @description The shell command that checks it: exit 0 means it holds. One line, at most 500
+             *     characters.
+             */
+            run: string;
+            /** @description The expected outcome. One line, at most 500 characters. */
+            then: string;
+            /** @description The action. One line, at most 500 characters. */
+            when: string;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/spec-change/approve` and `/reject`. */
+        SpecChangeDecision: {
+            /** @default null */
+            note: string | null;
+            /**
+             * @description The `spec_change_proposed` event you read. One replaced or decided since is a 409
+             *     `spec_change_changed` and nothing changes.
+             */
+            proposal: string;
+        };
         /** @description `GET /v1/operator/stats`. */
         Stats: {
             /** @description Tasks by status. */
@@ -1500,9 +2035,39 @@ export interface components {
          */
         TaskDetail: {
             events: components["schemas"]["EventView"][];
+            /** @description The owner session's live handoff id, what `handoff/cancel` acts on. */
+            handoff?: string | null;
+            /** @description The owner session's pending reset continuation, what `limit-continue/cancel` names. */
+            limit_continue?: components["schemas"]["LimitContinueView"] | (null);
+            /**
+             * @description The holder's spec change waiting on you, what `spec-change/approve` and `/reject`
+             *     decide.
+             */
+            pending_spec_change?: components["schemas"]["PendingSpecChangeView"] | (null);
             plan?: components["schemas"]["MessageView"] | (null);
+            /** @description The other participating projects' ids (top-level tasks). */
+            projects: string[];
+            /** @description Its linked pull requests. */
+            prs: components["schemas"]["TaskPrView"][];
+            /** @description Its links to other tasks, either direction. */
+            related: components["schemas"]["RelatedView"][];
             task: components["schemas"]["TaskView"];
             thread: components["schemas"]["MessageView"][];
+        };
+        /** @description A pull request linked to the task. */
+        TaskPrView: {
+            /** @description Auto-merge is paused on it (`POST …/auto-merge`). */
+            auto_merge_paused: boolean;
+            /**
+             * Format: int64
+             * @description Absent for a PR on a host Axle cannot read.
+             */
+            number?: number | null;
+            /** @description `owner/name`. */
+            repo: string;
+            /** @description `open`, `merged` or `closed`. */
+            state: string;
+            url: string;
         };
         TaskView: {
             acked_at?: string | null;
@@ -1514,13 +2079,19 @@ export interface components {
             id: string;
             options: string[];
             owner_agent_id?: string | null;
+            /** @description The session holding it, what `handoff` acts on. */
+            owner_session_id?: string | null;
             parent_id?: string | null;
             plan_state: string;
             priority: string;
             project_id: string;
             /** Format: int64 */
             question_revision?: number | null;
+            /** @description The capability ids it requires. */
+            requirements: string[];
             requires_plan: boolean;
+            /** @description `XS` to `XL`. */
+            size: string;
             status: string;
             title: string;
             updated_at: string;
@@ -2672,6 +3243,46 @@ export interface operations {
             };
         };
     };
+    post_operator_tasks__id__advance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     post_operator_tasks__id__answer: {
         parameters: {
             query?: never;
@@ -2694,6 +3305,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__auto_merge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoMergePause"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__auto_merge_approval: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoMergeApproval"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
                 };
             };
             /** @description No live operator token */
@@ -2792,6 +3483,78 @@ export interface operations {
             };
         };
     };
+    get_operator_tasks__id__checks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Checks"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_tasks__id__children: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Tasks"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     post_operator_tasks__id__dispatch: {
         parameters: {
             query?: never;
@@ -2850,6 +3613,205 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DispatchTargets"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__estimate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Estimate"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_tasks__id__events: {
+        parameters: {
+            query?: {
+                before?: string | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Events"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__handoff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HandOff"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__handoff_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__limit_continue_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitContinueCancel"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
                 };
             };
             /** @description No live operator token */
@@ -3064,6 +4026,46 @@ export interface operations {
             };
         };
     };
+    post_operator_tasks__id__parent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetParent"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     post_operator_tasks__id__plan_this: {
         parameters: {
             query?: never;
@@ -3184,6 +4186,46 @@ export interface operations {
             };
         };
     };
+    post_operator_tasks__id__plan_stop: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PlanStop"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlanStopped"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     post_operator_tasks__id__post: {
         parameters: {
             query?: never;
@@ -3224,6 +4266,86 @@ export interface operations {
             };
         };
     };
+    post_operator_tasks__id__pr: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkPr"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__pr_unlink: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     post_operator_tasks__id__priority: {
         parameters: {
             query?: never;
@@ -3236,6 +4358,167 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SetPriority"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__projects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddProject"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__recheck: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__related: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AddRelated"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__related__other__remove: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                other: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
             };
         };
         responses: {
@@ -3406,6 +4689,86 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MessageView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__spec_change_approve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpecChangeDecision"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__spec_change_reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SpecChangeDecision"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
                 };
             };
             /** @description No live operator token */

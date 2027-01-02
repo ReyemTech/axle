@@ -890,6 +890,9 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/projects", "teammate"),
     ("get", "/v1/operator/tasks", "teammate"),
     ("get", "/v1/operator/tasks/{id}", "teammate"),
+    ("get", "/v1/operator/tasks/{id}/children", "teammate"),
+    ("get", "/v1/operator/tasks/{id}/events", "teammate"),
+    ("get", "/v1/operator/tasks/{id}/checks", "teammate"),
     ("get", "/v1/operator/tasks/{id}/dispatch-targets", "device"),
     ("get", "/v1/operator/tasks/{id}/merge", "teammate"),
     ("get", "/v1/operator/backlog/bulk", "teammate"),
@@ -924,6 +927,43 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/tasks/{id}/mark-done", "device"),
     ("post", "/v1/operator/tasks/{id}/reopen", "device"),
     ("post", "/v1/operator/tasks/{id}/answer", "device"),
+    ("post", "/v1/operator/tasks/{id}/pr", "device"),
+    ("post", "/v1/operator/tasks/{id}/pr/unlink", "device"),
+    ("post", "/v1/operator/tasks/{id}/advance", "device"),
+    ("post", "/v1/operator/tasks/{id}/recheck", "device"),
+    ("post", "/v1/operator/tasks/{id}/estimate", "device"),
+    ("post", "/v1/operator/tasks/{id}/projects", "device"),
+    ("post", "/v1/operator/tasks/{id}/related", "device"),
+    (
+        "post",
+        "/v1/operator/tasks/{id}/related/{other}/remove",
+        "device",
+    ),
+    ("post", "/v1/operator/tasks/{id}/parent", "device"),
+    (
+        "post",
+        "/v1/operator/tasks/{id}/spec-change/approve",
+        "device",
+    ),
+    (
+        "post",
+        "/v1/operator/tasks/{id}/spec-change/reject",
+        "device",
+    ),
+    ("post", "/v1/operator/tasks/{id}/plan/stop", "device"),
+    (
+        "post",
+        "/v1/operator/tasks/{id}/limit-continue/cancel",
+        "device",
+    ),
+    ("post", "/v1/operator/tasks/{id}/auto-merge", "device"),
+    (
+        "post",
+        "/v1/operator/tasks/{id}/auto-merge/approval",
+        "device",
+    ),
+    ("post", "/v1/operator/tasks/{id}/handoff", "device"),
+    ("post", "/v1/operator/tasks/{id}/handoff/cancel", "device"),
     ("post", "/v1/operator/messages", "device"),
     ("post", "/v1/operator/inbox/{id}/archive", "device"),
     ("post", "/v1/operator/needs/hide", "device"),
@@ -949,6 +989,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
 /// names nothing): what the probes below send.
 fn probe(path: &str) -> String {
     path.replace("{id}", &uuid::Uuid::now_v7().to_string())
+        .replace("{other}", &uuid::Uuid::now_v7().to_string())
 }
 
 /// Whether the router has the route: an unmatched path is a bare 404 (no JSON), a matched
@@ -3303,3 +3344,395 @@ async fn a_second_forced_wake_within_a_minute_is_refused() {
     let (status, body) = app.force(&device, task, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// A task the human created in `project`.
+async fn human_task(app: &App, project: ProjectId, title: &str) -> TaskId {
+    app.state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: project,
+                title: title.into(),
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+// The task page's panels (`docs/operator-api.md`): links, parent, projects, estimate,
+// history paging, checks and the delivery actions, as the human via a device; a teammate
+// reads them and is refused the writes.
+stream_matrix!(
+    task_page_panels_are_the_humans_via_the_device,
+    untuned,
+    |app: App| async move {
+        let infra = app.agent(INFRA, "mac").await.agent.project_id.unwrap();
+        let web = app.agent(WEB, "mini").await.agent.project_id.unwrap();
+        let device = app.paired("pixel").await;
+        let viewer = app.operator("viewer", OperatorRole::Teammate).await;
+        let a = human_task(&app, infra, "Rotate the keys").await;
+        let b = human_task(&app, infra, "Audit the vault").await;
+        let at = |id: TaskId, what: &str| format!("/v1/operator/tasks/{id}/{what}");
+        let post = |path: String, token: String, body: Value| {
+            let app = &app;
+            async move { app.call("POST", &path, Some(&token), Some(body)).await }
+        };
+        let detail = |id: TaskId| {
+            let app = &app;
+            let device = device.clone();
+            async move {
+                let (status, d) = app
+                    .call(
+                        "GET",
+                        &format!("/v1/operator/tasks/{id}"),
+                        Some(&device),
+                        None,
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{d}");
+                d
+            }
+        };
+
+        // A teammate reads, and is refused every write.
+        let (status, body) = post(
+            at(a, "related"),
+            viewer.clone(),
+            json!({"task": b.to_string(), "kind": "relates"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"], "insufficient_role");
+
+        // Related: added, refused with a kind it does not know, removed.
+        let (status, body) = post(
+            at(a, "related"),
+            device.clone(),
+            json!({"task": b.to_string(), "kind": "relates"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let d = detail(a).await;
+        assert_eq!(d["related"][0]["task_id"], b.to_string(), "{d}");
+        assert_eq!(d["related"][0]["kind"], "relates");
+        let (status, body) = post(
+            at(a, "related"),
+            device.clone(),
+            json!({"task": b.to_string(), "kind": "sibling"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = post(
+            at(a, &format!("related/{b}/remove")),
+            device.clone(),
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(detail(a).await["related"].as_array().unwrap().is_empty());
+
+        // Parent, then the parent's children; a task is never its own parent.
+        let (status, body) = post(
+            at(b, "parent"),
+            device.clone(),
+            json!({"parent": a.to_string()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["parent_id"], a.to_string());
+        let (status, kids) = app
+            .call("GET", &at(a, "children"), Some(&viewer), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{kids}");
+        assert_eq!(kids["tasks"][0]["id"], b.to_string(), "{kids}");
+        let (status, body) = post(
+            at(a, "parent"),
+            device.clone(),
+            json!({"parent": a.to_string()}),
+        )
+        .await;
+        assert!(status.is_client_error(), "{status} {body}");
+        let (status, _) = app
+            .call("GET", &at(TaskId::new(), "children"), Some(&viewer), None)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A participating project, by key; an unknown one is a 404.
+        let (status, body) = post(at(a, "projects"), device.clone(), json!({"project": WEB})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(detail(a).await["projects"], json!([web.to_string()]));
+        let (status, _) = post(
+            at(a, "projects"),
+            device.clone(),
+            json!({"project": "github.com/acme/none"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Estimate: a new size with its rationale; a size it does not know is a 422.
+        let (status, body) = post(
+            at(a, "estimate"),
+            device.clone(),
+            json!({"size": "L", "rationale": "three services", "requirements": ["rust"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["size"], "L");
+        assert_eq!(body["requirements"], json!(["rust"]));
+        let (status, _) = post(
+            at(a, "estimate"),
+            device.clone(),
+            json!({"size": "huge", "rationale": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // History pages newest first, each event once; a cursor it cannot read is a 422.
+        let total = detail(a).await["events"].as_array().unwrap().len();
+        assert!(total >= 3, "{total}");
+        let mut seen = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let q = before
+                .as_ref()
+                .map_or(String::new(), |b| format!("&before={b}"));
+            let (status, page) = app
+                .call(
+                    "GET",
+                    &format!("{}?limit=2{q}", at(a, "events")),
+                    Some(&viewer),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for e in page["events"].as_array().unwrap() {
+                seen.push(e["id"].as_str().unwrap().to_string());
+            }
+            match page["next"].as_str() {
+                Some(n) => before = Some(n.to_string()),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), total);
+        let (status, _) = app
+            .call(
+                "GET",
+                &format!("{}?before=nope", at(a, "events")),
+                Some(&viewer),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // Checks: none recorded.
+        let (status, checks) = app.call("GET", &at(a, "checks"), Some(&viewer), None).await;
+        assert_eq!(status, StatusCode::OK, "{checks}");
+        assert_eq!(checks["state"], "absent");
+
+        // Delivery: a URL that is no PR is a 422; Recheck without a GitHub source and
+        // Advance off delivery are 409s.
+        let (status, body) = post(at(a, "pr"), device.clone(), json!({"url": "not a pr"})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = post(at(a, "recheck"), device.clone(), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = post(at(a, "advance"), device.clone(), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // Stale guards: a spec change that is not the pending one, a plan with nothing
+        // pending, a continuation or handoff without an owner session.
+        let (status, body) = post(
+            at(a, "spec-change/approve"),
+            device.clone(),
+            json!({"proposal": uuid::Uuid::now_v7().to_string()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "spec_change_changed");
+        let (status, body) = post(
+            at(a, "plan/stop"),
+            device.clone(),
+            json!({"plan": uuid::Uuid::now_v7().to_string()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["outcome"], "nothing_pending");
+        let (status, body) = post(
+            at(a, "limit-continue/cancel"),
+            device.clone(),
+            json!({"wait_id": "w1"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = post(at(a, "handoff"), device.clone(), json!({})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let (status, body) = post(
+            at(a, "auto-merge"),
+            device.clone(),
+            json!({"pr": 7, "paused": true}),
+        )
+        .await;
+        assert!(status.is_client_error(), "{status} {body}");
+    }
+);
+
+// Hand off: the owner session is asked, only the one you read; its live handoff is then
+// on the task and Cancel ends it once.
+stream_matrix!(
+    a_task_hands_off_its_owner_session,
+    untuned,
+    |app: App| async move {
+        let agent = app.agent(INFRA, "mac").await;
+        let device = app.paired("pixel").await;
+        let id = human_task(&app, agent.agent.project_id.unwrap(), "Rotate the keys").await;
+        app.state.tasks.claim(&agent, id).await.unwrap();
+        let at = |what: &str| format!("/v1/operator/tasks/{id}/{what}");
+        let (status, body) = app
+            .call(
+                "POST",
+                &at("handoff"),
+                Some(&device),
+                Some(json!({"session": SessionId::new().to_string()})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "owner_changed");
+        let (status, body) = app
+            .call(
+                "POST",
+                &at("handoff"),
+                Some(&device),
+                Some(json!({"session": agent.session.id.to_string()})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, d) = app
+            .call(
+                "GET",
+                &format!("/v1/operator/tasks/{id}"),
+                Some(&device),
+                None,
+            )
+            .await;
+        assert!(d["handoff"].is_string(), "{d}");
+        assert_eq!(d["task"]["owner_session_id"], agent.session.id.to_string());
+        let (status, body) = app
+            .call("POST", &at("handoff/cancel"), Some(&device), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = app
+            .call("POST", &at("handoff/cancel"), Some(&device), None)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+);
+
+fn spec(then: &str) -> axle::service::specs::Spec {
+    axle::service::specs::Spec {
+        name: "keys-rotate".into(),
+        given: "an old key".into(),
+        when: "the job runs".into(),
+        then: then.into(),
+        run: "true".into(),
+    }
+}
+
+// A spec change the holder proposes is on the task and its Needs you card, with both sets
+// of specs; approving the proposal read replaces the approved specs.
+stream_matrix!(
+    a_pending_spec_change_is_read_then_approved,
+    untuned,
+    |app: App| async move {
+        let agent = app.agent(INFRA, "mac").await;
+        let device = app.paired("pixel").await;
+        let id = app
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: agent.agent.project_id.unwrap(),
+                    title: "Rotate the keys".into(),
+                    requires_plan: Some(true),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap()
+            .id;
+        app.state.tasks.claim(&agent, id).await.unwrap();
+        let (_, plan) = app
+            .state
+            .tasks
+            .propose_plan_on(
+                &agent,
+                id,
+                "1. rotate".into(),
+                None,
+                None,
+                vec![spec("a new key")],
+            )
+            .await
+            .unwrap();
+        let task = format!("/v1/operator/tasks/{id}");
+        let (status, body) = app
+            .call(
+                "POST",
+                &format!("{task}/plan/approve"),
+                Some(&device),
+                Some(json!({"plan": plan.id.to_string()})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, detail) = app.call("GET", &task, Some(&device), None).await;
+        assert_eq!(detail["pending_spec_change"], Value::Null, "{detail}");
+
+        app.state
+            .tasks
+            .propose_spec_change(
+                &agent,
+                id,
+                "the key lives in the vault".into(),
+                vec![spec("a vault key")],
+            )
+            .await
+            .unwrap();
+        let (status, detail) = app.call("GET", &task, Some(&device), None).await;
+        assert_eq!(status, StatusCode::OK, "{detail}");
+        let change = &detail["pending_spec_change"];
+        assert_eq!(change["reason"], "the key lives in the vault", "{change}");
+        assert_eq!(change["proposer_agent_id"], agent.agent.id.to_string());
+        assert_eq!(change["proposed"][0]["then"], "a vault key");
+        assert_eq!(change["current"][0]["then"], "a new key");
+        let proposal = change["proposal"].as_str().unwrap().to_string();
+        let (_, needs) = app
+            .call("GET", "/v1/operator/needs", Some(&device), None)
+            .await;
+        let card = needs["needs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["need"] == "spec-change")
+            .unwrap_or_else(|| panic!("a spec-change card: {needs}"));
+        assert_eq!(card["pending_spec_change"]["proposal"], proposal.as_str());
+
+        let (status, body) = app
+            .call(
+                "POST",
+                &format!("{task}/spec-change/approve"),
+                Some(&device),
+                Some(json!({"proposal": proposal})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, detail) = app.call("GET", &task, Some(&device), None).await;
+        assert_eq!(detail["pending_spec_change"], Value::Null, "{detail}");
+        let events = app.state.store.task_events(id).await.unwrap();
+        let approved = axle::service::specs::approved(&events)
+            .map(axle::service::specs::of)
+            .unwrap();
+        assert_eq!(approved[0].then, "a vault key");
+    }
+);

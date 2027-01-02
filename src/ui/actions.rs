@@ -14,8 +14,8 @@ use super::task_page::{LinkForm, TaskQuery, render_task_page, render_task_page_w
 use super::views::{UiError, UiResult};
 use crate::domain::Adoption;
 use crate::domain::{
-    Actor, Address, DeliveryStage, Importance, LinkKind, MessageId, Priority, ProjectId, ScopeId,
-    Task, TaskId, TokenId, clean_display_name,
+    Actor, Address, DeliveryStage, Importance, MessageId, Priority, ProjectId, ScopeId, Task,
+    TaskId, TokenId, clean_display_name,
 };
 use crate::http::AppState;
 use crate::service::auth::AuthError;
@@ -47,6 +47,20 @@ pub(crate) fn message_error(e: MessageError) -> UiError {
         | MessageError::TaskNeedsHuman
         | MessageError::BadSettle(_)) => UiError::Invalid(capitalise(&e.to_string())),
         MessageError::Store(e) => e.into(),
+    }
+}
+
+impl From<crate::service::task_page::ActionError> for UiError {
+    fn from(e: crate::service::task_page::ActionError) -> Self {
+        use crate::service::task_page::ActionError;
+        match e {
+            ActionError::NotFound(m) => UiError::NotFound(m),
+            ActionError::Invalid(m) => UiError::Invalid(m),
+            ActionError::Conflict(m) => UiError::Conflict(m),
+            ActionError::Internal(m) => UiError::Internal(m),
+            ActionError::Task(e) => task_error(e),
+            ActionError::Store(e) => e.into(),
+        }
     }
 }
 
@@ -694,8 +708,6 @@ pub async fn revise_estimate(
     Form(form): Form<EstimateForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let size = crate::service::sizing::parse_size(&form.size)
-        .map_err(|e| UiError::Invalid(e.to_string()))?;
     let requirements: Vec<String> = form
         .requirements
         .split([',', '\n'])
@@ -703,29 +715,10 @@ pub async fn revise_estimate(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    crate::service::sizing::parse_requirements(&requirements)
-        .map_err(|e| UiError::Invalid(e.to_string()))?;
-    let sizing =
-        crate::service::sizing::SizingService::new(state.store.clone(), state.clock.clone())
-            .with_events(
-                state.bus.clone(),
-                crate::delivery::engine::github::github_host(&state.config.github.api_url),
-            );
-    let current = state
-        .store
-        .get_task(id)
-        .await?
-        .ok_or(UiError::NotFound("No such task."))?;
-    if current.size != size {
-        sizing
-            .revise_estimate(Caller::Human, id, size, &form.rationale)
-            .await
-            .map_err(|e| UiError::Invalid(e.to_string()))?;
-    }
-    sizing
-        .set_requirements(Caller::Human, id, &requirements)
-        .await
-        .map_err(|e| UiError::Invalid(e.to_string()))?;
+    state
+        .task_page()
+        .revise_estimate(id, &form.size, &form.rationale, &requirements)
+        .await?;
     Ok(see_other(&format!("/ui/tasks/{id}")))
 }
 
@@ -787,34 +780,11 @@ pub async fn add_related(
     Form(form): Form<RelatedForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let result = async {
-        let target = pasted_task(&form.task)?;
-        let kind: LinkKind = form.kind.trim().parse().map_err(|_| {
-            UiError::Invalid(
-                "A link is relates, follow-up, duplicate, blocked-by or blocks.".into(),
-            )
-        })?;
-        let until: Vec<(TaskId, crate::domain::DependUntil)> = match form.until.trim() {
-            "" => Vec::new(),
-            raw => {
-                let until = raw.parse().map_err(|_| {
-                    UiError::Invalid("Wait for merged, released, deployed or done.".into())
-                })?;
-                if kind.stored().0 != LinkKind::BlockedBy {
-                    return Err(UiError::Invalid(
-                        "A stage to wait for goes only with blocked by or blocking.".into(),
-                    ));
-                }
-                vec![(target, until)]
-            }
-        };
-        state
-            .tasks
-            .relate_with(Caller::Human, id, &[(target, kind)], &[], &until)
-            .await
-            .map_err(task_error)
-    }
-    .await;
+    let result: UiResult<()> = state
+        .task_page()
+        .add_related(id, &form.task, &form.kind, &form.until)
+        .await
+        .map_err(UiError::from);
     let (status, why) = match result {
         Ok(_) => return Ok(see_other(&format!("/ui/tasks/{id}"))),
         Err(UiError::Invalid(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why),
@@ -832,15 +802,6 @@ pub async fn add_related(
     Ok((status, page).into_response())
 }
 
-/// A task id typed or pasted by the human: a bare id or a link to its page.
-fn pasted_task(raw: &str) -> UiResult<TaskId> {
-    let raw = raw.trim().trim_end_matches('/');
-    let raw = raw.split(['?', '#']).next().unwrap_or_default();
-    let raw = raw.rsplit('/').next().unwrap_or_default();
-    opt_id(raw, "task id")?
-        .ok_or_else(|| UiError::Invalid("Give the other task's id or link.".into()))
-}
-
 #[derive(Deserialize)]
 pub struct ParentForm {
     /// The new parent: its id, or a link to its page.
@@ -855,7 +816,7 @@ pub async fn move_under(
     Form(form): Form<ParentForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let parent = pasted_task(&form.parent)?;
+    let parent = crate::service::task_page::pasted_task(&form.parent)?;
     state
         .tasks
         .move_under(Caller::Human, id, parent)
@@ -1135,25 +1096,10 @@ pub async fn recheck(
     Path(id): Path<String>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let repo = state
-        .store
-        .task_pr(id)
-        .await?
-        .filter(|pr| pr.number.is_some())
-        .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo));
-    let refusal = match (&state.engine_handle, repo) {
-        (None, _) => {
-            "The GitHub source is off: set AXL_GITHUB_TOKEN (or a GitHub App) and restart the server."
-        }
-        (Some(_), None) => "This task has no GitHub pull request to recheck.",
-        (Some(_), Some(repo)) => {
-            let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-            state
-                .bus
-                .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
-                .await?;
-            return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
-        }
+    let refusal = match state.task_page().recheck(id).await {
+        Ok(()) => return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1"))),
+        Err(crate::service::task_page::ActionError::Conflict(why)) => why,
+        Err(e) => return Err(e.into()),
     };
     let page = render_task_page(
         &state,
@@ -2338,23 +2284,10 @@ pub async fn cancel_limit_continue(
     Form(form): Form<CancelLimitContinueForm>,
 ) -> UiResult<Response> {
     let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
-    let task = state
-        .store
-        .get_task(id)
-        .await?
-        .ok_or(UiError::NotFound("No such task."))?;
-    let session = task
-        .owner_session_id
-        .ok_or(UiError::Conflict("This task has no owning session.".into()))?;
-    if !state
-        .store
-        .cancel_limit_continue(session, &form.wait_id, state.clock.now())
-        .await?
-    {
-        return Err(UiError::Conflict(
-            "That continuation has already ended.".into(),
-        ));
-    }
+    state
+        .task_page()
+        .cancel_limit_continue(id, &form.wait_id)
+        .await?;
     Ok(see_other(&format!("/ui/tasks/{id}")))
 }
 
