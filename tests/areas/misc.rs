@@ -100,7 +100,10 @@ fn every_test_file_is_in_an_area() {
 #[test]
 fn operator_handlers_never_use_ui() {
     // shortcut: the Needs-you card builder is still UI code; drop these once it is a service.
-    const NOT_MOVED_YET: [&str; 6] = [
+    const NOT_MOVED_YET: [&str; 7] = [
+        // Not a helper: the `/ui/api` event stream checks the UI session cookie it is
+        // authenticated by, and session handling belongs to the UI.
+        "crate::ui::still_live",
         "crate::ui::views::UiError",
         "crate::ui::needs::shown",
         "crate::ui::needs::Need::",
