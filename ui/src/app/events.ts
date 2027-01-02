@@ -24,8 +24,15 @@ export function invalidationsFor(event: PublicEvent): QueryKey[] {
         queryKeys.stats(),
       ];
     case "message.created":
-      // The event names the message, not its task: every open thread re-reads.
-      return [queryKeys.inbox(), queryKeys.chats(), queryKeys.thread(), queryKeys.stats()];
+      // The event names the message, not its task: every open thread re-reads. A message to
+      // you can become a Needs you reply card.
+      return [
+        queryKeys.inbox(),
+        queryKeys.chats(),
+        queryKeys.thread(),
+        queryKeys.stats(),
+        queryKeys.needs(),
+      ];
     case "request.created":
     case "request.decided":
       return [queryKeys.needs(), ...of(task)];

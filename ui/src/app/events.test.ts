@@ -20,6 +20,7 @@ describe("invalidationsFor", () => {
       queryKeys.chats(),
       queryKeys.thread(),
       queryKeys.stats(),
+      queryKeys.needs(),
     ]);
     for (const type of ["request.created", "request.decided"])
       expect(invalidationsFor({ type, data: { task: "t2" } })).toEqual([

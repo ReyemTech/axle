@@ -703,7 +703,7 @@ classic. Today that is **Usage** (`/ui/usage`).
   React pages that have a filter, a list or a form.
 - **Live updates.** Each React page holds one event stream (`/ui/api/v1/operator/events`).
   An event re-reads only what it touches (a task change: that task, the lists, Needs you and
-  the counts; a message: the inbox, the chats, the threads and the counts; and so on), a
+  the counts; a message: the inbox, the chats, the threads, Needs you and the counts; and so on), a
   burst at most once per quarter second. If the connection drops, a line under the bar says
   **Live updates paused: reconnecting**; it reconnects by itself (backing off to every 30
   seconds) and then re-reads everything. After you log out in another tab the page goes to
