@@ -448,7 +448,8 @@ and in `GET /v1/openapi.json`. What a device does through it is recorded as you,
 device's token: the task page's history says "you, via <device>". The task page's panels
 (subtasks, history paging, checks, PR links, delivery stage, estimate, links, parent,
 projects, spec changes, reset continuations, auto-merge pauses and hand-off) have routes of
-their own under `/v1/operator/tasks/{id}/`.
+their own under `/v1/operator/tasks/{id}/`. The board is one read (`GET /v1/operator/board`), and
+the Queue has its ranking (`GET /v1/operator/queue`, `POST /v1/operator/queue/rank`).
 
 ### `GET /v1/settings`
 

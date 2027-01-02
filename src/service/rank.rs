@@ -162,6 +162,37 @@ pub async fn queue(
         .collect())
 }
 
+/// A keyboard or touch move within a Queue group ("Move to…"), instead of a drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Position {
+    Top,
+    Up,
+    Down,
+    Bottom,
+}
+
+/// The `(after, before)` neighbours that move `id` to `to` within `group` (its priority's
+/// task ids as the Queue shows them), for [`move_task`]; `None` when `id` is not in `group`,
+/// `Some(None)` when it is already there (nothing to do).
+pub fn neighbours(
+    group: &[TaskId],
+    id: TaskId,
+    to: Position,
+) -> Option<Option<(Option<TaskId>, Option<TaskId>)>> {
+    let i = group.iter().position(|t| *t == id)?;
+    let at = |j: Option<usize>| j.and_then(|j| group.get(j)).copied();
+    let last = group.len() - 1;
+    Some(match to {
+        Position::Top | Position::Up if i == 0 => None,
+        Position::Down | Position::Bottom if i == last => None,
+        Position::Top => Some((None, at(Some(0)))),
+        Position::Up => Some((at(i.checked_sub(2)), at(Some(i - 1)))),
+        Position::Down => Some((at(Some(i + 1)), at(Some(i + 2)))),
+        Position::Bottom => Some((at(Some(last)), None)),
+    })
+}
+
 /// Why a rank change was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum RankError {
@@ -326,6 +357,35 @@ pub async fn clear(store: &dyn Store, id: TaskId) -> Result<Task, RankError> {
         });
     }
     store.get_task(id).await?.ok_or(RankError::NotFound)
+}
+
+/// Clears the rank of open task `id` only (the Queue's clear): a task that is not open, or
+/// that left the queue for the backlog while the clear ran, is `NotOpen` with its rank
+/// kept. The store's rank guard admits open and backlog tasks alike, so the clear expects
+/// the rank it read, and a park that won the race gets its rank back (unless something set
+/// another since).
+pub async fn clear_open(store: &dyn Store, id: TaskId) -> Result<Task, RankError> {
+    let task = store.get_task(id).await?.ok_or(RankError::NotFound)?;
+    if task.status != TaskStatus::Open {
+        return Err(RankError::NotOpen);
+    }
+    let had = task.rank.clone();
+    if !store
+        .set_task_ranks(&[(id, None)], &[(id, had.clone())], Some(task.priority))
+        .await?
+    {
+        return Err(RankError::Stale);
+    }
+    let now = store.get_task(id).await?.ok_or(RankError::NotFound)?;
+    if now.status != TaskStatus::Open {
+        if had.is_some() {
+            store
+                .set_task_ranks(&[(id, had)], &[(id, None)], None)
+                .await?;
+        }
+        return Err(RankError::NotOpen);
+    }
+    Ok(now)
 }
 
 /// `n` ascending rank keys of one width, spread evenly with room between them and none
@@ -554,6 +614,36 @@ pub async fn groups(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neighbours_of_each_position() {
+        let [a, b, c, d] = [(); 4].map(|_| TaskId::new());
+        let g = [a, b, c, d];
+        assert_eq!(
+            neighbours(&g, c, Position::Top),
+            Some(Some((None, Some(a))))
+        );
+        assert_eq!(
+            neighbours(&g, c, Position::Up),
+            Some(Some((Some(a), Some(b))))
+        );
+        assert_eq!(neighbours(&g, b, Position::Up), Some(Some((None, Some(a)))));
+        assert_eq!(
+            neighbours(&g, b, Position::Down),
+            Some(Some((Some(c), Some(d))))
+        );
+        assert_eq!(
+            neighbours(&g, c, Position::Down),
+            Some(Some((Some(d), None)))
+        );
+        assert_eq!(
+            neighbours(&g, a, Position::Bottom),
+            Some(Some((Some(d), None)))
+        );
+        assert_eq!(neighbours(&g, a, Position::Up), Some(None));
+        assert_eq!(neighbours(&g, d, Position::Bottom), Some(None));
+        assert_eq!(neighbours(&g, TaskId::new(), Position::Top), None);
+    }
 
     fn ok(k: &str) {
         assert!(!k.is_empty() && !k.ends_with('0'), "{k}");

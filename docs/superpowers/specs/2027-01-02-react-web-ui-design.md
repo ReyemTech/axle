@@ -237,7 +237,7 @@ This replaces the base design's decision 3A (keep `app.css`, no Tailwind).
 | Web status | Dropped in v5 | Base UI is shadcn's default since July 2026; Radix still supported | Maintained |
 | Strict CSP | Needs RNW runtime styles | `CSPProvider disableStyleElements` (Base UI 1.6.0) stops its three `<style>` injections (ScrollArea, Select, PasswordField); no nonce needed | Unverified; no CSP docs found |
 | Styling | uniwind classes | Tailwind 4, static CSS file | Tailwind 4, all styles hand-written |
-| Accessibility | via react-aria | Good keyboard and ARIA | Best, including keyboard drag and drop |
+| Accessibility | via react-aria | Good keyboard and ARIA | Best, including keyboard drag and drop (its drag and drop fails the CSP rule; see step 7 below) |
 | Density | Touch sizes (`min-h-11`) | We own the files, so tokens set every size | Same |
 | Shared with mobile | Components, in theory | Tokens, API types, query keys | Same |
 | Matches HivePipe web | No | Yes (shadcn, Tailwind 4, lucide) | No |
@@ -249,7 +249,30 @@ CSP details:
 - **Inline style attributes.** Base UI docs say `style-src-attr` governs pre-rendered HTML, not styles set by client JavaScript. The app is client-rendered, so positioning styles on popovers are allowed. The Playwright CSP spec proves this per page.
 - **Banned:** `sonner` (HivePipe web uses it; from memory it injects a `<style>` at import, unverified). Use Base UI Toast.
 - **Tailwind 4** compiles to one static CSS file at build time.
-- **Drag and drop** (Board, Queue) is chosen at step 7. Candidates are dnd-kit and RAC's drag and drop; both unverified for CSP.
+- **Drag and drop** (Board, Queue): dnd-kit, chosen at step 7 (below).
+
+### Drag and drop: dnd-kit (step 7)
+
+A spike put a three-row sortable list of each candidate in the gallery and served the
+build under `PAGE_CSP` (`vite preview`), checked in Chrome with a `securitypolicyviolation`
+listener and a `MutationObserver` for added `<style>` nodes, then a keyboard drag. The
+gallery's `@csp` Playwright spec (`ui/e2e/csp.spec.ts`) now repeats it for dnd-kit: a
+keyboard drag and a "Move to…", with no violation.
+
+| | `@dnd-kit/core` 6.3.1 + `sortable` 10.0.0 | `react-aria-components` 1.23.0 GridList dnd |
+|---|---|---|
+| (a) Strict CSP | Clean: no `<style>` added at load or during a drag, no violation. Moves go through the `style` prop (CSSOM), which `style-src 'self'` allows | Fails: adds `<style id="react-aria-pressable-style">` to `<head>` at load, and has no switch to turn it off |
+| (b) Keyboard drag | Works: Space picks up, arrows move, Space drops (`KeyboardSensor` with `sortableKeyboardCoordinates`) | Documented, with a `slot="drag"` button per row; not exercised once (a) failed |
+| (c) Touch, "Move to…" | Fits: sensors are opt-in, so the app uses `MouseSensor` and `KeyboardSensor` only and touch never drags. Every row has a "Move to…" menu (top, up, down, bottom) that posts `position` to `POST /v1/operator/queue/rank` | Long press drags on touch, with no per-pointer switch; a menu fits beside it |
+| (d) Bundle, over the current app | +45 KB min, **+15 KB gzip** | +272 KB min, **+70 KB gzip** (it brings its own primitives beside Base UI) |
+| (e) Announcements | A live region per drag ("Draggable item … was dropped over droppable area …"), with replaceable `announcements` and `screenReaderInstructions` to word them in Axle's terms | Localized announcements, the most thorough of the two |
+
+**Choice: dnd-kit.** React Aria fails the CSP rule outright and costs more than four times
+the bytes, for announcements dnd-kit lets us write ourselves. The gallery keeps dnd-kit's
+demo ("Sortable (drag and drop)", `ui/src/dev/gallery/sortable.tsx`); a vitest test moves a
+row through "Move to…" and asserts no `<style>` element exists. Before the Queue
+page ships, word the announcements with positions ("now 2 of 5 in high priority", as
+`QueueRanked` gives them).
 
 
 ### Design system

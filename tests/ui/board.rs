@@ -3262,3 +3262,101 @@ async fn a_card_names_the_standing_job_its_task_came_through() {
         .await;
     assert_eq!(chips(&card), ["Standing job: Issue intake"]);
 }
+
+/// The classic board and `GET /v1/operator/board` order every column alike
+/// (`service::board`): a subtask's state lifts its parent, and Shipping goes by ship tag
+/// before priority.
+#[tokio::test]
+async fn classic_and_api_boards_share_one_order() {
+    use super::stage_board::{deliver, set_stages};
+    use axle::domain::DeliveryStage::{InPr, Merged};
+    use axle::domain::{EnrollmentPurpose, Priority};
+    let app = app().await;
+    let cookie = app.login().await;
+    let web = app.agent("github.com/acme/web", "mac", "claude-code").await;
+    set_stages(&app, &web, &[InPr, Merged]).await;
+    let with = |title: &'static str, p: Priority| {
+        let (app, web) = (&app, &web);
+        async move {
+            let t = app.task(web, title, None).await;
+            app.state
+                .tasks
+                .set_priority(Caller::Human, t.id, p)
+                .await
+                .unwrap()
+        }
+    };
+    // Open: same priority, the later one lifted by its blocked subtask.
+    with("plain open", Priority::Normal).await;
+    let parent = with("parent open", Priority::Normal).await;
+    let child = app.task(&web, "blocked child", Some(parent.id)).await;
+    sqlx::query("UPDATE tasks SET status = 'blocked' WHERE id = ?")
+        .bind(child.id.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    // Shipping: the low-priority merge that needs you before the high-priority working PR.
+    let working = with("working high", Priority::High).await;
+    app.claim(&web, working.id).await;
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&web),
+            working.id,
+            "https://github.com/acme/web/pull/7",
+        )
+        .await
+        .unwrap();
+    let merge = with("merge low", Priority::Low).await;
+    deliver(&app, &web, merge, "https://github.com/acme/web/pull/8").await;
+
+    let page = app.get("/ui/board", Some(&cookie)).await;
+    let classic = |status: &str| {
+        select_texts(
+            &page,
+            &format!("section.column[data-status={status}] .card-title"),
+        )
+    };
+    let issued = app
+        .state
+        .enroll
+        .issue_code_for("phone", EnrollmentPurpose::Operator)
+        .await
+        .unwrap();
+    let enroll = app
+        .send(
+            Request::post("/v1/enroll")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"code": issued.code, "host": "pixel", "purpose": "operator"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+    let token = serde_json::from_str::<serde_json::Value>(&enroll.body).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let api = app
+        .send(
+            Request::get("/v1/operator/board")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(api.status, StatusCode::OK, "{}", api.body);
+    let board: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+    for column in board["columns"].as_array().unwrap() {
+        let status = column["status"].as_str().unwrap();
+        let titles: Vec<String> = ["requested", "cards", "gated"]
+            .iter()
+            .flat_map(|lane| column[lane].as_array().unwrap().clone())
+            .map(|c| c["task"]["title"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(classic(status), titles, "{status}");
+    }
+    assert_eq!(classic("open"), ["parent open", "plain open"]);
+    assert_eq!(classic("delivering"), ["merge low", "working high"]);
+}

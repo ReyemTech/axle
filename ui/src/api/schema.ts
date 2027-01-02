@@ -39,6 +39,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/board": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The board's columns with their cards, optionally one project's */
+        get: operations["get_operator_board"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/chats": {
         parameters: {
             query?: never;
@@ -339,6 +356,40 @@ export interface paths {
         put?: never;
         /** File (or return) the project's reprioritize task */
         post: operations["post_operator_projects__id__reprioritize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Open tasks by priority, in pick order */
+        get: operations["get_operator_queue"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/queue/rank": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move an open task within its priority, or clear its rank */
+        post: operations["post_operator_queue_rank"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1251,6 +1302,71 @@ export interface components {
         Autonomy: {
             projects: unknown[];
         };
+        /** @description The board: its columns in order, each with every card (the client caps them at `cap`). */
+        Board: {
+            /**
+             * Format: uint
+             * @description How many cards a column shows until expanded (`ui.board_column_cap`).
+             */
+            cap: number;
+            columns: components["schemas"]["BoardColumn"][];
+            /**
+             * @description One column per delivery stage (`ui.board_delivery_layout = stages`), else one
+             *     Shipping column.
+             */
+            stage_columns: boolean;
+        };
+        BoardCard: {
+            /** @description The ids of its unsatisfied blockers (open tasks). */
+            blocked_by: string[];
+            /** @description A claimed task with an open PR, shown with the delivering work. */
+            in_pr: boolean;
+            /** @description A claimed or planning task's lease: seconds left and its full length. */
+            lease?: components["schemas"]["BoardLease"] | (null);
+            /** @description A delivering card's own stage column (by its project's stages). */
+            stage?: string | null;
+            task: components["schemas"]["TaskView"];
+            /** @description Its thread holds unarchived urgent mail for you. */
+            urgent: boolean;
+            /** @description It has reached no enabled stage yet: waiting for `stage`. */
+            waiting_for: boolean;
+        };
+        BoardColumn: {
+            /**
+             * @description In board order: attention first (urgent mail, a plan awaiting you, blocked, review,
+             *     a lease running out), then priority. Done: newest first, at most 50.
+             */
+            cards: components["schemas"]["BoardCard"][];
+            /** @description Done only: what you have not acked. */
+            done?: components["schemas"]["BoardDone"] | (null);
+            /** @description Open only: tasks an unsatisfied `blocked-by` blocker gates, below the cards. */
+            gated: components["schemas"]["BoardCard"][];
+            label: string;
+            /** @description Open only: work requests awaiting approval, above the cards. */
+            requested: components["schemas"]["BoardCard"][];
+            /** @description A stage column's stage (`in_pr`, `merged`, `released`, `deployed`). */
+            stage?: string | null;
+            /** @description `open`, `claimed`, `blocked`, `review`, `delivering` or `done`. */
+            status: string;
+        };
+        BoardDone: {
+            /**
+             * Format: uint64
+             * @description Auto-acked unseen done tasks, subtasks included.
+             */
+            auto_unseen: number;
+            /**
+             * Format: uint64
+             * @description Top-level unseen done tasks (may exceed the cards).
+             */
+            unseen: number;
+        };
+        BoardLease: {
+            /** Format: int64 */
+            left: number;
+            /** Format: int64 */
+            ttl: number;
+        };
         /** @description The preview: changes nothing. */
         BulkPreview: {
             action: string;
@@ -1851,6 +1967,11 @@ export interface components {
             /** @description `stopped`, `already_approved` (too late) or `nothing_pending`. */
             outcome: string;
         };
+        /**
+         * @description A keyboard or touch move within a Queue group ("Move to…"), instead of a drag.
+         * @enum {string}
+         */
+        Position: "top" | "up" | "down" | "bottom";
         /** @description `POST /v1/operator/tasks/{id}/post`: a post into the task's thread as you. */
         Post: {
             body: string;
@@ -1891,6 +2012,75 @@ export interface components {
              *     `delivery.health_changed` or `settings.changed`; ignore one you do not know.
              */
             type: string;
+        };
+        /**
+         * @description The Queue: open tasks by priority (urgent first, empty ones left out), each group in the
+         *     order autonomy offers them.
+         */
+        Queue: {
+            groups: components["schemas"]["QueueGroupView"][];
+        };
+        QueueGroupView: {
+            items: components["schemas"]["QueueItem"][];
+            priority: string;
+        };
+        QueueItem: {
+            /** @description You ranked it. */
+            ranked: boolean;
+            /** @description Why it sits here ("3 tasks wait on it", "ranked by you", …). */
+            reason: string;
+            task: components["schemas"]["TaskView"];
+            /**
+             * Format: uint32
+             * @description How many tasks wait on it.
+             */
+            unblocks: number;
+        };
+        /**
+         * @description `POST /v1/operator/queue/rank`: move an open task within its priority, by its new
+         *     neighbours (a drop) or by `position` (Move to…), or clear its rank.
+         */
+        QueueRank: {
+            /**
+             * @description The task now above it, as your Queue shows it; absent: none.
+             * @default null
+             */
+            after: string | null;
+            /**
+             * @description The task now below it; absent: none.
+             * @default null
+             */
+            before: string | null;
+            /**
+             * @description Clear its rank instead: it goes back among the unranked, oldest first.
+             * @default false
+             */
+            clear: boolean;
+            /**
+             * @description Instead of `after`/`before`: `top`, `up`, `down` or `bottom` within its group as the
+             *     Queue (with `project`) shows it.
+             */
+            position?: components["schemas"]["Position"] | (null);
+            /**
+             * @description The Queue's project filter, a project id or key: `position` and the answer's place
+             *     are within it.
+             * @default null
+             */
+            project: string | null;
+            task: string;
+        };
+        QueueRanked: {
+            /**
+             * Format: uint
+             * @description How many tasks its group holds.
+             */
+            of: number;
+            /**
+             * Format: uint
+             * @description Its place in its group now, from 1 (for "now 2 of 5 in high priority").
+             */
+            position?: number | null;
+            task: components["schemas"]["TaskView"];
         };
         /** @description One link between the task and another. */
         RelatedView: {
@@ -2279,6 +2469,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BulkResult"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_board: {
+        parameters: {
+            query?: {
+                priority?: string | null;
+                project?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Board"];
                 };
             };
             /** @description No live operator token */
@@ -2958,6 +3185,80 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_queue: {
+        parameters: {
+            query?: {
+                project?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Queue"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_queue_rank: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["QueueRank"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueueRanked"];
                 };
             };
             /** @description No live operator token */

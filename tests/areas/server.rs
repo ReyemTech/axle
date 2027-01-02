@@ -35,6 +35,8 @@ mod http_forge_webhook;
 mod http_hosts;
 #[path = "../http_operator.rs"]
 mod http_operator;
+#[path = "../http_operator_board.rs"]
+mod http_operator_board;
 #[path = "../http_operator_merge.rs"]
 mod http_operator_merge;
 #[path = "../http_review_jobs.rs"]

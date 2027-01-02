@@ -14,6 +14,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
 import { projectLabel } from "@/lib/project";
 import { Section } from "./section";
+import { SortableDemo } from "./sortable";
 
 type UsageRow = components["schemas"]["UsageView"];
 
@@ -148,6 +149,9 @@ export function Patterns() {
           <DataTable columns={usageColumns} rows={[]} rowKey={() => ""} empty="No usage yet" />
           <DataTable columns={usageColumns} rows={[]} rowKey={() => ""} empty="" loading />
         </div>
+      </Section>
+      <Section title="Sortable (drag and drop)">
+        <SortableDemo />
       </Section>
       <Section title="Live usage (from the API)">
         <div className="w-full">
