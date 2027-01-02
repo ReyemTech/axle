@@ -948,6 +948,8 @@ async fn first_merge_click_says_requested_and_the_background_check_resolves_it()
     let url = stub.url.clone();
     let app = app_with(move |c| {
         *c = ServerConfig::from_lookup(|k| match k {
+            // These tests read the classic pages.
+            "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_TOKEN" => Some("r0k".into()),

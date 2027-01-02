@@ -110,3 +110,21 @@ export function dayOf(iso: string): string {
     year: "numeric",
   });
 }
+
+/** A span in words: `45s`, `38m`, `2h 05m`, `3d`. */
+export function span(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  return `${Math.floor(h / 24)}d`;
+}
+
+/** How long until an RFC 3339 time: `38m left`, or `expired`. */
+export function left(at: string, now: number = Date.now()): string {
+  const t = Date.parse(at);
+  if (Number.isNaN(t)) return at;
+  return t <= now ? "expired" : `${span(t - now)} left`;
+}

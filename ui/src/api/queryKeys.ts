@@ -13,7 +13,9 @@ export const queryKeys = {
   tasks: () => [...queryKeys.all, "tasks"] as const,
   taskSearch: (title: string, project: string | null) =>
     [...queryKeys.tasks(), "search", title, project] as const,
-  task: (id: string) => [...queryKeys.all, "task", id] as const,
+  /** Every open task page (its detail holds the thread). */
+  taskDetails: () => [...queryKeys.all, "task"] as const,
+  task: (id: string) => [...queryKeys.taskDetails(), id] as const,
   /** A task's thread; without an id, every thread. */
   thread: (id?: string) =>
     id === undefined

@@ -9,9 +9,20 @@ export const toastManager = BaseToast.createToastManager();
 
 export type ToastKind = "success" | "error" | "info";
 
+/** A button in a toast, such as **Undo**. */
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 /** Adds a toast. The kind is said in words by the title, never by colour alone. */
-export function toast(kind: ToastKind, title: string, description?: string) {
-  return toastManager.add({ title, type: kind, ...(description ? { description } : {}) });
+export function toast(kind: ToastKind, title: string, description?: string, action?: ToastAction) {
+  return toastManager.add({
+    title,
+    type: kind,
+    ...(description ? { description } : {}),
+    ...(action ? { actionProps: { children: action.label, onClick: action.onClick } } : {}),
+  });
 }
 
 const border: Record<string, string> = { error: "border-l-sig-red", success: "border-l-sig-green" };
@@ -32,6 +43,9 @@ function ToastList() {
         <BaseToast.Title className="text-title" />
         <BaseToast.Description className="text-meta text-muted" />
       </BaseToast.Content>
+      {t.actionProps ? (
+        <BaseToast.Action className={buttonVariants({ variant: "secondary", size: "sm" })} />
+      ) : null}
       <BaseToast.Close className={buttonVariants({ variant: "ghost", size: "sm" })}>
         Dismiss
       </BaseToast.Close>

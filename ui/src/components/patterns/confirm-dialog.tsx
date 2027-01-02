@@ -3,7 +3,10 @@ import { AlertDialog, AlertDialogClose } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 
 export interface ConfirmDialogProps {
-  trigger: ReactElement;
+  /** The element that opens it; without one, `open` and `onOpenChange` control it. */
+  trigger?: ReactElement;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   title: string;
   description: ReactNode;
   /** The confirm button's words: the action itself ("Cancel task"), never "OK". */
@@ -21,10 +24,14 @@ export function ConfirmDialog({
   confirmLabel,
   onConfirm,
   danger = false,
+  open,
+  onOpenChange,
 }: ConfirmDialogProps) {
   return (
     <AlertDialog
-      trigger={trigger}
+      {...(trigger ? { trigger } : {})}
+      {...(open === undefined ? {} : { open })}
+      {...(onOpenChange ? { onOpenChange } : {})}
       title={title}
       description={description}
       actions={

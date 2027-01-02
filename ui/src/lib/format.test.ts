@@ -4,10 +4,12 @@ import {
   compact,
   dayOf,
   exact,
+  left,
   moment,
   notPriced,
   percent,
   rowCost,
+  span,
   totalCost,
   usd,
   utcDay,
@@ -74,5 +76,20 @@ describe("costs with unpriced requests", () => {
     expect(dayOf("nonsense")).toBe("nonsense");
     expect(moment("2027-01-02T12:00:00Z")).toMatch(/2 Jan/);
     expect(dayOf("2027-01-02T12:00:00Z")).toMatch(/January 2027/);
+  });
+});
+
+describe("span and left", () => {
+  const now = Date.parse("2027-01-02T12:00:00Z");
+  it("says a span in the largest useful units", () => {
+    expect(span(45_000)).toBe("45s");
+    expect(span(38 * 60_000)).toBe("38m");
+    expect(span(125 * 60_000)).toBe("2h 05m");
+    expect(span(72 * 3_600_000)).toBe("3d");
+  });
+  it("says how long is left", () => {
+    expect(left("2027-01-02T12:38:00Z", now)).toBe("38m left");
+    expect(left("2027-01-02T11:00:00Z", now)).toBe("expired");
+    expect(left("soon", now)).toBe("soon");
   });
 });

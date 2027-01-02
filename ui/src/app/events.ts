@@ -30,6 +30,7 @@ export function invalidationsFor(event: PublicEvent): QueryKey[] {
         queryKeys.inbox(),
         queryKeys.chats(),
         queryKeys.thread(),
+        queryKeys.taskDetails(),
         queryKeys.stats(),
         queryKeys.needs(),
       ];

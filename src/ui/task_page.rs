@@ -1311,8 +1311,16 @@ pub async fn task_page(
     Extension(session): Extension<SessionCtx>,
     Path(id): Path<String>,
     Query(q): Query<TaskQuery>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
 ) -> UiResult<Response> {
     let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    let path = format!("/ui/tasks/{id}");
+    if let Some(react) =
+        super::react::page(&state, &session, &headers, &path, raw.as_deref(), "Task").await
+    {
+        return react;
+    }
     render_task_page(&state, session, id, q, None).await
 }
 

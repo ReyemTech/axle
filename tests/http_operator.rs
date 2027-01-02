@@ -409,9 +409,32 @@ async fn plan_approval_is_the_human_via_the_device() {
     // The agent revises it: the plan the device read is stale now.
     app.state
         .tasks
-        .propose_plan(&infra, id, "1. add the bucket\n2. read it".into(), None)
+        .propose_plan_on(
+            &infra,
+            id,
+            "1. add the bucket\n2. read it".into(),
+            None,
+            None,
+            vec![axle::service::specs::Spec {
+                name: "bucket-exists".into(),
+                given: "no bucket".into(),
+                when: "the plan runs".into(),
+                then: "the bucket exists".into(),
+                run: "true".into(),
+            }],
+        )
         .await
         .unwrap();
+    // The detail carries the latest plan's specs, to approve with it.
+    let (_, detail) = app
+        .call(
+            "GET",
+            &format!("/v1/operator/tasks/{id}"),
+            Some(&device),
+            None,
+        )
+        .await;
+    assert_eq!(detail["plan_specs"][0]["name"], "bucket-exists", "{detail}");
     let before = app.state.store.get_task(id).await.unwrap().unwrap();
     let approve = format!("/v1/operator/tasks/{id}/plan/approve");
     let (status, body) = app
@@ -1171,6 +1194,16 @@ async fn tasks_are_created_and_moved_as_the_human_via_the_device() {
     let (status, body) = app.call("POST", &at("backlog"), Some(&device), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "backlog");
+    assert_eq!(body["plan_only"], false);
+    // Plan this marks it plan-only, which the task page reads.
+    let (status, body) = app
+        .call("POST", &at("plan-this"), Some(&device), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plan_only"], true, "{body}");
+    let (status, body) = app.call("POST", &at("backlog"), Some(&device), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "backlog");
     let (status, body) = app
         .call(
             "POST",
@@ -1655,6 +1688,26 @@ async fn human_question_is_visible_and_answered_once_through_operator_api() {
         .await
         .unwrap();
     app.state.tasks.claim(&owner, task.id).await.unwrap();
+    // A held task's lease is named; a blocked one's block says what it waits on.
+    let (_, detail) = app
+        .call(
+            "GET",
+            &format!("/v1/operator/tasks/{}", task.id),
+            Some(&device),
+            None,
+        )
+        .await;
+    assert!(detail["task"]["lease_expires_at"].is_string(), "{detail}");
+    assert!(detail["task"]["block"].is_null(), "{detail}");
+    // The holder is named by host and harness.
+    let holder = owner.agent.id.to_string();
+    let named = detail["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == holder.as_str())
+        .unwrap_or_else(|| panic!("{detail}"));
+    assert_eq!(named["host"], "mac");
     app.state
         .tasks
         .block_with(
@@ -1670,6 +1723,22 @@ async fn human_question_is_visible_and_answered_once_through_operator_api() {
         )
         .await
         .unwrap();
+    let (_, detail) = app
+        .call(
+            "GET",
+            &format!("/v1/operator/tasks/{}", task.id),
+            Some(&device),
+            None,
+        )
+        .await;
+    let block = &detail["task"]["block"];
+    assert_eq!(block["reason"], "Need a release decision", "{detail}");
+    assert_eq!(block["waiting_on"], "human");
+    assert!(block["waiting_task_id"].is_null());
+    assert!(
+        detail["task"]["lease_expires_at"].is_null(),
+        "blocked never expires"
+    );
 
     let (_, needs) = app
         .call("GET", "/v1/operator/needs", Some(&device), None)

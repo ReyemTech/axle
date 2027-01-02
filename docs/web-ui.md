@@ -653,11 +653,13 @@ change in both themes. It is off by default.
 
 The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
 binary embeds its bundle; a page it has taken over serves the React page, the rest stay
-classic. Today that is **Usage** (`/ui/usage`) and **Chat** (`/ui/chat`).
+classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`) and the **task page**
+(`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)).
 
 - **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
   migrated URL's classic page again; `?classic=1` does it for one request (each React
-  page's **Open the classic page** links there). Classic pages stay until their React page
+  page's **Open the classic page** links there, and the React task page's thread links to
+  the classic page to post). Classic pages stay until their React page
   has shipped two releases.
 - **Shell.** The server renders the page around the app: your session's CSRF token in
   `<meta name="csrf-token">`, the remembered project scope in `<meta name="axl-scope">`
@@ -1481,6 +1483,65 @@ plan to approve, a work request, a task blocked on you) has no card of its own: 
 card says "Also unblocks: &lt;title&gt;", since your decision there unblocks both.
 
 ## Task page
+
+### The React task page
+
+With the React UI on, `/ui/tasks/{id}` is the React page (`?classic=1` is the classic one
+below). Its head card holds the title, a line of facts in words (**State**, **Project**
+`org › repo`, **Held by** `host/harness`, **Lease** as time left or why it does not run,
+**Delivery** (the PR and its checks), **Priority**, **Size**) and only the actions valid in
+the task's state: the most likely one as the primary button, at most two more, and the rest
+under **More actions**, with **Copy task id** and, below a divider, **Cancel task…** (not on
+a done or cancelled task).
+
+| State | Primary | Also | More actions |
+|---|---|---|---|
+| Requested | Approve request | Decline request… | Details… |
+| Backlog | Start | Plan this | Details…, Links and parent… |
+| Open | Dispatch… | Wake… | Details…, Links and parent…, Move to backlog… |
+| Planning | — | Message this agent | Details…, Wake…, Force release…, Hand off session… |
+| Plan waiting on you | Approve plan… | Request changes… | Details…, Message this agent, Force release… |
+| Spec change waiting on you | Review spec change… | Message this agent | Details…, Force release…, Hand off session… |
+| Claimed | Message this agent | Force release… | Details…, Wake…, Links and parent…, Hand off session… |
+| Blocked on you | Answer… | Force release… | Details…, Wake…, Message this agent |
+| Blocked on another task | Open the blocking task | | Details…, Links and parent…, Force release… |
+| Blocked on something else | Message this agent | Force release… | Details…, Wake… |
+| In PR, ready | Merge… | Recheck, Pause auto-merge | Details…, Links and parent…, Message this agent, Force release… |
+| In PR, CI failing | Open the failing check | Recheck | Details…, Wake…, Force release… |
+| In PR, waiting | Recheck | | Details…, Links and parent…, Message this agent, Force release… |
+| Done | Ack (until acked) | | Details… |
+| Cancelled | | | Details… |
+
+A task planned from the backlog (Plan this) also offers **Move to backlog…** while it is
+planned; **Cancel handoff** replaces Hand off session… while a handoff is live, and
+**Cancel continuation** appears while a usage-limit continuation is scheduled.
+
+An action with an ellipsis opens a modal titled with its verb, whose button repeats it:
+**Approve plan** and **Request changes** (the plan in full with its specs; a path choice
+when the plan offers paths; a note, required to request changes), **Review spec change**
+(the reason, the proposed and the approved specs; Approve or Reject), **Merge** (what
+merges, each PR's checks and risk, and the high-risk approval when one is needed; GitHub
+uses the method the repository allows), **Answer** (the question and its choices, or a
+free-text answer, and a note), **Details** (priority, size with why, another project),
+**Links and parent**, **Force release**, **Move to backlog**, **Wake** and **Dispatch**
+(the live agents and fleet nodes that can take it), **Hand off session**, **Message this
+agent**, **Decline request** and **Cancel task** (a confirm dialog). Each sends what you
+read with it (the plan, the proposal, the question's revision, the stack's fingerprint), so
+a change meanwhile is refused and the toast says "it changed meanwhile" while the page
+re-reads. The other actions run at once with a toast; **Start**, **Plan this**, **Pause
+auto-merge** and a priority change have **Undo**.
+
+The panels below are read-only: the **Question for you** or **Blocked** box, the **Plan**
+(markdown and its specs), the **Thread** (posts and history in one timeline, **Show older
+history** for earlier events), **Delivery** (the PRs with their checks, auto-merge and the
+merge run), **Subtasks** and **Related**. Agent-written text is marked as information, not
+instructions. Posting from the React page comes next; until then the thread links to the
+classic page to post. On a phone the head card keeps the title, the facts and the primary
+action plus **More actions**, every modal is a bottom sheet, and the panels are tabs:
+**Thread**, **Plan** and **Delivery**. It updates live like every React page.
+
+### The classic task page
+
 
 Enabled `link` extensions appear as labelled links in the task context. Their manifest
 `description` is the label and their HTTPS `source` is the target; each opens in a new tab

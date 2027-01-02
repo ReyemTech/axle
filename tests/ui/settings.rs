@@ -3433,6 +3433,8 @@ async fn sources_app(stub: &crate::github_stub::GithubStub) -> (App, String, Str
     let url = stub.url.clone();
     let app = app_with(move |c| {
         *c = ServerConfig::from_lookup(|k| match k {
+            // These tests read the classic pages.
+            "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_API_URL" => Some(url.clone()),

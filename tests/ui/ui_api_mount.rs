@@ -329,3 +329,22 @@ async fn ui_api_mount_chat_is_react_with_a_classic_switch() {
     let body: serde_json::Value = serde_json::from_str(&res.body).unwrap();
     assert_eq!(body["agents"][0]["agent"]["id"], id.to_string());
 }
+
+#[tokio::test]
+async fn ui_api_mount_task_page_is_react_unless_classic() {
+    let app = react_app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let task = app.task(&infra, "Rotate the certificate", None).await;
+    let cookie = app.login().await;
+    let page = app
+        .get(&format!("/ui/tasks/{}", task.id), Some(&cookie))
+        .await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(r#"<div id="root">"#), "React by default");
+    let classic = app
+        .get(&format!("/ui/tasks/{}?classic=1", task.id), Some(&cookie))
+        .await;
+    assert_eq!(classic.status, StatusCode::OK);
+    assert!(!classic.body.contains(r#"<div id="root">"#));
+    assert!(classic.text().contains("Rotate the certificate"));
+}

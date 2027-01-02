@@ -1,5 +1,5 @@
 import { Menu } from "@base-ui/react/menu";
-import type { ReactElement } from "react";
+import { Fragment, type ReactElement } from "react";
 import { cn } from "@/lib/utils";
 import { itemClass, listClass, popupClass } from "./surface";
 
@@ -12,6 +12,8 @@ export interface MenuAction {
   current?: boolean;
   disabled?: boolean;
   danger?: boolean;
+  /** A divider above it (Cancel, last in More actions). */
+  separator?: boolean;
 }
 
 export interface MenuGroup {
@@ -68,7 +70,10 @@ export function DropdownMenu({
               </Menu.Group>
             ))}
             {actions.map((a) => (
-              <Item key={a.label} a={a} />
+              <Fragment key={a.label}>
+                {a.separator ? <Menu.Separator className="my-xs h-px bg-rule" /> : null}
+                <Item a={a} />
+              </Fragment>
             ))}
           </Menu.Popup>
         </Menu.Positioner>

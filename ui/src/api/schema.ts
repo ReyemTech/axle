@@ -1322,6 +1322,12 @@ export interface components {
              */
             until: string | null;
         };
+        /** @description An agent by its id, host and harness (`TaskDetail::agents`). */
+        AgentName: {
+            harness: string;
+            host: string;
+            id: string;
+        };
         /**
          * @description `POST /v1/operator/tasks/{id}/auto-merge/approval`: approve one high-risk PR for
          *     auto-merge, or withdraw the approval.
@@ -1352,6 +1358,20 @@ export interface components {
         /** @description `GET /v1/operator/autonomy`: each project's autonomy, as `GET /v1/autonomy`. */
         Autonomy: {
             projects: unknown[];
+        };
+        /** @description A blocked task's block (`TaskView::block`). */
+        BlockView: {
+            /** @description Agent-written: why it is blocked. */
+            reason: string;
+            /** @description When it entered `blocked`. */
+            since?: string | null;
+            /** @description Agent-written: what would unblock it. */
+            unblock?: string | null;
+            /** @description What outside Axle it waits on, in words. */
+            waiting_external?: string | null;
+            /** @description `human` (you), `task` (`waiting_task_id`) or `external` (`waiting_external`). */
+            waiting_on?: string | null;
+            waiting_task_id?: string | null;
         };
         /** @description The board: its columns in order, each with every card (the client caps them at `cap`). */
         Board: {
@@ -2385,6 +2405,11 @@ export interface components {
          *     most 100 events) and its thread (oldest first).
          */
         TaskDetail: {
+            /**
+             * @description The agents the task names (its holder, its events' and thread's authors), so a page
+             *     can say `host/harness` for an agent id.
+             */
+            agents: components["schemas"]["AgentName"][];
             events: components["schemas"]["EventView"][];
             /** @description The owner session's live handoff id, what `handoff/cancel` acts on. */
             handoff?: string | null;
@@ -2396,6 +2421,8 @@ export interface components {
              */
             pending_spec_change?: components["schemas"]["PendingSpecChangeView"] | (null);
             plan?: components["schemas"]["MessageView"] | (null);
+            /** @description The latest plan's acceptance specs (agent-written; approved with the plan). */
+            plan_specs: components["schemas"]["Spec"][];
             /** @description The other participating projects' ids (top-level tasks). */
             projects: string[];
             /** @description Its linked pull requests. */
@@ -2423,16 +2450,25 @@ export interface components {
         TaskView: {
             acked_at?: string | null;
             ask?: string | null;
+            /** @description Why a blocked task is blocked and what it waits on; absent unless it is blocked. */
+            block?: components["schemas"]["BlockView"] | (null);
             body: string;
             created_at: string;
             delivery_stage?: string | null;
             done_at?: string | null;
             id: string;
+            /**
+             * @description When the holder's lease runs out; absent while nobody holds it, and while it is
+             *     blocked or in review (those never expire).
+             */
+            lease_expires_at?: string | null;
             options: string[];
             owner_agent_id?: string | null;
             /** @description The session holding it, what `handoff` acts on. */
             owner_session_id?: string | null;
             parent_id?: string | null;
+            /** @description Plan this: a claim only plans it, and approving the plan returns it to the backlog. */
+            plan_only: boolean;
             plan_state: string;
             priority: string;
             project_id: string;

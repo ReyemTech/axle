@@ -4663,6 +4663,8 @@ async fn boosted_merge_confirmation_keeps_the_needs_page() {
 async fn ready_to_merge(boosted: bool) {
     let app = app_with(|c| {
         *c = ServerConfig::from_lookup(|k| match k {
+            // These tests read the classic pages.
+            "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_TOKEN" => Some("r0k".into()),
@@ -4960,6 +4962,8 @@ async fn safe_admission_card() {
 async fn admission_card(hostile: bool) {
     let app = app_with(|c| {
         *c = ServerConfig::from_lookup(|k| match k {
+            // These tests read the classic pages.
+            "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_TOKEN" => Some("r0k".into()),
