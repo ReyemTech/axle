@@ -119,14 +119,29 @@ describe("primitives", () => {
     expect(copy).toHaveBeenCalledOnce();
   });
 
-  it("Tooltip shows its words on focus", async () => {
+  it("Tooltip opens on hover and on focus, and closes on Escape", async () => {
+    const u = user();
     renderApp(
       <Tooltip content="Extra words">
         <Button>Hover me</Button>
       </Tooltip>
     );
-    await user().tab();
+    const trigger = screen.getByRole("button", { name: "Hover me" });
+    await u.hover(trigger);
+    const tip = await screen.findByText("Extra words");
+    // It must fit its words: a named-spacing width (`max-w-xs` is 4px here) squeezed it.
+    expect(tip).toHaveClass("max-w-80");
+    await u.unhover(trigger);
+    await waitFor(() => {
+      expect(screen.queryByText("Extra words")).toBeNull();
+    });
+    await u.tab();
+    expect(trigger).toHaveFocus();
     expect(await screen.findByText("Extra words")).toBeInTheDocument();
+    await u.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByText("Extra words")).toBeNull();
+    });
   });
 
   it("toast() shows the title and description", async () => {

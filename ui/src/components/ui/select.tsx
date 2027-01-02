@@ -6,7 +6,14 @@ import { itemClass, listClass, popupClass } from "./surface";
 
 export interface Option {
   value: string;
+  /** What the option shows, and what an input shows once it is picked. */
   label: string;
+  /** A muted start of the label (an org before its repo); the rest is bold. */
+  lead?: string;
+  /** Secondary text beside the label in the list. */
+  hint?: string | null;
+  /** What typing matches, when more than the label (words in any order). */
+  search?: string;
 }
 
 export interface SelectProps {

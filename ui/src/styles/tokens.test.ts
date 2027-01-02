@@ -1,5 +1,6 @@
+// @vitest-environment node
 // DESIGN.md's front matter is the source of the design tokens; tokens.css must match it.
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -76,5 +77,24 @@ describe("tokens.css matches DESIGN.md", () => {
 
   it("turns off Tailwind's shadows", () => {
     expect(vars.get("--shadow-*")).toBe("initial");
+  });
+});
+
+describe("named spacing steps", () => {
+  it("are never used as widths or heights", () => {
+    // --spacing-xs…xl make `max-w-xs` 4px (it is 20rem in stock Tailwind): a tooltip shrank to
+    // one word per line that way. Boxes are sized with numbers instead.
+    const dir = fileURLToPath(new URL("..", import.meta.url));
+    const files = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter(
+      (f) => f.endsWith(".tsx") && !f.endsWith(".test.tsx")
+    );
+    const bad = files.flatMap((f) =>
+      [
+        ...readFileSync(`${dir}/${f}`, "utf8").matchAll(
+          /\b(?:max-|min-)?[wh]-(?:xs|sm|md|lg|xl)\b/g
+        ),
+      ].map((m) => `${f}: ${m[0]}`)
+    );
+    expect(bad).toEqual([]);
   });
 });

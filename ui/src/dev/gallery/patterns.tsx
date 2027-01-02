@@ -12,19 +12,29 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/toast";
+import { projectLabel } from "@/lib/project";
 import { Section } from "./section";
 
 type UsageRow = components["schemas"]["UsageView"];
 
 const projects: Project[] = [
-  { key: "github.com/reyemtech/axle", name: "axle", lastUsed: "2027-01-01T10:00:00Z" },
-  { key: "github.com/reyemtech/iac", name: "iac", lastUsed: "2026-12-30T10:00:00Z" },
+  { key: "github.com/reyemtech/axle", name: "reyemtech/axle", lastUsed: "2027-01-01T10:00:00Z" },
+  { key: "github.com/reyemtech/iac", name: "Infrastructure", lastUsed: "2026-12-30T10:00:00Z" },
+  { key: "github.com/hivepipe/web", name: "hivepipe/web", lastUsed: "2026-12-31T10:00:00Z" },
+  { key: "github.com/hivepipe/branding", name: "HivePipe brand kit", lastUsed: null },
+  // The same repo name under two orgs.
   { key: "github.com/reyemtech/site", name: "site", lastUsed: null },
-  { key: "github.com/hivepipe/web", name: "hivepipe web", lastUsed: "2026-12-31T10:00:00Z" },
+  { key: "github.com/hivepipe/site", name: "site", lastUsed: null },
+  { key: "gitlab.com/acme/mono/web", name: "Acme web", lastUsed: null },
+  { key: "local/macmini/notes", name: "notes", lastUsed: "2026-12-29T10:00:00Z" },
 ];
 
 const usageColumns: Column<UsageRow>[] = [
-  { key: "project", header: "Project", cell: (r) => r.key ?? "no project" },
+  {
+    key: "project",
+    header: "Project",
+    cell: (r) => (r.key ? projectLabel(r.key).text : "no project"),
+  },
   {
     key: "requests",
     header: "Requests",

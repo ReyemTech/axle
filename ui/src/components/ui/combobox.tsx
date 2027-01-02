@@ -1,6 +1,7 @@
 import { Combobox as BaseCombobox } from "@base-ui/react/combobox";
 import { Check } from "lucide-react";
 import { useId } from "react";
+import { matchesQuery } from "@/lib/project";
 import { cn } from "@/lib/utils";
 import { fieldClass } from "./input";
 import type { Option } from "./select";
@@ -40,6 +41,7 @@ export function Combobox({
       value={value}
       onValueChange={(v) => onValueChange(v)}
       isItemEqualToValue={(a: Option, b: Option) => a.value === b.value}
+      filter={(item: Option, query: string) => matchesQuery(item.search ?? item.label, query)}
       disabled={disabled}
     >
       <div className="flex flex-col gap-xs">
@@ -74,7 +76,7 @@ export function Combobox({
                         <BaseCombobox.ItemIndicator className="w-4">
                           <Check aria-hidden className="size-4" />
                         </BaseCombobox.ItemIndicator>
-                        {item.label}
+                        <OptionLabel option={item} />
                       </BaseCombobox.Item>
                     )}
                   </BaseCombobox.Collection>
@@ -85,5 +87,31 @@ export function Combobox({
         </BaseCombobox.Positioner>
       </BaseCombobox.Portal>
     </BaseCombobox.Root>
+  );
+}
+
+/** An option's label, its lead muted and the rest bold, then its hint. */
+function OptionLabel({ option: { label, lead, hint } }: { option: Option }) {
+  const split = lead !== undefined && label.startsWith(lead);
+  return (
+    <span className="flex min-w-0 items-baseline gap-sm">
+      <span className="truncate">
+        {split ? (
+          <>
+            <span className="text-muted">{lead}</span>
+            <strong className="font-semibold">{label.slice(lead.length)}</strong>
+          </>
+        ) : (
+          label
+        )}
+      </span>
+      {/* The space keeps the label and hint apart in the accessible name. */}
+      {hint ? (
+        <>
+          {" "}
+          <span className="truncate text-meta text-muted">{hint}</span>
+        </>
+      ) : null}
+    </span>
   );
 }

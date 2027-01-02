@@ -15,7 +15,7 @@ export function Tooltip({ content, children }: { content: ReactNode; children: R
       <BaseTooltip.Trigger render={children} />
       <BaseTooltip.Portal>
         <BaseTooltip.Positioner sideOffset={6} className="z-50">
-          <BaseTooltip.Popup className={cn(popupClass, "max-w-xs px-sm py-xs text-meta")}>
+          <BaseTooltip.Popup className={cn(popupClass, "max-w-80 px-sm py-xs text-meta")}>
             {content}
           </BaseTooltip.Popup>
         </BaseTooltip.Positioner>

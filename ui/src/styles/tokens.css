@@ -129,6 +129,8 @@
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --text-*: initial;
   --radius-*: initial;
+  /* The named spacing steps below (xs…xl) shadow Tailwind's container widths: `max-w-xs` is
+     4px here, not 20rem. Size boxes with numbers (`max-w-80`); tokens.test.ts checks. */
   --shadow-*: initial;
   --inset-shadow-*: initial;
   --drop-shadow-*: initial;
