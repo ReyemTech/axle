@@ -120,6 +120,14 @@ decide waiting file changes.
   into Settings".
 - **Taxonomy:** the sections are regrouped by the owner's job. See "Section taxonomy".
 
+## Decided (round 3, 2027-01-02)
+
+- **Fleet** stays a group of its own.
+- **Release and deploy** gets All projects defaults that new projects start from, with
+  per-project overrides like every other section. See "Release and deploy: All projects
+  scope".
+- **Project names** keep the `org › repo` form, as drawn (`Project::label`).
+
 ## Scope and source model
 
 - **Scope switcher** in the page's head card (the ProjectPicker): **All projects** or one
@@ -160,7 +168,7 @@ decide waiting file changes.
 |---|---|---|---|
 | Task sources (GitHub Issues intake: repository, label or Projects v2 status, enabled) | Project page | **Moves** to Intake and planning › Task sources | A per-project rule for how work arrives, next to `delivery.triage_unlinked_prs`, which does the same for pull requests |
 | Standing jobs (name, instructions, pinned agent, attached sources, enabled) | Project page › Standing jobs | **Moves** to Intake and planning › Standing jobs and schedules | `work.schedules` and `work.triggers` already name jobs, so one section shows what runs, when and for whom |
-| Delivery stages, release source, tag prefix, deploy source, required environment | Project page › Delivery | **Moves** to Delivery › Release and deploy | Per-project delivery configuration, with its own Save button today; the same kind of thing as the merge settings |
+| Delivery stages, release source, tag prefix, deploy source, required environment | Project page › Delivery | **Moves** to Delivery › Release and deploy, as **five new setting keys** with All projects defaults (round 3) | Per-project delivery configuration, with its own Save button today; the same kind of thing as the merge settings |
 | Signal webhook (signing secret, URLs, rotate, delete) | Project page › Webhook | **Moves** to Delivery › Release and deploy, as one row with **Rotate secret…** and **Delete…** modals; Intake's triggers row links to it | It is configuration. The secret shows once, in the Rotate modal, as today |
 | Agent instructions | Already in Settings (`agent.instructions`) | **Stays** in Agents › Agent context, now edited in a modal | Already a setting; the modal adds the preview |
 | The project's overrides list | Project page › Overrides | **Replaced** by a link to Settings for this project, Only overridden | The same data, shown once |
@@ -199,12 +207,13 @@ The nav shows **6 groups**, each listing its sections:
 | Delivery | Merging | 6 | |
 | Delivery | Merge safety | 5 | |
 | Delivery | Engine and GitHub | 4 | |
-| Delivery | Release and deploy | 0 | Stages, release and deploy sources, environment, signal webhook |
+| Delivery | Release and deploy | 5 (new) | Signal webhook (per project only) |
 
 - **Sections:** 21. The largest hold **7** keys (Review rounds and Quality gates), where
   before the largest held 27 and 22.
 - **Groups:** Workspace 14, Intake and planning 12, Agents 26, Fleet 9, Review 14,
-  Delivery 19. Agents is the largest group, but each of its five sections holds 4 to 6
+  Delivery 24 (19 today plus the five new Release and deploy keys; 99 keys after task 9b,
+  84 of them per project). Agents is the largest group, but each of its five sections holds 4 to 6
   keys.
 
 Why these cuts:
@@ -366,10 +375,60 @@ first clause of the key's registered help.
 | `delivery.write_credential` | Write credential | Delivery | Delivery › Engine and GitHub | per project · gated | Which GitHub credential writes and merges in this project's repository: app uses the GitHub App when it is… |
 | `delivery.pr_labels` | Pull request labels | Delivery | Delivery › Engine and GitHub | per project | Whether Axle labels linked pull requests: shadow or live |
 
-## Open questions for the owner
+## Release and deploy: All projects scope
 
-- **A.** Should **Fleet** stay a group of its own (9 keys, 2 sections), or become sections
-  of Agents? It is separate in this draft because it is about machines, not sessions.
-- **B.** Should **Release and deploy** (stages, sources, webhook) also show in the All
-  projects scope, as defaults that new projects start with? Today they exist per project
-  only.
+Today these live in the `project_delivery` table, one row per project, edited on the
+Project page. A project with no row uses `ProjectDelivery::defaults`: no stages, and
+GitHub sources for a `github.com` key, generic ones otherwise. Task 9b turns five of its
+fields into registered settings, so they take the usual layers: Default, Config repo, All
+projects, Project repo, Overridden here.
+
+| New key | Kind | Built-in default | Replaces |
+|---|---|---|---|
+| `delivery.stages` | A subset of `in_pr`, `merged`, `released`, `deployed`, in stage order | `[]` (no stages: a task is done when its agent completes it) | `project_delivery.stages` |
+| `delivery.release_source` | Choice: `auto`, `github_releases`, `github_tags`, `generic`, `none` | `auto`: `github_releases` for a `github.com` key, `generic` otherwise | `project_delivery.release_source` |
+| `delivery.tag_pattern` | Text: a tag glob such as `v*`, at most 64 characters, the form's pattern | `""` (every tag) | `project_delivery.tag_pattern` |
+| `delivery.deploy_source` | Choice: `auto`, `github_deployments`, `generic`, `none` | `auto`: `github_deployments` for a `github.com` key, `generic` otherwise | `project_delivery.deploy_source` |
+| `delivery.required_environment` | Text: an environment name, the form's pattern | `production` | `project_delivery.required_environment` |
+
+Each is `per_project: true` and `from_file: true`, so `axle.toml` and `.axle/config.toml`
+may set them. None is gated: the Project page form has no approval step today.
+
+`auto` is new. An All projects default cannot name GitHub for a project whose key is not on
+GitHub, so `auto` keeps today's key-derived behaviour as the default.
+
+**Not settings:**
+- `repo` and `github_enabled` are derived from the project key.
+- The **signal webhook** (`delivery_hooks`: the signing secret and its URLs) stays per
+  project. A shared default secret would let one project's reporter sign another's
+  signals. It is shown in the section as a **Set here** row with Rotate secret… and
+  Delete….
+
+**Impact for task 9b:**
+- **Registry:** five `KeySpec`s in `src/settings.rs` (`KEYS` grows from 94 to 99), with
+  checks that reuse the form's validation. `section_of` becomes the key-to-section table.
+- **Migration (expand):** a timestamped migration in both backends backfills each
+  `project_delivery` row into project-scope settings, writing only values that differ from
+  the built-in default (`auto` for sources that match the key).
+  - It must be idempotent (`ON CONFLICT DO NOTHING`).
+  - On Postgres it loops over scopes with `set_config('axl.scope_id', …)`.
+  - On SQLite every insert names `scope_id`.
+- **Reads move** to `settings::effective`: the delivery engine's stage moves, the
+  release and deploy signal matchers, the board's stage columns, and `ProjectDelivery`
+  consumers. For one release, the Project page's old form route writes both the settings
+  and `project_delivery`, so a rolled-back binary still reads correct values.
+- **Contract, at least one release later:** drop `project_delivery`'s five columns (keep
+  `project_id` if anything else still keys off it), and remove it from the archive export
+  (`src/store/archive.rs`) in the same step.
+- **API:** `settings_get` (MCP), `/v1` settings and `axl config validate` pick the keys up
+  from the registry with no new endpoint. The `/ui/projects/{id}/delivery` POST route
+  redirects to Settings once the editor moves.
+- **Docs:** `docs/configuration.md` (the keys, `auto`, the backfill) and `docs/web-ui.md`
+  (the section moved from the Project page), in the same change.
+- **Tests:** a `store_matrix!` test that the backfill writes only overrides, and an
+  effective-value test that `auto` resolves by key.
+
+## Open questions
+
+None open. Rounds 2 and 3 answered them: Fleet stays a group, Release and deploy gets All
+projects defaults, and projects read `org › repo`.

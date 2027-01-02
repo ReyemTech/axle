@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>f2. Release and deploy, web-app: one override (tag prefix) and its webhook · dark</title>
+<link rel="stylesheet" href="css/app-4px.css">
+<link rel="stylesheet" href="css/settings.css">
+</head>
+<body>
+<div class="p-mock-bar"><strong>Settings mockup</strong> · f2. Release and deploy, web-app: one override (tag prefix) and its webhook · dark · fake data · <a href="index.html">all screens</a> · <a href="release-project-light.html">switch to light</a></div>
+<header class="topbar">
+  <a class="brand" href="#"><svg class="logo" data-variant="reversed" viewBox="0 0 512 512" focusable="false" aria-hidden="true"><g transform="translate(64 64) scale(1.873)"><path class="logo-accent" d="M36 108 C32 80 49 55 83 40 C85 45 89 49 94 51 C73 65 63 78 59 91 C50 95 42 101 36 108 Z"/><path class="logo-route" d="M43 180 C50 177 51 173 50 168 C68 169 75 168 80 168 C87 174 93 178 100 181 C85 187 65 191 40 185 Z"/><path class="logo-accent" d="M161 127 C164 121 166 115 168 109 C178 120 184 130 187 140 C179 138 173 141 169 146 Z"/><path class="logo-route" d="M119 43 C143 54 160 75 162 93 C165 119 151 143 130 161 L108 152 C130 135 141 116 141 98 C141 81 132 66 118 50 Z"/><path class="logo-accent" d="M53 134 C57 129 63 124 70 121 C85 145 111 161 136 165 C143 166 150 166 166 165 C165 172 165 177 166 181 C136 193 107 183 85 168 C72 159 60 147 53 134 Z"/><path class="logo-route" d="M23 145 C31 103 79 78 135 91 L133 111 C91 102 54 115 42 146 Z"/><path class="logo-route" fill-rule="evenodd" d="M80 32 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M92 32 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/><path class="logo-route" fill-rule="evenodd" d="M4 164 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M16 164 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/><path class="logo-route" fill-rule="evenodd" d="M158 164 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M170 164 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/></g></svg>axle</a>
+  <nav class="tabs" aria-label="Sections"><a href="#">Home</a><a href="#">Needs you</a><a href="#">Board</a><a href="#">Backlog</a><a href="#">Activity</a><details class="more"><summary data-current>More: Settings<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary></details></nav>
+  <a class="palette-open" href="#"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Search or jump <kbd>Ctrl K</kbd></a>
+  <div class="pulse"><span class="pulse-item"><span class="aspect" data-aspect="live" aria-hidden="true"></span><span class="num">5</span> live</span>
+  <a class="pulse-item is-alert" href="#"><span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span><span class="num">3</span> need you</a></div>
+</header>
+<main class="page">
+<header class="s-head">
+  <div class="s-head-top">
+    <h1 class="page-title">Settings</h1>
+    <div class="s-scope"><span class="s-scope-label" id="scope-label">Scope</span>
+      <button type="button" class="s-picker" aria-labelledby="scope-label" aria-haspopup="listbox"><span class="project" data-line="1"><span class="project-org">acme</span> › web-app</span><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>
+    <div class="p-page-actions"><a class="button-like secondary" href="overrides-dark.html">Overrides across projects</a>
+      <details class="p-menu"><summary class="button-like">More actions<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div class="p-menu-list" role="menu"><button type="button" role="menuitem">Project page…</button><button type="button" role="menuitem">Show this project's repo file…</button><hr><button type="button" role="menuitem" class="p-danger-item">Reset all 7 overrides…</button></div></details>
+    </div>
+  </div>
+  <div class="s-head-bar">
+    <label class="s-search"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><span class="visually-hidden">Search settings</span><input type="search" placeholder="Search 99 settings by name, key or meaning"></label>
+    <nav class="segmented s-filter" aria-label="Which settings"><a href="#" aria-current="true">All 84</a><a href="#">Only overridden (7)</a></nav>
+    <p class="muted s-scope-line">web-app overrides 7 of the 84 settings a project can change and inherits the rest. 15 settings apply to all projects only.</p>
+  </div>
+</header>
+<div class="s-layout"><nav class="s-nav" aria-label="Setting groups and sections"><p class="s-nav-group">Workspace <span class="s-count">14</span></p><ul><li><a href="#">Interface <span class="s-count">6</span></a></li><li><a href="#">Needs you <span class="s-count">4</span></a></li><li><a href="#">Knowledge search <span class="s-count">4</span></a></li></ul><p class="s-nav-group">Intake and planning <span class="s-count">12</span></p><ul><li><a href="#">New work <span class="s-count">4</span></a></li><li><a href="#">Task sources <span class="s-moved">+ editors</span> <span class="s-count">1</span></a></li><li><a href="#">Standing jobs and schedules <span class="s-moved">+ editors</span> <span class="s-count">2</span></a></li><li><a href="#">Plans <span class="s-count">5</span></a></li></ul><p class="s-nav-group">Agents <span class="s-count">26</span></p><ul><li><a href="#">Capacity and limits <span class="s-count">5</span></a></li><li><a href="#">Autonomy and wake-ups <span class="s-count">6</span></a></li><li><a href="#">Stalls and hand-overs <span class="s-count">5</span></a></li><li><a href="#">Sessions and handoff <span class="s-count">6</span></a></li><li><a href="#">Agent context <span class="s-count">4</span></a></li></ul><p class="s-nav-group">Fleet <span class="s-count">9</span></p><ul><li><a href="#">Placement <span class="s-count">4</span></a></li><li><a href="#">Runs and retention <span class="s-count">5</span></a></li></ul><p class="s-nav-group">Review <span class="s-count">14</span></p><ul><li><a href="#">Review rounds <span class="s-count">7</span></a></li><li><a href="#">Quality gates <span class="s-count">7</span></a></li></ul><p class="s-nav-group is-current">Delivery <span class="s-count">24</span></p><ul><li><a href="#">Pull requests and stacks <span class="s-count">4</span></a></li><li><a href="#">Merging <span class="s-count">6</span></a></li><li><a href="#">Merge safety <span class="s-count">5</span></a></li><li><a href="#">Engine and GitHub <span class="s-count">4</span></a></li><li><a href="#" aria-current="true">Release and deploy <span class="s-moved">+ editors</span> <span class="s-count">5</span></a></li></ul><p class="s-nav-group">Elsewhere</p><ul><li><a href="#">Agent context preview{icon("external")}</a></li><li><a href="#">Agent profiles{icon("external")}</a></li></ul></nav><div class="s-main"><section class="s-section" aria-labelledby="sec-Release and deploy">
+  <h2 class="s-section-head" id="sec-Release and deploy"><span class="s-crumb">Delivery ›</span> Release and deploy <span class="s-count">5</span></h2>
+  <ul class="s-rows"><li class="s-row" id="setting-delivery.stages">
+  <div class="s-name"><span class="s-label">Stages after a PR</span> <code class="s-key">delivery.stages</code><p class="s-meaning">What a task with a PR moves through before it is done.</p></div>
+  <div class="s-value"><span class="s-value-text">Merged → Released → Deployed</span></div>
+  <div class="s-src"><span class="s-source" data-source="all">All projects</span></div>
+  <div class="s-act"><button type="button" class="secondary s-small">Edit…</button></div>
+</li><li class="s-row" id="setting-delivery.release_source">
+  <div class="s-name"><span class="s-label">Release source</span> <code class="s-key">delivery.release_source</code><p class="s-meaning">What moves a merged task to Released. Auto: GitHub releases for github.com projects, generic otherwise.</p></div>
+  <div class="s-value"><button type="button" class="s-select" aria-haspopup="listbox" aria-label="Release source">Auto: GitHub releases<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>
+  <div class="s-src"><span class="s-source" data-source="default">Default</span></div>
+  <div class="s-act"><button type="button" class="secondary s-small">Edit…</button></div>
+</li><li class="s-row is-here" id="setting-delivery.tag_pattern">
+  <div class="s-name"><span class="s-label">Tag prefix</span> <code class="s-key">delivery.tag_pattern</code><p class="s-meaning">Only tags and releases matching this glob count.</p></div>
+  <div class="s-value"><span class="s-value-text"><code>web-v*</code></span></div>
+  <div class="s-src"><span class="s-source" data-source="here">Overridden here</span><span class="s-inherits">inherits v* from All projects</span></div>
+  <div class="s-act"><button type="button" class="link s-reset">Reset</button><button type="button" class="secondary s-small">Edit…</button></div>
+</li><li class="s-row" id="setting-delivery.deploy_source">
+  <div class="s-name"><span class="s-label">Deploy source</span> <code class="s-key">delivery.deploy_source</code><p class="s-meaning">What moves a released task to Deployed. Auto: GitHub deployments for github.com projects, generic otherwise.</p></div>
+  <div class="s-value"><button type="button" class="s-select" aria-haspopup="listbox" aria-label="Deploy source">Auto: GitHub deployments<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button></div>
+  <div class="s-src"><span class="s-source" data-source="default">Default</span></div>
+  <div class="s-act"><button type="button" class="secondary s-small">Edit…</button></div>
+</li><li class="s-row" id="setting-delivery.required_environment">
+  <div class="s-name"><span class="s-label">Required environment</span> <code class="s-key">delivery.required_environment</code><p class="s-meaning">The deploy environment that counts as deployed.</p></div>
+  <div class="s-value"><span class="s-value-text"><code>production</code></span></div>
+  <div class="s-src"><span class="s-source" data-source="default">Default</span></div>
+  <div class="s-act"><button type="button" class="secondary s-small">Edit…</button></div>
+</li><li class="s-row" id="setting-hook:signals">
+  <div class="s-name"><span class="s-label">Signal webhook</span><p class="s-meaning">Signing secret for axl report and work.triggers events; set 3 days ago.</p></div>
+  <div class="s-value"><span class="s-value-text">fingerprint <code>a41f…9c</code></span></div>
+  <div class="s-src"><span class="s-source" data-source="set-here">Set here</span></div>
+  <div class="s-act"><button type="button" class="secondary s-small">Rotate secret…</button></div>
+</li></ul>
+</section></div></div>
+</main>
+</body></html>

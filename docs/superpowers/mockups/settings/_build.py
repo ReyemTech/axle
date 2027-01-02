@@ -52,7 +52,7 @@ TAXONOMY = [
     ("Fleet", [("Placement", 4), ("Runs and retention", 5)]),
     ("Review", [("Review rounds", 7), ("Quality gates", 7)]),
     ("Delivery", [("Pull requests and stacks", 4), ("Merging", 6), ("Merge safety", 5), ("Engine and GitHub", 4),
-                  ("Release and deploy", 0)]),
+                  ("Release and deploy", 5)]),
 ]
 GROUP_OF = {s: g for g, secs in TAXONOMY for s, _ in secs}
 
@@ -128,6 +128,9 @@ WEB_OVERRIDES = [
     ("Delivery", "Pull requests and stacks", [
         R("delivery.auto_restack", "Restack stacked PRs automatically", "Rebase child PRs when their parent is force-pushed.",
           select("Shadow", "Restack"), "default", here=(select("On", "Restack"), "Shadow from Default"))]),
+    ("Delivery", "Release and deploy", [
+        R("delivery.tag_pattern", "Tag prefix", "Only tags and releases matching this glob count.", text("<code>v*</code>"), "all",
+          here=(text("<code>web-v*</code>"), "v* from All projects"), complex_=True)]),
     ("Delivery", "Merging", [
         R("delivery.auto_merge", "Auto-merge", "Axle merges a pull request itself once every gate passes.",
           select("Low risk only", "Auto-merge"), "all", here=(select("Off", "Auto-merge"), "Low risk only from All projects"))]),
@@ -172,7 +175,27 @@ INTAKE = [
     ]),
 ]
 
-RECORD_ACTIONS = {"source:issues": "Edit source…", "job:triage": "Edit job…", "job:deps": "Edit job…"}
+def release_rows(scope):
+    rows = [
+        R("delivery.stages", "Stages after a PR", "What a task with a PR moves through before it is done.",
+          text("Merged → Released → Deployed"), "all", ["docs-site"], complex_=True),
+        R("delivery.release_source", "Release source", "What moves a merged task to Released. Auto: GitHub releases for github.com projects, generic otherwise.",
+          select("Auto: GitHub releases", "Release source"), "default", ["platform-infra"]),
+        R("delivery.tag_pattern", "Tag prefix", "Only tags and releases matching this glob count.",
+          text("<code>v*</code>"), "all", ["web-app"],
+          here=(text("<code>web-v*</code>"), "v* from All projects"), complex_=True),
+        R("delivery.deploy_source", "Deploy source", "What moves a released task to Deployed. Auto: GitHub deployments for github.com projects, generic otherwise.",
+          select("Auto: GitHub deployments", "Deploy source"), "default"),
+        R("delivery.required_environment", "Required environment", "The deploy environment that counts as deployed.",
+          text("<code>production</code>"), "default", complex_=True),
+    ]
+    if scope == "project":
+        rows.append(R("hook:signals", "Signal webhook", "Signing secret for axl report and work.triggers events; set 3 days ago.",
+                      text("fingerprint <code>a41f…9c</code>"), "set-here", complex_=True))
+    return rows
+
+
+RECORD_ACTIONS = {"hook:signals": "Rotate secret…", "source:issues": "Edit source…", "job:triage": "Edit job…", "job:deps": "Edit job…"}
 
 
 def row(r, scope, pending=False, highlight=False):
@@ -230,16 +253,16 @@ def head(scope, pending=False, filt_here=False):
             '<a class="button-like secondary" href="overrides-light.html">Overrides across projects</a>'
         more = ["Config repo…", "Agent profiles…", "Export as axle.toml…"]
         filt = ""
-        line = "Values set here apply to every project unless a project overrides them. 94 settings in 6 groups."
+        line = "Values set here apply to every project unless a project overrides them. 99 settings in 6 groups."
     else:
         picker = f'{pill("web-app")}'
         actions = '<a class="button-like secondary" href="overrides-light.html">Overrides across projects</a>'
         more = ["Project page…", "Show this project's repo file…"]
-        filt = (f'<nav class="segmented s-filter" aria-label="Which settings"><a href="#"{"" if filt_here else " aria-current=\"true\""}>All 79</a>'
-                f'<a href="#"{" aria-current=\"true\"" if filt_here else ""}>Only overridden (6)</a></nav>')
-        line = "web-app overrides 6 of the 79 settings a project can change and inherits the rest. 15 settings apply to all projects only."
+        filt = (f'<nav class="segmented s-filter" aria-label="Which settings"><a href="#"{"" if filt_here else " aria-current=\"true\""}>All 84</a>'
+                f'<a href="#"{" aria-current=\"true\"" if filt_here else ""}>Only overridden (7)</a></nav>')
+        line = "web-app overrides 7 of the 84 settings a project can change and inherits the rest. 15 settings apply to all projects only."
     more_html = "".join(f'<button type="button" role="menuitem">{m}</button>' for m in more)
-    danger = '<hr><button type="button" role="menuitem" class="p-danger-item">Reset all 6 overrides…</button>' if scope != "global" else ""
+    danger = '<hr><button type="button" role="menuitem" class="p-danger-item">Reset all 7 overrides…</button>' if scope != "global" else ""
     return f'''<header class="s-head">
   <div class="s-head-top">
     <h1 class="page-title">Settings</h1>
@@ -250,19 +273,19 @@ def head(scope, pending=False, filt_here=False):
     </div>
   </div>
   <div class="s-head-bar">
-    <label class="s-search">{icon("search")}<span class="visually-hidden">Search settings</span><input type="search" placeholder="Search 94 settings by name, key or meaning"></label>
+    <label class="s-search">{icon("search")}<span class="visually-hidden">Search settings</span><input type="search" placeholder="Search 99 settings by name, key or meaning"></label>
     {filt}
     <p class="muted s-scope-line">{line}</p>
   </div>
 </header>'''
 
 
-def nav(scope, current_group):
+def nav(scope, current_group, current_section=None):
     out = []
     for g, secs in TAXONOMY:
         cur = g == current_group
         items = "".join(
-            f'<li><a href="#"{" aria-current=\"true\"" if cur and i == 0 else ""}>{s}'
+            f'<li><a href="#"{" aria-current=\"true\"" if cur and (s == current_section if current_section else i == 0) else ""}>{s}'
             f'{" <span class=\"s-moved\">+ editors</span>" if scope == "project" and s in ("Task sources", "Standing jobs and schedules", "Release and deploy") else ""}'
             f' <span class="s-count">{n if n else ""}</span></a></li>'
             for i, (s, n) in enumerate(secs)
@@ -288,6 +311,9 @@ def page(scope, body_extra="", pending=False, highlight=None, toast="", view="re
         secs = "".join(section("Review", n, rs, scope, pending_key="review.blocking_severity" if pending else None,
                                highlight=highlight) for n, rs in REVIEW.items())
         group = "Review"
+    elif view == "release":
+        secs = section("Delivery", "Release and deploy", release_rows(scope), scope)
+        group = "Delivery"
     elif view == "only":
         secs = "".join(section(g, n, rs, scope, highlight=highlight, note="only") for g, n, rs in WEB_OVERRIDES)
         group = "Review"
@@ -296,7 +322,7 @@ def page(scope, body_extra="", pending=False, highlight=None, toast="", view="re
         secs = "".join(section("Intake and planning", n, rs, scope, add=adds.get(n)) for n, rs in INTAKE)
         group = "Intake and planning"
     return f'''{head(scope, pending=pending, filt_here=(view == "only"))}
-<div class="s-layout">{nav(scope, group)}<div class="s-main">{secs}</div></div>{toast}{body_extra}'''
+<div class="s-layout">{nav(scope, group, "Release and deploy" if view == "release" else None)}<div class="s-main">{secs}</div></div>{toast}{body_extra}'''
 
 
 def overrides():
@@ -310,6 +336,9 @@ def overrides():
         ("work.max_parallel_builds", "Parallel builds", "3", {"platform-infra": "1"}),
         ("work.autonomy", "Autonomy", "Off", {"web-app": "Pick up", "docs-site": "Resume"}),
         ("handoff.context_percent", "Hand off at", "70%", {"mobile": "60%"}),
+        ("delivery.stages", "Stages after a PR", "Merged → Released → Deployed", {"docs-site": "Merged"}),
+        ("delivery.release_source", "Release source", "Auto", {"platform-infra": "GitHub tags"}),
+        ("delivery.tag_pattern", "Tag prefix", "v*", {"web-app": "web-v*"}),
     ]
     names = [p for p, _ in PROJECTS]
     counts = {n: sum(1 for k in keys if n in k[3]) for n in names}
@@ -327,7 +356,7 @@ def overrides():
     foot = "".join(f'<td><button type="button" class="link">Reset all {counts[n]}…</button></td>' if counts[n] else '<td class="muted">none</td>' for n in names)
     return f'''<header class="s-head"><div class="s-head-top"><h1 class="page-title">Overrides across projects</h1>
 <div class="p-page-actions"><a class="button-like secondary" href="global-light.html">Back to Settings</a></div></div>
-<div class="s-head-bar"><p class="muted s-scope-line">9 settings are overridden in at least one project, 13 overrides in all. A cell that says "inherits" takes the All projects value (or the config repo's, where it sets one).</p></div></header>
+<div class="s-head-bar"><p class="muted s-scope-line">12 settings are overridden in at least one project, 16 overrides in all. A cell that says "inherits" takes the All projects value (or the config repo's, where it sets one).</p></div></header>
 <div class="s-table-wrap"><table class="s-matrix"><caption class="visually-hidden">Settings overridden per project</caption>
 <thead><tr><th scope="col">Setting</th><th scope="col">All projects value</th>{th}<th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
 <tbody>{body}</tbody><tfoot><tr><th scope="row">Per project</th><td></td>{foot}<td></td></tr></tfoot></table></div>'''
@@ -399,6 +428,8 @@ SCREENS = [
     ("edit", "d. Edit modal: Change blocking severity", lambda: page("global", body_extra=edit_modal())),
     ("pending-row", "e1. A config change waiting for you (the row)", lambda: page("global", pending=True)),
     ("pending", "e2. A config change waiting for you (the Review config change modal)", lambda: page("global", pending=True, body_extra=pending_modal())),
+    ("release-global", "f1. Release and deploy, All projects: the defaults new projects start from", lambda: page("global", view="release")),
+    ("release-project", "f2. Release and deploy, web-app: one override (tag prefix) and its webhook", lambda: page("project", view="release")),
 ]
 
 
