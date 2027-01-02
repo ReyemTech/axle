@@ -694,6 +694,11 @@ chmod 600 ~/.config/axle/ui-preview/.env.local
 AXL_PREVIEW_ENV_DIR=~/.config/axle/ui-preview just ui-preview
 ```
 
+**The preview acts as you.** Anyone who can reach its port reads everything the token can
+read (and writes with `AXL_PREVIEW_WRITES=1`); the host allowlist only stops DNS rebinding.
+Keep it on loopback, publish it only on a tailnet you alone use, and revoke the token when
+the preview is no longer needed.
+
 The token is returned once. Role `device` is needed for the chat and dispatch reads; a
 `teammate` token also works and keeps the server side read-only. Revoke it on the Tokens
 page when the preview is no longer needed. Without a token the proxy still reaches the
