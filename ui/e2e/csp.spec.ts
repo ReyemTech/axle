@@ -12,6 +12,26 @@ for (const path of PAGES) {
       await expect(page.getByRole("listbox")).toHaveCount(0);
       await page.getByRole("button", { name: "Hover for a tooltip" }).hover();
       await page.getByRole("button", { name: "Success toast" }).click();
+      // Drag and drop (dnd-kit): a keyboard drag, then "Move to…", the touch path.
+      const queue = page.getByRole("list", { name: "Sortable queue" });
+      const handle = page.getByRole("button", { name: "Reorder axl-1 Board view" });
+      await handle.focus();
+      // Each key waits for dnd-kit to act on it (the next frame).
+      const said = (text: RegExp) => expect(page.getByText(text)).toBeAttached();
+      await page.keyboard.press("Space");
+      await expect(handle).toHaveAttribute("aria-pressed", "true");
+      await page.keyboard.press("ArrowDown");
+      await said(/moved over droppable area axl-2/);
+      await page.keyboard.press("Space");
+      await said(/was dropped over droppable area axl-2/);
+      await expect(queue.getByRole("listitem").nth(1)).toContainText("axl-1");
+      await queue
+        .getByRole("listitem")
+        .filter({ hasText: "axl-3" })
+        .getByRole("button", { name: "Move to…" })
+        .click();
+      await page.getByRole("menuitem", { name: "Move to top" }).click();
+      await expect(queue.getByRole("listitem").first()).toContainText("axl-3");
     } else {
       await page.getByRole("combobox").first().click();
       await page.getByRole("option", { name: "Last 30 days" }).click();
