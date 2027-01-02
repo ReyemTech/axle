@@ -81,11 +81,19 @@ test("the Queue reorders from the keyboard @board @csp @axe", async ({
   if (!isMobile) {
     // A keyboard drag on the handle (dnd-kit): Space, ArrowDown, Space. No touch sensor, so
     // the phone has no handle.
+    const id = async (i: number) =>
+      (await row(i).getByRole("link").getAttribute("href"))?.split("/").pop() ?? "";
+    const [first, second] = [await id(0), await id(1)];
     const handle = page.getByRole("button", { name: `Drag to reorder: ${a}` });
     await handle.focus();
     await page.keyboard.press("Space");
     await expect(handle).toHaveAttribute("aria-pressed", "true");
-    const second = (await row(1).getByRole("link").getAttribute("href"))?.split("/").pop() ?? "";
+    // The lift is done once dnd-kit announces the row over its own place; keys before that
+    // are lost.
+    await expect(page.getByText(`moved over droppable area ${first}`)).toBeAttached();
+    // dnd-kit measures the other rows a frame or two after the lift; a key before that
+    // finds nothing below. A person is never this fast.
+    await page.waitForTimeout(200);
     await page.keyboard.press("ArrowDown");
     await expect(page.getByText(`moved over droppable area ${second}`)).toBeAttached();
     await page.keyboard.press("Space");
