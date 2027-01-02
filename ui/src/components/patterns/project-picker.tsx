@@ -1,10 +1,10 @@
 import { Combobox, type OptionGroup } from "@/components/ui/combobox";
 import type { Option } from "@/components/ui/select";
-import { projectLabel } from "@/lib/project";
+import { ORG_SEPARATOR, projectLabel } from "@/lib/project";
 
 export interface Project {
   key: string;
-  /** The editable display name; shown beside org/repo when it says more. */
+  /** The editable display name; shown beside org › repo when it says more. */
   name?: string | null;
   /** When the owner last used it (ISO time), for the recent group. */
   lastUsed?: string | null;
@@ -13,19 +13,19 @@ export interface Project {
 /** The recent group holds this many projects. */
 export const RECENT = 5;
 
-/** A project as a picker option: `org/repo` (org muted), its display name as the hint. */
+/** A project as a picker option: `org › repo` (org muted), its display name as the hint. */
 export function projectOption(p: Project): Option {
   const l = projectLabel(p.key, p.name);
   return {
     value: p.key,
     label: l.text,
-    ...(l.org === null ? {} : { lead: `${l.org}/` }),
+    ...(l.org === null ? {} : { lead: `${l.org}${ORG_SEPARATOR}` }),
     hint: l.name,
     search: l.search,
   };
 }
 
-/** The five most recently used projects first, then the rest by org/repo, each listed once. */
+/** The five most recently used projects first, then the rest by label, each listed once. */
 export function projectGroups(projects: Project[]): OptionGroup[] {
   const recent = projects
     .filter((p) => p.lastUsed)

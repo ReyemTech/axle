@@ -98,7 +98,9 @@ function OptionLabel({ option: { label, lead, hint } }: { option: Option }) {
       <span className="truncate">
         {split ? (
           <>
-            <span className="text-muted">{lead}</span>
+            {/* A trailing space goes outside the span, so it stays in the accessible name. */}
+            <span className="text-muted">{lead.trimEnd()}</span>
+            {lead.slice(lead.trimEnd().length)}
             <strong className="font-semibold">{label.slice(lead.length)}</strong>
           </>
         ) : (
