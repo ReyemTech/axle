@@ -130,6 +130,8 @@ same-site paths.
 - `TaskDetail.agents` (`id`, `host`, `harness` for every agent the page names), so the
   holder and the thread say who, not a UUID.
 - `TaskDetail.plan_specs`: the latest plan's acceptance specs, approved with the plan.
+- `TaskView.plan_only`, so Move to backlog is offered to a Plan this claim, also on a
+  `requires_plan` task.
 - `/ui/tasks/{id}` serves the React shell behind `AXL_UI_REACT`, `?classic=1` the classic.
 
 ## Left for PR 2 and later

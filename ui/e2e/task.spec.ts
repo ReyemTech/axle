@@ -16,6 +16,7 @@ const task = (over: object) => ({
   status: "planning",
   plan_state: "submitted",
   requires_plan: true,
+  plan_only: false,
   priority: "high",
   version: 3,
   created_at: "2027-01-02T09:00:00Z",

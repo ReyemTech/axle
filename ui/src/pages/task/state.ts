@@ -131,8 +131,8 @@ interface Row {
 /** What `taskState` leaves to the detail: a question, a PR, a session, a plan-only claim. */
 function row(state: TaskState, d: TaskDetail): Row {
   const t = d.task;
-  // Planning without requires_plan is a Plan this claim (TaskView has no plan_only).
-  const planOnly = d.task.status === "planning" && !t.requires_plan;
+  // A Plan this claim may go back to the backlog while it is planned; other held work may not.
+  const planOnly = t.status === "planning" && t.plan_only;
   const backlog: ActionId[] = planOnly ? ["backlog"] : [];
   const pr = d.prs.find((p) => p.state === "open" && p.number != null);
   const autoMerge: ActionId[] = pr

@@ -2467,6 +2467,8 @@ export interface components {
             /** @description The session holding it, what `handoff` acts on. */
             owner_session_id?: string | null;
             parent_id?: string | null;
+            /** @description Plan this: a claim only plans it, and approving the plan returns it to the backlog. */
+            plan_only: boolean;
             plan_state: string;
             priority: string;
             project_id: string;

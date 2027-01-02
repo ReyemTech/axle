@@ -16,6 +16,7 @@ export function detail(task: Partial<Task> = {}, rest: Partial<TaskDetail> = {})
       status: "open",
       plan_state: "none",
       requires_plan: false,
+      plan_only: false,
       priority: "normal",
       version: 3,
       created_at: "2027-01-02T09:00:00Z",

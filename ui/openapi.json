@@ -2908,6 +2908,10 @@
             "nullable": true,
             "type": "string"
           },
+          "plan_only": {
+            "description": "Plan this: a claim only plans it, and approving the plan returns it to the backlog.",
+            "type": "boolean"
+          },
           "plan_state": {
             "type": "string"
           },
@@ -2959,6 +2963,7 @@
           "status",
           "plan_state",
           "requires_plan",
+          "plan_only",
           "priority",
           "version",
           "created_at",

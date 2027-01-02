@@ -1194,6 +1194,16 @@ async fn tasks_are_created_and_moved_as_the_human_via_the_device() {
     let (status, body) = app.call("POST", &at("backlog"), Some(&device), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "backlog");
+    assert_eq!(body["plan_only"], false);
+    // Plan this marks it plan-only, which the task page reads.
+    let (status, body) = app
+        .call("POST", &at("plan-this"), Some(&device), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["plan_only"], true, "{body}");
+    let (status, body) = app.call("POST", &at("backlog"), Some(&device), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "backlog");
     let (status, body) = app
         .call(
             "POST",

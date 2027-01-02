@@ -556,6 +556,8 @@ pub struct TaskView {
     pub status: String,
     pub plan_state: String,
     pub requires_plan: bool,
+    /// Plan this: a claim only plans it, and approving the plan returns it to the backlog.
+    pub plan_only: bool,
     pub priority: String,
     /// What a request decision names (`RequestDecision::version`).
     pub version: i64,
@@ -629,6 +631,7 @@ impl From<&Task> for TaskView {
             status: t.status.as_str().into(),
             plan_state: word(&t.plan_state),
             requires_plan: t.requires_plan,
+            plan_only: t.plan_only,
             priority: word(&t.priority),
             version: t.version,
             owner_agent_id: t.owner_agent_id.map(|a| a.to_string()),

@@ -265,10 +265,14 @@ describe("the task page's state-to-actions table", () => {
     );
   });
 
-  it("offers Move to backlog to a Plan this claim, not to held work", () => {
-    expect(
-      card(held({ status: "planning", plan_state: "drafting", requires_plan: false })).more
-    ).toContain("Move to backlog…");
+  it("offers Move to backlog to a Plan this claim, even on a requires_plan task, not to held work", () => {
+    const planned = { status: "planning", plan_state: "drafting" } as const;
+    expect(card(held({ ...planned, requires_plan: true, plan_only: true })).more).toContain(
+      "Move to backlog…"
+    );
+    expect(card(held({ ...planned, requires_plan: false, plan_only: false })).more).not.toContain(
+      "Move to backlog…"
+    );
     expect(card(held({ status: "claimed" })).more).not.toContain("Move to backlog…");
   });
 
