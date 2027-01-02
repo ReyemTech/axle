@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { card, column, task } from "@/test/board-data";
-import { json, renderApp, shellData } from "@/test/render";
+import { json, renderApp, withProjects } from "@/test/render";
 import { BoardPage } from "./board-page";
 
 const many = Array.from({ length: 7 }, (_, i) => card(`o${i}`));
@@ -26,7 +26,7 @@ const board = {
 
 function serve(failing = false) {
   const get = vi.spyOn(api, "GET").mockImplementation(((path: string) => {
-    const shell = shellData(path);
+    const shell = withProjects(path);
     if (shell) return Promise.resolve(shell);
     if (failing) return Promise.resolve({ error: { error: "boom" }, response: json({}, 404) });
     return Promise.resolve({ data: board, response: json({}) });

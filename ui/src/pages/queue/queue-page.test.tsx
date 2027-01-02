@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
 import { task } from "@/test/board-data";
-import { json, renderApp, shellData } from "@/test/render";
+import { json, renderApp, withProjects } from "@/test/render";
 import { QueuePage } from "./queue-page";
 
 const item = (id: string, ranked = false) => ({
@@ -15,7 +15,7 @@ const item = (id: string, ranked = false) => ({
 
 function serve(groups: unknown[], rank: { status?: number } = {}) {
   vi.spyOn(api, "GET").mockImplementation(((path: string) => {
-    const shell = shellData(path);
+    const shell = withProjects(path);
     if (shell) return Promise.resolve(shell);
     return Promise.resolve({ data: { groups }, response: json({}) });
   }) as unknown as typeof api.GET);
