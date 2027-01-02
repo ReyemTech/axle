@@ -15,8 +15,8 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
 use crate::domain::{
-    DeliveryStage, DeploySource, Importance, PaneDriver, Project, ProjectDelivery, ProjectId,
-    ReleaseSource, Severity,
+    DeliveryStage, DeploySource, Importance, PaneDriver, ProjectDelivery, ProjectId, ReleaseSource,
+    Severity,
 };
 
 /// Where a stored setting lives.
@@ -3391,9 +3391,9 @@ impl Effective {
     /// `ProjectDelivery::defaults`): what `project_delivery` should hold for it. `auto`, and a
     /// GitHub source on a key that is not on `github.com`, resolve to GitHub for a
     /// `github.com` key and generic otherwise, as the defaults do.
-    pub fn delivery(&self, project: &Project, mut base: ProjectDelivery) -> ProjectDelivery {
-        let defaults = ProjectDelivery::defaults(project, base.updated_at);
-        let github = crate::shared::links::is_github_key(&project.key);
+    pub fn delivery(&self, project_key: &str, mut base: ProjectDelivery) -> ProjectDelivery {
+        let defaults = ProjectDelivery::defaults_for(base.project_id, project_key, base.updated_at);
+        let github = crate::shared::links::is_github_key(project_key);
         let text = |key: &str| self.value(key).as_str().unwrap_or_default().to_string();
         base.stages = self
             .value("delivery.stages")
@@ -6437,7 +6437,7 @@ rev = "0123456789abcdef0123456789abcdef01234567"
     #[test]
     fn delivery_keys_resolve_by_project_key() {
         let at = time::macros::datetime!(2027-01-01 0:00 UTC);
-        let project = |key: &str| Project {
+        let project = |key: &str| crate::domain::Project {
             id: ProjectId::new(),
             key: key.into(),
             display_name: key.into(),
@@ -6450,9 +6450,9 @@ rev = "0123456789abcdef0123456789abcdef01234567"
         };
         let (gh, local) = (project("github.com/acme/web"), project("local/mac/notes"));
         let defaults = Effective::defaults();
-        let d = defaults.delivery(&gh, ProjectDelivery::defaults(&gh, at));
+        let d = defaults.delivery(&gh.key, ProjectDelivery::defaults(&gh, at));
         assert_eq!(d, ProjectDelivery::defaults(&gh, at));
-        let d = defaults.delivery(&local, ProjectDelivery::defaults(&local, at));
+        let d = defaults.delivery(&local.key, ProjectDelivery::defaults(&local, at));
         assert_eq!(d.release_source, ReleaseSource::Generic);
         assert_eq!(d.deploy_source, DeploySource::Generic);
 
@@ -6464,14 +6464,14 @@ rev = "0123456789abcdef0123456789abcdef01234567"
             row("delivery.required_environment", json!("prod")),
         ];
         let e = Effective::resolve(&user, None);
-        let d = e.delivery(&gh, ProjectDelivery::defaults(&gh, at));
+        let d = e.delivery(&gh.key, ProjectDelivery::defaults(&gh, at));
         assert_eq!(d.stages, [DeliveryStage::InPr, DeliveryStage::Deployed]);
         assert_eq!(d.release_source, ReleaseSource::GithubTags);
         assert_eq!(d.tag_pattern.as_deref(), Some("v*"));
         assert_eq!(d.deploy_source, DeploySource::None);
         assert_eq!(d.required_environment, "prod");
         // A GitHub source off github.com is what `auto` gives there.
-        let d = e.delivery(&local, ProjectDelivery::defaults(&local, at));
+        let d = e.delivery(&local.key, ProjectDelivery::defaults(&local, at));
         assert_eq!(d.release_source, ReleaseSource::Generic);
         assert_eq!(d.deploy_source, DeploySource::None);
     }

@@ -13,6 +13,8 @@ mod delivery_merge;
 mod delivery_merge_guard;
 #[path = "../delivery_nudge.rs"]
 mod delivery_nudge;
+#[path = "../delivery_release_settings.rs"]
+mod delivery_release_settings;
 #[path = "../delivery_signals.rs"]
 mod delivery_signals;
 #[path = "../delivery_stuck.rs"]

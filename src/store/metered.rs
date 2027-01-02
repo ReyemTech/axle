@@ -3110,6 +3110,21 @@ impl Store for MeteredStore {
         .await
     }
 
+    async fn sync_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        force: bool,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<StagesApplied>> {
+        self.timed(
+            "sync_project_delivery",
+            self.inner
+                .sync_project_delivery(project, now, force, unblock),
+        )
+        .await
+    }
+
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         self.timed("link_pr", self.inner.link_pr(req)).await
     }

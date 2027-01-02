@@ -10,7 +10,9 @@
 //! disagree with the guarded SQL. It is kept in step in both directions:
 //! - settings to table: [`DeliveryService::sync_release_settings`] rewrites a project's row
 //!   when its effective settings differ, after every settings change and on a timer (a new
-//!   project, a config file, another replica's write);
+//!   project, a config file, another replica's write). The write is
+//!   `Store::sync_project_delivery`, which resolves the settings again inside its own
+//!   transaction, so a value computed from settings a later save replaced is never written;
 //! - table to settings: `set_stages` and `set_sources` (the Project page form, the CLI and
 //!   `/v1`) write the project's own settings first, then the row.
 //!
@@ -69,7 +71,7 @@ impl DeliveryService {
         let scope = SettingScope::Project(project.id);
         let current = settings::effective(&*self.store, Some(project.id))
             .await?
-            .delivery(project, next.clone());
+            .delivery(&project.key, next.clone());
         let changes: Vec<_> = values(next)
             .into_iter()
             .zip(values(&current))
@@ -94,10 +96,13 @@ impl DeliveryService {
     }
 
     /// Rewrites each project's `project_delivery` row whose five fields differ from its
-    /// effective settings, through the same guarded write as a settings save (so a change of
-    /// stages finishes or moves tasks as saving them does). A project at the defaults with
-    /// no row gets none. How many rows it rewrote; a failed write is logged and skipped.
+    /// effective settings (`Store::sync_project_delivery`, which checks again against the
+    /// settings in force when it writes), through the same guarded write as a settings save,
+    /// so a change of stages finishes or moves tasks as saving them does. A project at the
+    /// defaults with no row gets none. How many rows it rewrote; a failed write is logged and
+    /// skipped.
     pub async fn sync_release_settings(&self) -> Result<usize, StoreError> {
+        // A cheap first look through the cached settings; the store decides.
         let all = settings::all_effective(&*self.store).await?;
         let rows: HashMap<ProjectId, ProjectDelivery> = self
             .store
@@ -113,20 +118,22 @@ impl DeliveryService {
                 .get(&project.id)
                 .cloned()
                 .unwrap_or_else(|| ProjectDelivery::defaults(&project, now));
-            let mut want = all.get(Some(project.id)).delivery(&project, base.clone());
-            if values(&want) == values(&base) {
+            let want = all
+                .get(Some(project.id))
+                .delivery(&project.key, base.clone());
+            if want.same_release_fields(&base) {
                 continue;
             }
-            want.updated_at = now;
             match self
                 .store
-                .set_project_delivery(&want, None, Some(self.unblock_rule()))
+                .sync_project_delivery(project.id, now, false, Some(self.unblock_rule()))
                 .await
             {
-                Ok(applied) => {
+                Ok(Some(applied)) => {
                     self.notify_stages_applied(&applied).await;
                     changed += 1;
                 }
+                Ok(None) => {}
                 Err(e) => eprintln!(
                     "axl: syncing the delivery settings of project {} failed: {e}",
                     project.id

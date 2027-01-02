@@ -811,6 +811,26 @@ pub(crate) fn finished_by(stages: &[DeliveryStage], row: &DeliveringRow) -> bool
 }
 
 /// The `delivered` event a stage change records on a task it finished (the human acts).
+/// What `Store::sync_project_delivery` writes for `project` (key `key`): its stored row
+/// (or the defaults without one) with the five Release and deploy fields `effective` gives,
+/// stamped `now`. `None` when the row already holds them and `force` is off.
+pub fn synced_delivery(
+    effective: &crate::settings::Effective,
+    project: ProjectId,
+    key: &str,
+    row: Option<ProjectDelivery>,
+    now: OffsetDateTime,
+    force: bool,
+) -> Option<ProjectDelivery> {
+    let base = row.unwrap_or_else(|| ProjectDelivery::defaults_for(project, key, now));
+    let mut want = effective.delivery(key, base.clone());
+    if !force && want.same_release_fields(&base) {
+        return None;
+    }
+    want.updated_at = now;
+    Some(want)
+}
+
 pub(crate) fn stages_delivered_event(task: TaskId, d: &ProjectDelivery) -> TaskEvent {
     TaskEvent {
         id: uuid::Uuid::now_v7(),

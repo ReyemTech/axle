@@ -145,6 +145,38 @@ impl SqliteStore {
         Ok(result)
     }
 
+    /// The effective settings of the project whose settings scope is `scope` (its id),
+    /// resolved from the durable rows and the applied config files read on `c`.
+    pub(super) async fn project_effective(
+        c: &mut SqliteConnection,
+        in_scope: &str,
+        scope: &str,
+    ) -> StoreResult<Effective> {
+        let user = Self::settings_rows(c, in_scope, &SettingScope::User.db_key()).await?;
+        let rows = Self::settings_rows(c, in_scope, scope).await?;
+        let mut files = FileLayers::default();
+        for (id, file, layer) in [
+            (None, ConfigFile::Workspace, &mut files.workspace),
+            (Some(scope), ConfigFile::Repo, &mut files.repo),
+        ] {
+            let snapshot: Option<(String, Option<String>)> = sqlx::query_as(
+                "SELECT commit_sha, parsed_json FROM config_snapshots
+                 WHERE scope_id = ?1 AND project_id IS ?2 AND path = ?3 AND state = 'applied'
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(in_scope)
+            .bind(id)
+            .bind(file.path())
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some((commit, parsed)) = snapshot {
+                let parsed = parsed.as_deref().map(json_of).transpose()?;
+                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
+            }
+        }
+        Ok(Effective::resolve_layers(&user, Some(&rows), &files))
+    }
+
     pub(super) async fn apply_settings_pack(
         &self,
         project: ProjectId,
@@ -164,29 +196,7 @@ impl SqliteStore {
         }
         // Re-resolve from durable rows under the write locks. Another replica may
         // have changed an inherited value since the service checked the review token.
-        let user = Self::settings_rows(&mut tx, in_scope, &SettingScope::User.db_key()).await?;
-        let rows = Self::settings_rows(&mut tx, in_scope, &scope).await?;
-        let mut files = FileLayers::default();
-        for (id, file, layer) in [
-            (None, ConfigFile::Workspace, &mut files.workspace),
-            (Some(scope.as_str()), ConfigFile::Repo, &mut files.repo),
-        ] {
-            let snapshot: Option<(String, Option<String>)> = sqlx::query_as(
-                "SELECT commit_sha, parsed_json FROM config_snapshots
-                 WHERE scope_id = ?1 AND project_id IS ?2 AND path = ?3 AND state = 'applied'
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-            )
-            .bind(in_scope)
-            .bind(id)
-            .bind(file.path())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((commit, parsed)) = snapshot {
-                let parsed = parsed.as_deref().map(json_of).transpose()?;
-                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
-            }
-        }
-        let effective = Effective::resolve_layers(&user, Some(&rows), &files);
+        let effective = Self::project_effective(&mut tx, in_scope, &scope).await?;
         for change in changes {
             if !change.matches(&effective)
                 || Self::write_setting(
