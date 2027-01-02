@@ -1,0 +1,27 @@
+{#- The React UI's page (src/ui/react.rs): the session's CSRF token, the owner's theme and the
+    viewer's density on <html> (as the classic shell sets them), and the hashed bundle. No
+    inline script: the page CSP holds. Without a built bundle, #root says how to build it. -#}
+<!doctype html>
+<html lang="en"{% if let Some(theme) = theme %} data-theme="{{ theme }}"{% endif %} data-density="{{ density }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="csrf-token" content="{{ csrf }}">
+<title>{{ title }} · axle</title>
+<link rel="stylesheet" href="{{ crate::ui::assets::url("react/app.css") }}">
+<link rel="icon" href="{{ crate::ui::assets::url("brand/favicon.svg") }}" type="image/svg+xml">
+<link rel="icon" href="{{ crate::ui::assets::url("brand/favicon-32.png") }}" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="{{ crate::ui::assets::url("brand/apple-touch-icon.png") }}" sizes="180x180">
+<link rel="manifest" href="/ui/manifest.webmanifest">
+<meta name="theme-color" content="#10243B">
+<script type="module" src="{{ crate::ui::assets::url("react/app.js") }}"></script>
+</head>
+<body>
+<div id="root">{% if !built %}<main>
+<h1>React UI not built</h1>
+<p>React UI not built: run <code>just ui-check</code> or <code>npm run build</code> in <code>ui/</code>, then rebuild axl.</p>
+<p><a href="{{ classic }}">Open the classic page</a></p>
+</main>{% endif %}</div>
+</body>
+</html>

@@ -31,7 +31,7 @@ pub enum ConfigError {
     BadMetricsBind(String),
     #[error("AXL_METRICS_BIND must differ from the server's own address {0}")]
     MetricsBindClash(SocketAddr),
-    #[error("{0} must be true or false, got {1:?}")]
+    #[error("{0} must be true or false (or on or off), got {1:?}")]
     BadBool(&'static str, String),
     #[error("invalid trusted header name: {0:?}")]
     BadHeader(String),
@@ -444,6 +444,9 @@ pub struct ServerConfig {
     /// Serve the UI component gallery at `/ui/components` (`AXL_UI_GALLERY`, default off): a
     /// development page that renders every component in every state, for visual review.
     pub ui_gallery: bool,
+    /// Serve the React UI for the pages it has taken over (`AXL_UI_REACT`, default on); off,
+    /// every such URL serves its classic page (as `?classic=1` does for one request).
+    pub ui_react: bool,
 }
 
 /// The server cannot tell clients its own address: it is bound beyond loopback and
@@ -573,8 +576,8 @@ fn boolean(
     match get(name) {
         None => Ok(default),
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => Ok(true),
-            "false" | "0" => Ok(false),
+            "true" | "1" | "on" => Ok(true),
+            "false" | "0" | "off" => Ok(false),
             _ => Err(ConfigError::BadBool(name, raw)),
         },
     }
@@ -753,6 +756,7 @@ impl ServerConfig {
             worker_metrics_bind: optional_addr(&get, "AXL_WORKER_METRICS_BIND")?,
             supervised: get(crate::supervise::SUPERVISED_ENV).is_some_and(|v| v.trim() == "1"),
             ui_gallery: boolean(&get, "AXL_UI_GALLERY", false)?,
+            ui_react: boolean(&get, "AXL_UI_REACT", true)?,
         })
     }
 
@@ -1193,6 +1197,9 @@ mod tests {
             matches!(e, ConfigError::BadBool("AXL_COOKIE_SECURE", _)),
             "{e}"
         );
+        assert!(with(&[]).unwrap().ui_react, "the React UI is on by default");
+        assert!(!with(&[("AXL_UI_REACT", "off")]).unwrap().ui_react);
+        assert!(with(&[("AXL_UI_REACT", "on")]).unwrap().ui_react);
     }
 
     #[test]

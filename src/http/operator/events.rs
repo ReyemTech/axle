@@ -13,7 +13,8 @@
 //! `id:` is the newest row, and starts there. On Postgres a row that commits after a
 //! higher one the client already had, while it was away, is not replayed: the resume is
 //! exactly-once, and catching it would resend the rows before `Last-Event-ID`. Every `operator_stream_recheck` (30 s) it verifies its token
-//! again and ends when the token is revoked or lost the scope's grant.
+//! again and ends when the token is revoked or lost the scope's grant (through `/ui/api`:
+//! when the UI session is gone, as after logout).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
@@ -42,15 +43,22 @@ pub const RESET: &str = "reset";
 pub(super) async fn events(
     State(state): State<AppState>,
     Extension(RequestScope(scope)): Extension<RequestScope>,
+    ui: Option<Extension<super::UiSession>>,
     headers: HeaderMap,
 ) -> Result<Sse<impl Stream<Item = Result<SseEvent, Infallible>> + use<>>, ApiError> {
-    // `require_token` let it through, so the header is there; kept to verify it again.
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(crate::http::bearer)
-        .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"))?
-        .to_string();
+    // Through `/ui/api` the UI session is rechecked; otherwise `require_token` let the
+    // request through, so the header is there, kept to verify it again.
+    let presented = match ui {
+        Some(Extension(session)) => Credential::Session(session.0),
+        None => Credential::Token(
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::http::bearer)
+                .ok_or_else(|| ApiError::new(StatusCode::UNAUTHORIZED, "unauthorized"))?
+                .to_string(),
+        ),
+    };
     let last = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -120,11 +128,19 @@ async fn kept(state: &AppState, n: i64) -> Result<bool, ApiError> {
     Ok(rows.first().is_some_and(|r| r.seq == n))
 }
 
+/// What a stream verifies again every recheck.
+enum Credential {
+    /// The operator token it was opened with.
+    Token(String),
+    /// The UI session (cookie value) it was opened under, through `/ui/api`.
+    Session(String),
+}
+
 /// One stream's position and what it has yet to send.
 struct Tail {
     state: AppState,
     scope: GrantedScope,
-    presented: String,
+    presented: Credential,
     rx: tokio::sync::broadcast::Receiver<Event>,
     /// How often the token is verified again, and when it last was.
     every: std::time::Duration,
@@ -185,12 +201,17 @@ impl Tail {
         }
     }
 
-    /// Whether the token is still live and still granted this scope.
+    /// Whether the token is still live and still granted this scope, or the UI session
+    /// still signed in.
     async fn still_live(&self) -> bool {
+        let presented = match &self.presented {
+            Credential::Token(t) => t,
+            Credential::Session(id) => return crate::ui::still_live(&self.state, id).await,
+        };
         match self
             .state
             .auth
-            .verify_scoped(&self.presented, self.state.clock.now())
+            .verify_scoped(presented, self.state.clock.now())
             .await
         {
             Ok(Some(v)) => v.scopes.iter().any(|s| s.id.to_string() == self.scope.id),

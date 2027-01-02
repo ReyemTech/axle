@@ -777,8 +777,21 @@ fn time_rows(
 pub async fn usage_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: axum::http::HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> UiResult<Response> {
+    if let Some(react) = super::react::page(
+        &state,
+        &session,
+        &headers,
+        "/ui/usage",
+        raw.as_deref(),
+        "Usage",
+    )
+    .await
+    {
+        return react;
+    }
     let mut q = UsageQuery::parse(raw.as_deref());
     q.project = super::nav::scoped_project(&state, &session, q.project.take()).await?;
     let now = state.clock.now();

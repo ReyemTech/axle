@@ -899,6 +899,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/settings", "teammate"),
     ("get", "/v1/operator/autonomy", "teammate"),
     ("get", "/v1/operator/usage", "teammate"),
+    ("get", "/v1/operator/usage/breakdown", "teammate"),
     ("get", "/v1/operator/stats", "teammate"),
     ("get", "/v1/operator/wake-pause", "teammate"),
     ("get", "/v1/operator/events", "teammate"),
@@ -1780,6 +1781,78 @@ async fn settings_autonomy_and_projects_by_role() {
         .call("GET", "/v1/operator/usage", Some(&device), None)
         .await;
     assert_eq!(status, StatusCode::OK, "{usage}");
+}
+
+/// `usage/breakdown`: by day (oldest first) or by a dimension (most expensive first), the
+/// subscription estimate included; an unknown group is a 422.
+#[tokio::test]
+async fn usage_breakdown_by_day_and_model() {
+    let app = app().await;
+    let teammate = app.operator("viewer", OperatorRole::Teammate).await;
+    let by = app.agent("github.com/acme/api", "mbp").await;
+    for (key, model, billing, at) in [
+        ("r1", "claude-opus-5-5", "api", "2026-12-21T10:00:00Z"),
+        (
+            "r2",
+            "claude-opus-5-5",
+            "subscription",
+            "2026-12-22T10:00:00Z",
+        ),
+        ("r3", "claude-opus-5-5", "api", "2026-12-22T11:00:00Z"),
+    ] {
+        let report = axle::usage::report::UsageReport {
+            session_id: by.session.id,
+            parser: "claude-code/1".into(),
+            harness_version: None,
+            harness_session_id: None,
+            records: vec![json!({
+                "key": key, "at": at, "model": model,
+                "input": 1000, "output": 100,
+                "cache_write_5m": 0, "cache_write_1h": 0, "cache_read": 0, "reasoning": 0,
+                "billing": billing,
+            })],
+        };
+        let out = app.state.usage.ingest(&by, &report).await.unwrap();
+        assert_eq!(out.accepted, 1, "{out:?}");
+    }
+    let (status, days) = app
+        .call("GET", "/v1/operator/usage/breakdown", Some(&teammate), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{days}");
+    assert_eq!(days["group"], "day");
+    let keys: Vec<&str> = days["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(keys, ["2026-12-21", "2026-12-22"]);
+    assert_eq!(days["rows"][1]["requests"], 2);
+    assert!(days["rows"][1]["estimated_cost_micros"].as_f64().unwrap() > 0.0);
+    assert_eq!(days["rows"][0]["estimated_cost_micros"], 0.0);
+
+    let (status, models) = app
+        .call(
+            "GET",
+            "/v1/operator/usage/breakdown?group=model&days=30",
+            Some(&teammate),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{models}");
+    assert_eq!(models["group"], "model");
+    assert_eq!(models["rows"][0]["key"], "claude-opus-5-5", "{models}");
+    assert_eq!(models["rows"][0]["requests"], 3);
+
+    let (status, body) = app
+        .call(
+            "GET",
+            "/v1/operator/usage/breakdown?group=planet",
+            Some(&teammate),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
 // ---------------------------------------------------------------- the event stream

@@ -72,6 +72,7 @@ mod stalls;
 mod tasks;
 mod tokens;
 mod transport;
+mod ui_api_mount;
 mod wake;
 
 // The `tests/ui_*.rs` files, one module each.
@@ -127,6 +128,8 @@ async fn app_on(
     let mut config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        // These tests exercise the classic pages; `ui_api_mount` turns the React UI on.
+        "AXL_UI_REACT" => Some("off".into()),
         _ => None,
     })
     .unwrap();
@@ -401,6 +404,9 @@ async fn open_app(vars: &'static [(&'static str, &'static str)]) -> App {
         *c = ServerConfig::from_lookup(|k| {
             if k == "DATABASE_URL" {
                 return Some("sqlite::memory:".into());
+            }
+            if k == "AXL_UI_REACT" {
+                return Some("off".into());
             }
             vars.iter()
                 .find(|(n, _)| *n == k)
