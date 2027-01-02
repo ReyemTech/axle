@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Axle Settings mockups</title>
+<link rel="stylesheet" href="css/index.css"></head>
+<body>
+<h1>Axle Settings overhaul: mockups</h1>
+<p>For <code>docs/superpowers/specs/2027-01-02-settings-ux-brief.md</code> (task axl-565aa983). Approved identity (PR #960): static/app.css with 4px controls, the overlay elevation on modals and menus, icons beside words, and The State-Driven Actions Rule. Plain HTML and CSS, no script, fake data.</p>
+<table><thead><tr><th>Screen</th><th colspan="2">Theme</th></tr></thead><tbody><tr><th scope="row">a. Settings, all projects (global)</th><td><a href="global-light.html">light</a></td><td><a href="global-dark.html">dark</a></td></tr><tr><th scope="row">b. Settings, one project (web-app), only overridden, after a save</th><td><a href="project-light.html">light</a></td><td><a href="project-dark.html">dark</a></td></tr><tr><th scope="row">c. Overrides across projects</th><td><a href="overrides-light.html">light</a></td><td><a href="overrides-dark.html">dark</a></td></tr><tr><th scope="row">d. Edit modal: Change blocking severity</th><td><a href="edit-light.html">light</a></td><td><a href="edit-dark.html">dark</a></td></tr><tr><th scope="row">e1. A config change waiting for you (the row)</th><td><a href="pending-row-light.html">light</a></td><td><a href="pending-row-dark.html">dark</a></td></tr><tr><th scope="row">e2. A config change waiting for you (the Review config change modal)</th><td><a href="pending-light.html">light</a></td><td><a href="pending-dark.html">dark</a></td></tr></tbody></table>
+<h2>The model drawn</h2>
+<ul>
+<li><strong>Scope</strong> is picked on the page: All projects (global) or one project, through the ProjectPicker. The top bar no longer decides what you edit.</li>
+<li><strong>Every row</strong> shows its name and key, a one-line meaning, the effective value, and its source in words: Default, Server, Config repo @commit, Project repo @commit, Overridden here (with what it inherits otherwise), Overridden in &lt;project&gt;, Locked by config repo, or All projects only.</li>
+<li><strong>Simple keys edit inline</strong> (Switch, Select, Input) and save with an Undo toast, as today. <strong>Edit…</strong> opens the modal with the scope and a preview of who inherits the change; complex values (lists, tiers, schedules) edit only there.</li>
+<li><strong>Project scope</strong> filters to Only overridden (N), shows the inherited value beside each override, and has Reset all overrides… under More actions. Its section nav gathers the project's other customizations (standing jobs, task sources, signal hook, instructions).</li>
+<li><strong>Overrides across projects</strong> is one table of keys by projects, with resets per cell, per project and per key.</li>
+<li><strong>Waiting changes</strong> from config files mark their row and put Review changes (N)… first in the head card.</li>
+</ul>
+</body></html>
