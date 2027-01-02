@@ -5,6 +5,8 @@ import { queryKeys } from "./queryKeys";
 
 /** Presence changes send no event: agents are re-read this often while the tab is visible. */
 export const AGENTS_REFRESH_MS = 30_000;
+/** A task leaves the two-hour window with no event: Recent is re-read this often. */
+export const RECENT_REFRESH_MS = 60_000;
 
 const query = (project: string | null) => (project ? { project } : {});
 
@@ -25,5 +27,7 @@ export function useRecent(project: string | null) {
     queryKey: queryKeys.recent(project),
     queryFn: async ({ signal }) =>
       unwrap(await api.GET("/v1/operator/recent", { params: { query: query(project) }, signal })),
+    refetchInterval: RECENT_REFRESH_MS,
+    refetchIntervalInBackground: false,
   });
 }
