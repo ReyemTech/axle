@@ -84,6 +84,35 @@ pub enum MessageError {
     Store(#[from] StoreError),
 }
 
+/// Where a reply to the open message goes.
+pub struct ReplyTarget {
+    pub to_kind: &'static str,
+    pub to: String,
+    pub label: String,
+    pub subject: String,
+}
+
+/// Where the human's reply to `m` goes: its task thread, else its sending agent (with an
+/// empty `label` for the caller to fill). `None` for the human's own messages.
+pub fn reply_target(m: &Message) -> Option<ReplyTarget> {
+    match (m.task_id, m.from) {
+        (Some(t), _) => Some(ReplyTarget {
+            to_kind: "task",
+            to: t.to_string(),
+            label: String::new(),
+            subject: String::new(),
+        }),
+        (None, Actor::Agent(agent, _)) => Some(ReplyTarget {
+            to_kind: "agent",
+            to: agent.to_string(),
+            label: String::new(),
+            subject: reply_subject(m.subject.as_deref()),
+        }),
+        // The human's own message: no one to reply to.
+        (None, Actor::Human) => None,
+    }
+}
+
 /// Rejects a subject or title over `SUBJECT_MAX` characters.
 /// `Re: <subject>` (not doubled), cut to `SUBJECT_MAX` characters; empty without a subject.
 pub fn reply_subject(subject: Option<&str>) -> String {

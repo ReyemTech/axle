@@ -30,8 +30,7 @@ use super::views::{
     picker_over, project_options,
 };
 use crate::domain::{
-    Actor, Address, Message, MessageId, ProjectId, Task, TaskEventKind, TaskId, TaskStatus,
-    ack_state,
+    Address, Message, MessageId, ProjectId, Task, TaskEventKind, TaskId, TaskStatus, ack_state,
 };
 use crate::http::AppState;
 use crate::service::messages::InboxFilter;
@@ -83,13 +82,7 @@ pub struct ActivityQuery {
     pub event_before: Option<String>,
 }
 
-/// Where a reply to the open message goes.
-pub struct ReplyTarget {
-    pub to_kind: &'static str,
-    pub to: String,
-    pub label: String,
-    pub subject: String,
-}
+pub use crate::service::messages::{ReplyTarget, reply_target};
 
 pub struct AgentOption {
     pub id: String,
@@ -880,32 +873,9 @@ pub(super) async fn finished_rows(
     Ok(rows)
 }
 
-/// Where the human's reply to `m` goes: its task thread, else its sending agent (with an
-/// empty `label` for the caller to fill). `None` for the human's own messages.
-pub(super) fn reply_target(m: &Message) -> Option<ReplyTarget> {
-    match (m.task_id, m.from) {
-        (Some(t), _) => Some(ReplyTarget {
-            to_kind: "task",
-            to: t.to_string(),
-            label: String::new(),
-            subject: String::new(),
-        }),
-        (None, Actor::Agent(agent, _)) => Some(ReplyTarget {
-            to_kind: "agent",
-            to: agent.to_string(),
-            label: String::new(),
-            subject: reply_subject(m.subject.as_deref()),
-        }),
-        // The human's own message: no one to reply to.
-        (None, Actor::Human) => None,
-    }
-}
-
-use crate::service::messages::reply_subject;
-
 #[cfg(test)]
 mod tests {
-    use super::reply_subject;
+    use crate::service::messages::reply_subject;
 
     #[test]
     fn reply_subjects_are_not_doubled() {

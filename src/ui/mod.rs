@@ -43,7 +43,7 @@ pub mod needs;
 pub mod offers;
 pub mod options;
 pub mod owner_merge;
-pub mod plan_auto;
+pub use crate::service::plan_auto_chip as plan_auto;
 mod process_metrics;
 pub mod projects;
 mod queue;

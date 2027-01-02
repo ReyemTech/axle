@@ -95,21 +95,13 @@ fn every_test_file_is_in_an_area() {
 }
 
 /// The operator API's handlers call services, never the classic UI's helpers: each
-/// `crate::ui::` use under `src/http/operator/` fails unless it is one of the Needs-you card
-/// builder's entry points, which have not moved to a service yet.
+/// `crate::ui::` use under `src/http/operator/` fails unless it is allowed below.
 #[test]
 fn operator_handlers_never_use_ui() {
-    // shortcut: the Needs-you card builder is still UI code; drop these once it is a service.
-    const NOT_MOVED_YET: [&str; 7] = [
+    const ALLOWED: [&str; 1] = [
         // Not a helper: the `/ui/api` event stream checks the UI session cookie it is
         // authenticated by, and session handling belongs to the UI.
         "crate::ui::still_live",
-        "crate::ui::views::UiError",
-        "crate::ui::needs::shown",
-        "crate::ui::needs::Need::",
-        "crate::ui::needs::Class::",
-        "crate::ui::actions::hide_card",
-        "crate::ui::actions::unhide_card",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/http/operator");
     let mut found = Vec::new();
@@ -120,7 +112,7 @@ fn operator_handlers_never_use_ui() {
             let mut rest = line;
             while let Some(at) = rest.find("crate::ui::") {
                 rest = &rest[at..];
-                if !NOT_MOVED_YET.iter().any(|ok| rest.starts_with(ok)) {
+                if !ALLOWED.iter().any(|ok| rest.starts_with(ok)) {
                     found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
                 }
                 rest = &rest["crate::ui::".len()..];

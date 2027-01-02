@@ -374,6 +374,21 @@ async fn ask_worker(
 }
 
 impl AppState {
+    /// What the Needs you card builders (`service::needs`) read of this state.
+    pub fn needs_ctx(&self) -> crate::service::needs::Ctx<'_> {
+        crate::service::needs::Ctx {
+            store: &*self.store,
+            clock: &*self.clock,
+            config: &self.config,
+            delivery: &self.delivery,
+            merger: &self.merger,
+            app_drift: &self.app_drift,
+            instance_admin: self.instance_admin,
+            handoff: &self.handoff,
+            autonomy: &self.autonomy,
+        }
+    }
+
     /// Writes the forge webhook health this state buffered, then that of every scope its
     /// webhook fanned a delivery out to. A failed write is logged and kept for the next one.
     pub async fn flush_webhook_health(&self) {
