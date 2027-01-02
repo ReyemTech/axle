@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board · proposed · light</title>
+<link rel="stylesheet" href="../css/app-4px.css">
+<link rel="stylesheet" href="../css/proposed.css">
+<link rel="stylesheet" href="../css/mock.css">
+</head>
+<body>
+<div class="p-mock-bar"><strong>Proposed</strong> · mockup, fake data · <label><input type="checkbox" id="inter"> Body in Inter (Decision B2)</label></div>
+<header class="topbar">
+  <a class="brand" href="#"><svg class="logo" data-variant="reversed" viewBox="0 0 512 512" focusable="false" aria-hidden="true"><g transform="translate(64 64) scale(1.873)"><path class="logo-accent" d="M36 108 C32 80 49 55 83 40 C85 45 89 49 94 51 C73 65 63 78 59 91 C50 95 42 101 36 108 Z"/><path class="logo-route" d="M43 180 C50 177 51 173 50 168 C68 169 75 168 80 168 C87 174 93 178 100 181 C85 187 65 191 40 185 Z"/><path class="logo-accent" d="M161 127 C164 121 166 115 168 109 C178 120 184 130 187 140 C179 138 173 141 169 146 Z"/><path class="logo-route" d="M119 43 C143 54 160 75 162 93 C165 119 151 143 130 161 L108 152 C130 135 141 116 141 98 C141 81 132 66 118 50 Z"/><path class="logo-accent" d="M53 134 C57 129 63 124 70 121 C85 145 111 161 136 165 C143 166 150 166 166 165 C165 172 165 177 166 181 C136 193 107 183 85 168 C72 159 60 147 53 134 Z"/><path class="logo-route" d="M23 145 C31 103 79 78 135 91 L133 111 C91 102 54 115 42 146 Z"/><path class="logo-route" fill-rule="evenodd" d="M80 32 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M92 32 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/><path class="logo-route" fill-rule="evenodd" d="M4 164 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M16 164 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/><path class="logo-route" fill-rule="evenodd" d="M158 164 a25 25 0 1 0 50 0 a25 25 0 1 0 -50 0 M170 164 a13 13 0 1 1 26 0 a13 13 0 1 1 -26 0 Z"/></g></svg>axle</a>
+  <nav class="tabs" aria-label="Sections"><a href="#">Home</a><a href="#">Needs you <span class="tab-count">4</span></a><a href="#" aria-current="page">Board</a><a href="#">Backlog <span class="tab-count is-quiet">12</span></a><a href="#">Activity</a><details class="more"><summary>More<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg><span class="caret" aria-hidden="true"></span></summary></details></nav>
+  <a class="palette-open" href="#"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>Search or jump <kbd>Ctrl K</kbd></a>
+  <input class="search" type="search" placeholder="Filter this page  /" aria-label="Filter this page">
+  <div class="pulse">
+    <span class="pulse-item"><span class="aspect" data-aspect="live" aria-hidden="true"></span><span class="num">5</span> live</span>
+    <a class="pulse-item is-alert" href="#"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span><span class="num">2</span> blocked</a>
+    <a class="pulse-item is-alert" href="/ui/needs"><span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span><span class="num">4</span> need you</a>
+  </div>
+</header>
+<main class="page">
+<h1 class="page-title board-title">Board</h1>
+<section class="needs-you" aria-label="Needs you"><details class="needs-strip"><summary class="needs-head"><span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span><h2>Needs you</h2> <span class="count">4</span>
+<span class="needs-kinds"><span class="needs-sep" aria-hidden="true">·</span> <span class="needs-kind">2 plans</span> <span class="needs-sep" aria-hidden="true">·</span> <span class="needs-kind">1 blocked on you</span> <span class="needs-sep" aria-hidden="true">·</span> <span class="needs-kind">1 merge</span></span>
+<span class="button-like needs-toggle">Open<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></span></summary></details></section>
+<div class="board-bar filter-bar">
+  <nav class="segmented" aria-label="Board view"><a href="#" aria-current="page">Columns</a><a href="#">Queue</a></nav>
+  <nav class="priority-filter" aria-label="Priority filter"><span class="filter-label">Priority</span><span class="segmented"><a href="#" aria-current="true">Any</a><a href="#">Urgent</a><a href="#">High</a><a href="#">Normal</a><a href="#">Low</a></span></nav>
+  <span class="chip quiet" data-chip="autonomy">Autonomy: pick up · Claude 5h 62% · week 81%</span>
+  <details class="key" open><summary class="button-like">Key<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+  <dl class="key-list">
+    <div><dt><span class="state" data-status="open" data-aspect="open"><span class="aspect" data-aspect="open" aria-hidden="true"></span><span class="status">open</span></span></dt><dd>Waiting for an agent to claim it.</dd></div>
+    <div><dt><span class="state" data-status="claimed" data-aspect="claimed"><span class="aspect" data-aspect="claimed" aria-hidden="true"></span><span class="status">claimed</span></span></dt><dd>One agent holds it under a lease.</dd></div>
+    <div><dt><span class="state" data-status="blocked" data-aspect="blocked"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span><span class="status">blocked</span></span></dt><dd>Stuck; waiting on someone.</dd></div>
+    <div><dt><span class="state" data-status="review" data-aspect="review"><span class="aspect" data-aspect="review" aria-hidden="true"></span><span class="status">review</span></span></dt><dd>Finished work awaiting a check.</dd></div>
+    <div><dt><span class="state" data-status="delivering" data-aspect="delivering"><span class="aspect" data-aspect="delivering" aria-hidden="true"></span><span class="status">delivering</span></span></dt><dd>In delivery: block cleared, train still moving.</dd></div>
+    <div><dt><span class="state" data-status="done" data-aspect="done"><span class="aspect" data-aspect="done" aria-hidden="true"></span><span class="status">done</span></span></dt><dd>Finished; on the board until you ack it.</dd></div>
+  </dl></details>
+</div>
+<div id="columns" class="columns"><section class="column" data-status="open" aria-label="Open">
+  <header><span class="aspect" data-aspect="open" aria-hidden="true"></span><h2>Open</h2><span class="count">4</span></header>
+  <div class="cards"><article class="card" data-status="open" data-line="2">
+  <h3 class="card-title"><a class="card-link" href="#">Add rate limits to the public webhooks endpoint</a></h3>
+  <div class="card-meta"><span class="state" data-status="open" data-aspect="open"><span class="aspect" data-aspect="open" aria-hidden="true"></span><span class="status">open</span></span> <span class="project" data-line="2"><span class="project-org">acme</span> › platform-infra</span></div>
+  <div class="card-chips"><span class="chip" data-chip="priority-high">high priority</span> <span class="short-id">axl-8a41c0d2</span></div>
+</article><article class="card" data-status="open" data-line="4">
+  <h3 class="card-title"><a class="card-link" href="#">Document the billing export CSV columns</a></h3>
+  <div class="card-meta"><span class="state" data-status="open" data-aspect="open"><span class="aspect" data-aspect="open" aria-hidden="true"></span><span class="status">open</span></span> <span class="project" data-line="4"><span class="project-org">acme</span> › docs-site</span></div>
+  <div class="card-chips"><span class="short-id">axl-21be90f3</span></div>
+</article></div>
+</section><section class="column" data-status="claimed" aria-label="Claimed">
+  <header><span class="aspect" data-aspect="claimed" aria-hidden="true"></span><h2>Claimed</h2><span class="count">3</span></header>
+  <div class="cards"><article class="card p-changed" data-status="claimed" data-line="1">
+  <h3 class="card-title"><a class="card-link" href="#">Checkout: show tax per line item</a></h3>
+  <div class="card-meta"><span class="state" data-status="claimed" data-aspect="claimed"><span class="aspect" data-aspect="claimed" aria-hidden="true"></span><span class="status">claimed</span></span> <span class="project" data-line="1"><span class="project-org">acme</span> › web-app</span></div>
+  <div class="card-chips"><span class="short-id">axl-3f9c2a1e</span></div><p class="p-changed-note">changed just now: claimed</p><div class="card-owner"><span class="owner-label">Held by</span> <span class="owner">web-app/studio-mac/claude</span> <span class="presence" data-presence="live"><span class="aspect" data-aspect="live" aria-hidden="true"></span>live</span></div><div class="lease-meter" data-line="1" data-lease-state="ok"><span class="lease-text">lease <span class="lease-left">38m</span></span><span class="track" aria-hidden="true"><span class="occupancy" style="width:63%"></span></span></div>
+</article><article class="card" data-status="claimed" data-line="3">
+  <h3 class="card-title"><a class="card-link" href="#">Retry failed invoice emails with backoff</a></h3>
+  <div class="card-meta"><span class="state" data-status="claimed" data-aspect="claimed"><span class="aspect" data-aspect="claimed" aria-hidden="true"></span><span class="status">claimed</span></span> <span class="project" data-line="3"><span class="project-org">acme</span> › billing-api</span></div>
+  <div class="card-chips"><span class="short-id">axl-77d01b5c</span></div><div class="card-owner"><span class="owner-label">Held by</span> <span class="owner">billing-api/studio-mac/opencode</span> <span class="presence" data-presence="live"><span class="aspect" data-aspect="live" aria-hidden="true"></span>live</span></div><div class="lease-meter" data-line="3" data-lease-state="low"><span class="lease-text">lease <span class="lease-left">4m</span></span><span class="track" aria-hidden="true"><span class="occupancy" style="width:12%"></span></span></div>
+</article></div>
+</section><section class="column" data-status="blocked" aria-label="Blocked">
+  <header><span class="aspect" data-aspect="blocked" aria-hidden="true"></span><h2>Blocked</h2><span class="count">2</span></header>
+  <div class="cards"><article class="card" data-status="blocked" data-line="2">
+  <h3 class="card-title"><a class="card-link" href="#">Rotate the staging TLS certificate</a></h3><p class="card-blocked"><span class="card-blocked-label">Blocked on you:</span> <span class="card-blocked-reason">needs the DNS provider API token</span></p>
+  <div class="card-meta"><span class="state" data-status="blocked" data-aspect="blocked"><span class="aspect" data-aspect="blocked" aria-hidden="true"></span><span class="status">blocked</span></span> <span class="project" data-line="2"><span class="project-org">acme</span> › platform-infra</span></div>
+  <div class="card-chips"><span class="chip" data-chip="priority-urgent">urgent priority</span> <span class="chip" data-chip="blocked">blocked on you</span></div><div class="card-owner"><span class="owner-label">Held by</span> <span class="owner">platform-infra/build-01/codex</span> <span class="presence" data-presence="stale"><span class="aspect" data-aspect="stale" aria-hidden="true"></span>stale</span></div>
+</article></div>
+</section><section class="column" data-status="review" aria-label="Review">
+  <header><span class="aspect" data-aspect="review" aria-hidden="true"></span><h2>Review</h2><span class="count">1</span></header>
+  <div class="cards"><article class="card" data-status="claimed" data-line="2">
+  <h3 class="card-title"><a class="card-link" href="#">Move session storage to the new Postgres cluster</a></h3>
+  <div class="card-meta"><span class="state" data-status="plan-submitted" data-aspect="plan-submitted"><span class="aspect" data-aspect="plan-submitted" aria-hidden="true"></span><span class="status">plan awaiting you</span></span> <span class="project" data-line="2"><span class="project-org">acme</span> › platform-infra</span></div>
+  <div class="card-chips"><span class="chip" data-chip="plan">plan awaiting you</span></div>
+</article></div>
+</section><section class="column" data-status="shipping" data-shipping aria-label="Shipping">
+  <header><span class="aspect" data-aspect="delivering" aria-hidden="true"></span><h2>Shipping</h2><span class="count">2</span></header>
+  <div class="cards"><article class="card" data-status="claimed" data-line="1">
+  <h3 class="card-title"><a class="card-link" href="#">Search: highlight matched words</a></h3>
+  <div class="card-meta"><span class="state" data-status="delivering" data-aspect="delivering"><span class="aspect" data-aspect="delivering" aria-hidden="true"></span><span class="status">delivering</span></span> <span class="project" data-line="1"><span class="project-org">acme</span> › web-app</span></div>
+  <div class="card-chips"><span class="chip" data-chip="ship-ready">Ready to merge</span>  <a class="pr-chip" href="#">PR #409<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a></div>
+</article><article class="card" data-status="claimed" data-line="2">
+  <h3 class="card-title"><a class="card-link" href="#">Nightly backup check posts to the ops channel</a></h3>
+  <div class="card-meta"><span class="state" data-status="delivering" data-aspect="delivering"><span class="aspect" data-aspect="delivering" aria-hidden="true"></span><span class="status">delivering</span></span> <span class="project" data-line="2"><span class="project-org">acme</span> › platform-infra</span></div>
+  <div class="card-chips"><span class="chip quiet" data-chip="ship-release">merged · waiting for release</span>  <a class="pr-chip" href="#">PR #398<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg></a></div>
+</article></div>
+</section><section class="column" data-status="done" aria-label="Done">
+  <header><span class="aspect" data-aspect="done" aria-hidden="true"></span><h2>Done</h2><span class="count">2 unseen</span></header>
+  <div class="cards"><article class="card" data-status="done" data-line="4">
+  <h3 class="card-title"><a class="card-link" href="#">Fix the footer link to the status page</a></h3>
+  <div class="card-meta"><span class="state" data-status="done" data-aspect="done"><span class="aspect" data-aspect="done" aria-hidden="true"></span><span class="status">done</span></span> <span class="project" data-line="4"><span class="project-org">acme</span> › docs-site</span></div>
+  <div class="card-chips"></div><div class="card-owner"><span class="owner-label">Done by</span> <span class="owner">docs-site/laptop/claude</span> <span class="presence" data-presence="live"><span class="aspect" data-aspect="live" aria-hidden="true"></span>live</span></div>
+</article><form class="ack"><button type="button" class="secondary">Ack</button></form></div>
+</section></div>
+</main>
+</body></html>

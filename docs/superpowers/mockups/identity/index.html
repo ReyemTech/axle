@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Axle visual identity mockups</title>
+<link rel="stylesheet" href="css/index.css"></head>
+<body class="index">
+<h1>Axle visual identity: current vs proposed</h1>
+<p>Static mockups for <code>docs/superpowers/specs/2027-01-02-visual-identity-review.md</code> (task axl-eefc3a89). Plain HTML and CSS, no script, local fonts, fake data.
+Each compare page stacks the current identity (today's <code>static/app.css</code>) above the proposed one (the same plus <code>css/proposed.css</code>).</p>
+<table><thead><tr><th>Screen</th><th colspan="2">Side by side</th><th colspan="4">Single frames</th></tr></thead><tbody><tr><th scope="row">Needs you</th><td><a href="needs-light.html">Compare, light</a></td><td><a href="needs-dark.html">Compare, dark</a></td><td><a href="current/needs-light.html">Current light</a></td><td><a href="current/needs-dark.html">Current dark</a></td><td><a href="proposed/needs-light.html">Proposed light</a></td><td><a href="proposed/needs-dark.html">Proposed dark</a></td></tr><tr><th scope="row">Task</th><td><a href="task-light.html">Compare, light</a></td><td><a href="task-dark.html">Compare, dark</a></td><td><a href="current/task-light.html">Current light</a></td><td><a href="current/task-dark.html">Current dark</a></td><td><a href="proposed/task-light.html">Proposed light</a></td><td><a href="proposed/task-dark.html">Proposed dark</a></td></tr><tr><th scope="row">Board</th><td><a href="board-light.html">Compare, light</a></td><td><a href="board-dark.html">Compare, dark</a></td><td><a href="current/board-light.html">Current light</a></td><td><a href="current/board-dark.html">Current dark</a></td><td><a href="proposed/board-light.html">Proposed light</a></td><td><a href="proposed/board-dark.html">Proposed dark</a></td></tr></tbody></table>
+<h2>What to look for in the proposed frames</h2>
+<ul>
+<li><strong>Overlay elevation</strong> (Decision C): the Board's open Key popover has the one overlay shadow; in dark it sits on the lighter overlay tone. Cards and columns stay flat.</li>
+<li><strong>Radius</strong>: chips, fields and tips at 4px instead of 3px; containers stay 6px.</li>
+<li><strong>Icons beside words</strong>: lucide chevrons on More, Key and disclosures, external-link on PR links, search on "Search or jump". No icon alone, none for state.</li>
+<li><strong>Live-change highlight</strong>: the claimed "Checkout" card shows the highlight as the static 2px left rule the reduced-motion mode uses, plus its words ("changed just now").</li>
+<li><strong>Layout</strong>: Needs you as one dense row per item; the Task page's fact line and sticky actions rail.</li>
+<li><strong>Body font</strong> (Decision B): tick "Body in Inter" at the top of a proposed frame to compare with the system sans.</li>
+</ul>
+<p class="muted">The logo, palette, signal aspects, density and dark themes are unchanged on purpose: the review recommends keeping them.</p>
+</body></html>

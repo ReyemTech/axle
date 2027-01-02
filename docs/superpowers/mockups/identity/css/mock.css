@@ -1,0 +1,4 @@
+/* Mockup chrome only: the strip at the top of each frame that names the variant. */
+.p-mock-bar { padding: 4px 16px; font: 12px/1.5 system-ui, sans-serif; background: #fff7d6; color: #3b2f00; border-bottom: 1px solid #d9c36a; }
+.p-mock-bar.is-current { background: #e8edf3; color: #10243b; border-bottom-color: #b9c4d0; }
+.p-mock-bar label { margin-left: 8px; }
