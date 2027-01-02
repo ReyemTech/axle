@@ -9,21 +9,18 @@ import {
   notPriced,
   percent,
   rowCost,
+  since,
   span,
   totalCost,
   usd,
   utcDay,
-  waited,
 } from "./format";
 
 describe("format", () => {
-  it("writes how long a card has waited", () => {
+  it("writes how long since a time", () => {
     const now = Date.parse("2027-01-02T12:00:00Z");
-    expect(waited("2027-01-02T11:59:40Z", now)).toBe("just now");
-    expect(waited("2027-01-02T11:48:00Z", now)).toBe("12 min");
-    expect(waited("2027-01-02T09:00:00Z", now)).toBe("3 h");
-    expect(waited("2026-12-30T12:00:00Z", now)).toBe("3 days");
-    expect(waited("not a time", now)).toBe("not a time");
+    expect(since("2027-01-02T09:55:00Z", now)).toBe("2h 05m");
+    expect(since("not a time", now)).toBe("not a time");
   });
 
   it("writes token counts as the classic page does", () => {

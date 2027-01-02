@@ -18,7 +18,7 @@ import { HeadActions } from "@/components/patterns/head-actions";
 import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
 import { PeerText, RowAction, TaskCard, type MenuGroup } from "@/components/patterns/task-card";
-import { span } from "@/lib/format";
+import { since } from "@/lib/format";
 import { projectLabel } from "@/lib/project";
 import { canDismiss, cardActions, type CardAction } from "./need-actions";
 import { SpecChange } from "./spec-change";
@@ -127,7 +127,7 @@ function Card({ n, onAsk }: { n: Need; onAsk: (a: CardAction) => void }) {
       meta={[
         n.project_key && projectLabel(n.project_key).text,
         n.agent && `from ${n.agent}`,
-        `waiting ${span(Date.now() - Date.parse(n.since))}`,
+        `waiting ${since(n.since)}`,
         n.priority && n.priority !== "normal" && `${n.priority} priority`,
         n.stale && "stale: no answer for a while",
       ]}

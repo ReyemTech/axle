@@ -389,7 +389,7 @@ async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
         }
     };
     // A bookmarked or classic return link's project, by id or key, on every React page.
-    for page in ["/ui/backlog", "/ui/usage", "/ui/chat"] {
+    for page in ["/ui/backlog", "/ui/needs", "/ui/usage", "/ui/chat"] {
         let (status, scope) = scope_of(format!("{page}?project={asked}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(scope, [asked.to_string()], "{page}");

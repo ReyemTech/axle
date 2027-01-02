@@ -211,7 +211,7 @@ const touched = [queryKeys.needs(), queryKeys.stats(), queryKeys.tasks()];
 export function useNeedAction() {
   return useMutationToast({
     run: runNeedAction,
-    success: (i: NeedActionInput) => `${i.label}: done`,
+    success: (_out: unknown, i: NeedActionInput) => `${i.label}: done`,
     failure: (i: NeedActionInput) => `Could not ${i.label.toLowerCase()}`,
     invalidates: touched,
   });
@@ -240,7 +240,8 @@ export function useHideNeed() {
           body: { key: n.key, fingerprint: n.fingerprint, for: hideFor },
         })
       ),
-    success: (i: HideInput) => (i.for === "dismiss" ? "Card dismissed" : "Card snoozed"),
+    success: (_out: unknown, i: HideInput) =>
+      i.for === "dismiss" ? "Card dismissed" : "Card snoozed",
     failure: (i: HideInput) =>
       i.for === "dismiss" ? "Could not dismiss the card" : "Could not snooze the card",
     invalidates: touched,
