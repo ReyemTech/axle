@@ -648,6 +648,55 @@ table, list, card, confirm dialog, form rows, settings section, empty, loading a
 lines, flashes and toasts, composer, adopt notice) in each of its states, for reviewing a UI
 change in both themes. It is off by default.
 
+## React UI preview
+
+The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"). Until its pages
+are embedded in the binary, it runs as a preview beside production:
+
+```sh
+just ui-preview    # builds ui/ and serves it on http://127.0.0.1:4173/ui/
+```
+
+The preview serves the built bundle under the server's own page CSP, and forwards
+`/ui/api/*` to the operator API of `AXL_PREVIEW_TARGET` (default
+`https://axle.cac-1.reyem.tech`) with an operator token, so it shows real data:
+
+- It is **read-only**: anything but `GET` and `HEAD` answers 405 unless
+  `AXL_PREVIEW_WRITES=1` is set.
+- It drops the browser's `Origin` and `Cookie` and adds `Authorization: Bearer
+  $AXL_PREVIEW_TOKEN`. The token stays in the Vite process; it never reaches the bundle.
+- It answers only `127.0.0.1` and the hosts in `AXL_PREVIEW_HOSTS` (comma-separated,
+  default `macmini.softshell-bull.ts.net`), for publishing it on the tailnet with
+  `tailscale serve`.
+- It reads `AXL_*` variables from `.env.local` in `AXL_PREVIEW_ENV_DIR` (default `ui/`), so
+  every worktree can share one token file.
+
+`/ui/dev/gallery` shows every component in every state, with theme and density switches.
+`just ui-dev` runs the Vite dev server (port 5173) with the same proxy; it injects styles for
+hot reload, so it cannot run under the CSP.
+
+**Minting the preview token (owner).** It is an operator device login
+([HTTP API](http-api.md#post-v1loginstart-and-post-v1loginpoll)):
+
+```sh
+S=https://axle.cac-1.reyem.tech
+curl -s $S/v1/login/start -H 'Content-Type: application/json' \
+  -d '{"host":"ui-preview","purpose":"operator"}'
+# Open the verify_url it prints (/ui/connect), check the user_code, choose role "device"
+# and approve. Then, no faster than every 7 seconds until it answers with the token:
+curl -s $S/v1/login/poll -H 'Content-Type: application/json' \
+  -d '{"device_code":"<device_code>","purpose":"operator"}'
+mkdir -p ~/.config/axle/ui-preview
+( umask 077; printf 'AXL_PREVIEW_TOKEN=%s\n' '<token>' > ~/.config/axle/ui-preview/.env.local )
+chmod 600 ~/.config/axle/ui-preview/.env.local
+AXL_PREVIEW_ENV_DIR=~/.config/axle/ui-preview just ui-preview
+```
+
+The token is returned once. Role `device` is needed for the chat and dispatch reads; a
+`teammate` token also works and keeps the server side read-only. Revoke it on the Tokens
+page when the preview is no longer needed. Without a token the proxy still reaches the
+server, which answers 401.
+
 ## Engine
 
 **Engine** (`/ui/engine`) shows whether the delivery engine runs (Health) and what it

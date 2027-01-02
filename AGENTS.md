@@ -156,11 +156,27 @@ per-test state next to the link (`$(dirname "$0")`), not in the body.
   fail-open: an Axle outage must never block a harness.
 - **Install** (`src/install/`, `src/daemon/`) edits Claude Code, Codex and OpenCode configs
   with timestamped backups and an install manifest, and writes launchd/systemd user units.
-- **Web UI** is server-rendered askama templates (`templates/`) plus htmx and its SSE
-  extension, vendored in `static/` and embedded in the binary. Small, pinned, vendored
-  libraries are allowed for specific needs (e.g. uPlot for charts; pinned in
-  `static/vendor.json`, fetched by `scripts/vendor-static.sh`); no JS framework, no build
-  step, no CDN. Strict CSP (no external fonts, scripts or styles), CSRF on every POST.
+- **Web UI** is moving from server-rendered askama templates (`templates/`, htmx, vendored in
+  `static/`) to a React app in `ui/` (TypeScript strict, Vite, Tailwind 4, shadcn/ui
+  components on Base UI), a client of the operator API. Both are embedded in the binary.
+  Node is needed only at build time (`npm ci && npm run build` in `ui/`); `cargo build` works
+  without it. No CDN: every script, style, font and image is served by the binary. Strict CSP
+  is unchanged (`script-src 'self'; style-src 'self'`): no inline script, no `eval`, no
+  nonce, and no library that adds a `<style>` element at run time (Base UI runs under
+  `CSPProvider disableStyleElements`). Design tokens live in `DESIGN.md` and
+  `ui/src/styles/tokens.css`, kept equal by a test. Pages compose components from
+  `ui/src/components/`; a page never imports a primitive library or calls `fetch` itself.
+  All API access goes through the generated client in `ui/src/api/` (after an operator API
+  change, `AXL_BLESS=1 cargo test --test misc http_openapi_snapshot::`, then `npm run
+  api:gen` in `ui/`). No native widgets outside `ui/src/components/ui/`: no `<select>`,
+  `<dialog>`, `<details>`, `window.confirm`/`alert`/`prompt`, native `title` tooltips, or
+  `<input type=checkbox|radio|range|date|color|file>`; use the shadcn/Base UI primitives
+  there, and text inputs, textareas and buttons only through its `Input`, `Textarea` and
+  `Button` (ESLint enforces it). No token is stored where JavaScript can read it; every
+  write carries `X-CSRF-Token`. If you touched `ui/`, run `just ui-check` once before
+  committing (format, lint, types, tests with coverage, duplication, build). New pages are
+  React; a classic page is changed only for fixes and keeps the vendored-library rule
+  (`static/vendor.json`).
 
 ## Migration versions
 
