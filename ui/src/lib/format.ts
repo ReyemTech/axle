@@ -75,3 +75,38 @@ export function totalCost(r: Priced, micros: number = r.cost_micros): string {
   if (notPriced(r)) return "Not priced";
   return r.unpriced > 0 ? `≥ ${usd(micros)} (some models unpriced)` : usd(micros);
 }
+
+/** How long ago `iso` was, in words: `just now`, `5 min ago`, `3 h ago`, `2 d ago`. */
+export function ago(iso: string, now: number = Date.now()): string {
+  const s = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
+  if (Number.isNaN(s)) return iso;
+  if (s < 45) return "just now";
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))} min ago`;
+  if (s < 86_400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86_400)} d ago`;
+}
+
+/** A moment written out in the viewer's zone: `Tue 3 Dec, 14:05`. */
+export function moment(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("en-GB", {
+    weekday: "short",
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+/** The viewer's day of `iso`, as a separator names it: `Tuesday 3 December 2026`. */
+export function dayOf(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleDateString("en-GB", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    year: "numeric",
+  });
+}

@@ -32,6 +32,10 @@ for (const path of PAGES) {
         .click();
       await page.getByRole("menuitem", { name: "Move to top" }).click();
       await expect(queue.getByRole("listitem").first()).toContainText("axl-3");
+    } else if (path === "/ui/chat") {
+      await page.getByRole("searchbox", { name: "Search agents" }).fill("nobody");
+      // "No agent matches.", or "No agents yet." before another test has seeded one.
+      await expect(page.getByRole("status").filter({ hasText: /^No agent/ })).toBeVisible();
     } else {
       await page.getByRole("combobox").first().click();
       await page.getByRole("option", { name: "Last 30 days" }).click();

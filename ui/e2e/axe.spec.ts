@@ -1,5 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
+import { randomUUID } from "node:crypto";
 import { expect, open, test } from "./fixtures";
+import { seedAgent } from "./seed";
 
 const scan = async (page: import("@playwright/test").Page) =>
   (await new AxeBuilder({ page }).analyze()).violations.map(
@@ -9,6 +11,16 @@ const scan = async (page: import("@playwright/test").Page) =>
 test("Usage has no axe violations @axe", async ({ page }) => {
   await open(page, "/ui/usage");
   await expect(page.getByRole("status")).toHaveCount(0);
+  expect(await scan(page)).toEqual([]);
+});
+
+test("Chat has no axe violations @axe", async ({ page, request }) => {
+  const { host } = await seedAgent(request, `axe-${randomUUID().slice(0, 8)}`);
+  await open(page, "/ui/chat");
+  await page.getByRole("searchbox", { name: "Search agents" }).fill(host);
+  expect(await scan(page)).toEqual([]);
+  await page.getByRole("link", { name: new RegExp(host) }).click();
+  await expect(page.getByRole("textbox", { name: /Message/ })).toBeVisible();
   expect(await scan(page)).toEqual([]);
 });
 

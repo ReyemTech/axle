@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { compact, exact, notPriced, percent, rowCost, totalCost, usd, utcDay } from "./format";
+import {
+  ago,
+  compact,
+  dayOf,
+  exact,
+  moment,
+  notPriced,
+  percent,
+  rowCost,
+  totalCost,
+  usd,
+  utcDay,
+} from "./format";
 
 describe("format", () => {
   it("writes token counts as the classic page does", () => {
@@ -49,5 +61,18 @@ describe("costs with unpriced requests", () => {
     expect(notPriced(none)).toBe(true);
     expect(rowCost(none)).toBe("Not priced");
     expect(totalCost(none)).toBe("Not priced");
+  });
+
+  it("writes how long ago and the moment itself", () => {
+    const now = Date.parse("2027-01-02T12:00:00Z");
+    expect(ago("2027-01-02T11:59:30Z", now)).toBe("just now");
+    expect(ago("2027-01-02T11:55:00Z", now)).toBe("5 min ago");
+    expect(ago("2027-01-02T09:00:00Z", now)).toBe("3 h ago");
+    expect(ago("2026-12-31T12:00:00Z", now)).toBe("2 d ago");
+    expect(ago("nonsense", now)).toBe("nonsense");
+    expect(moment("nonsense")).toBe("nonsense");
+    expect(dayOf("nonsense")).toBe("nonsense");
+    expect(moment("2027-01-02T12:00:00Z")).toMatch(/2 Jan/);
+    expect(dayOf("2027-01-02T12:00:00Z")).toMatch(/January 2027/);
   });
 });

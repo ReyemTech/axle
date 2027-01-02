@@ -9,6 +9,7 @@ import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
 import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ChatPage } from "@/pages/chat/chat-page";
 import { UsagePage } from "@/pages/usage/usage-page";
 
 // The gallery is a development page: in the dev server, the tests and a VITE_GALLERY=1 build
@@ -33,12 +34,13 @@ function Page({ path }: { path: string }) {
       </Suspense>
     );
   if (route === "/ui/usage") return <UsagePage />;
+  if (route === "/ui/chat" || route.startsWith("/ui/chat/")) return <ChatPage />;
   return (
     <Shell>
-      <PageHead title="Axle" meta="The React UI has one page so far." />
+      <PageHead title="Axle" meta="The React UI has two pages so far." />
       <EmptyState
         title="This page is not in the React UI yet"
-        body="Usage is the first page it has taken over."
+        body="Usage and Chat are the pages it has taken over."
         action={
           <a className="font-semibold text-accent-text underline" href="/ui/usage">
             Open Usage

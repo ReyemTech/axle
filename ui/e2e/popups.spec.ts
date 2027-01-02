@@ -118,3 +118,12 @@ test.describe("the shell's popups are wide enough and on screen @popups", () => 
     await fits(page, page.getByRole("menu", { name: "Display" }));
   });
 });
+
+test.describe("Chat's popups are wide enough and on screen @popups", () => {
+  test("More actions on a phone", async ({ page, isMobile }) => {
+    test.skip(!isMobile, "a wide screen shows the action itself");
+    await open(page, "/ui/chat");
+    await page.getByRole("button", { name: "More actions" }).click();
+    await fits(page, page.getByRole("menu"));
+  });
+});

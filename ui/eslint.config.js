@@ -30,6 +30,12 @@ const nativeWidgets = [
   },
 ];
 
+// Only the Markdown pattern sets HTML, and only the server's rendered (sanitised) markdown.
+const rawHtml = {
+  selector: "JSXAttribute[name.name='dangerouslySetInnerHTML']",
+  message: "Render server markdown with the Markdown pattern; never set HTML anywhere else.",
+};
+
 export default defineConfig([
   globalIgnores([
     "dist/**",
@@ -64,8 +70,12 @@ export default defineConfig([
           message: "Only src/api/client.ts talks to the server; use the generated client.",
         },
       ],
-      "no-restricted-syntax": ["error", ...nativeWidgets],
+      "no-restricted-syntax": ["error", ...nativeWidgets, rawHtml],
     },
+  },
+  {
+    files: ["src/components/patterns/markdown.tsx"],
+    rules: { "no-restricted-syntax": ["error", ...nativeWidgets] },
   },
   {
     // The primitives wrap the native elements and Base UI; the client is the one fetch.
