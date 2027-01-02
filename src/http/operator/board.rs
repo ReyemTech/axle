@@ -2,7 +2,6 @@
 //! the board's columns and the Queue, as the classic `/ui/board` and `/ui/board/queue` build
 //! them (`service::board`, `service::rank`).
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use axum::Json;
@@ -207,9 +206,13 @@ pub(super) async fn board(
     let mut out = Vec::new();
     for (status, label) in COLUMNS {
         if status == TaskStatus::Done {
-            out.extend(delivery_columns(&cards, &delivery, stage_columns));
+            out.extend(
+                delivery_columns(&state, &cards, &delivery, stage_columns)
+                    .await
+                    .map_err(internal)?,
+            );
         }
-        let (tasks, done) = board::status_tasks(
+        let (mut tasks, done) = board::status_tasks(
             store,
             f,
             status,
@@ -238,26 +241,32 @@ pub(super) async fn board(
                 .push(b.id.to_string());
         }
         let mut col = column(status.as_str(), None, label, Vec::new());
-        let mut shown: Vec<BoardCard> = tasks.iter().map(|t| cards.card(t)).collect();
         if let Some(d) = done {
             col.done = Some(BoardDone {
                 unseen: d.unseen,
                 auto_unseen: d.auto_unseen,
             });
         } else {
-            // shortcut: the classic board also ranks a card by its subtasks' states; this
-            // reads none, so a parent with a blocked subtask is not lifted here.
-            let mut ranked: Vec<_> = tasks
-                .iter()
-                .zip(shown)
-                .map(|(t, c)| {
-                    let lease = c.lease.as_ref().map(|l| (l.left, l.ttl));
-                    let at = board::attention(t, c.urgent, |_| false, lease);
-                    ((at, Reverse(t.priority.rank())), c)
-                })
-                .collect();
-            ranked.sort_by_key(|(k, _)| *k);
-            shown = ranked.into_iter().map(|(_, c)| c).collect();
+            // The classic board's order (`service::board`): a subtask's state lifts its parent.
+            let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
+            let mut subs: HashSet<(TaskId, TaskStatus)> = HashSet::new();
+            if !ids.is_empty() {
+                for c in store.children_of(&ids).await.map_err(internal)? {
+                    if let Some(p) = c.parent_id {
+                        subs.insert((p, c.status));
+                    }
+                }
+            }
+            board::order_by_attention(
+                &mut tasks,
+                &cards.urgent,
+                |id, s| subs.contains(&(id, s)),
+                now,
+                state.config.lease_ttl,
+            );
+        }
+        let mut shown: Vec<BoardCard> = tasks.iter().map(|t| cards.card(t)).collect();
+        if done.is_none() {
             (col.gated, shown) = shown.into_iter().partition(|c| !c.blocked_by.is_empty());
         }
         col.cards = shown;
@@ -279,10 +288,15 @@ pub(super) async fn board(
 }
 
 /// The stage columns, or the one Shipping column (none when nothing delivers and the board
-/// has no stage).
-fn delivery_columns(cards: &Cards<'_>, d: &Delivery, stage_columns: bool) -> Vec<BoardColumn> {
+/// has no stage), in the classic board's order (`service::board`).
+async fn delivery_columns(
+    state: &AppState,
+    cards: &Cards<'_>,
+    d: &Delivery,
+    stage_columns: bool,
+) -> crate::store::StoreResult<Vec<BoardColumn>> {
     if stage_columns {
-        return d
+        return Ok(d
             .stages
             .iter()
             .map(|s| {
@@ -297,23 +311,24 @@ fn delivery_columns(cards: &Cards<'_>, d: &Delivery, stage_columns: bool) -> Vec
                     .collect();
                 column("delivering", Some(word(s)), s.label(), here)
             })
-            .collect();
+            .collect());
     }
     if d.stages.is_empty() && d.shipping.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    // shortcut: the classic Shipping column orders by ship tag (ready to merge first); this
-    // orders by urgent mail, then priority.
-    let mut tasks: Vec<&Task> = d.shipping.iter().collect();
-    tasks.sort_by_key(|t| (!cards.urgent.contains(&t.id), Reverse(t.priority.rank())));
-    let here = tasks
-        .into_iter()
-        .map(|t| BoardCard {
+    let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+    let shipping = d
+        .shipping_order(&*state.store, &host, &cards.urgent, state.clock.now())
+        .await?;
+    let here = shipping
+        .cards
+        .iter()
+        .map(|(t, _)| BoardCard {
             stage: t.delivery_stage.map(|s| word(&s)),
             ..cards.card(t)
         })
         .collect();
-    vec![column("delivering", None, "Shipping", here)]
+    Ok(vec![column("delivering", None, "Shipping", here)])
 }
 
 // ---------------------------------------------------------------- queue
@@ -464,7 +479,10 @@ pub(super) async fn rank_task(
             None => task,
         }
     } else {
-        // A backlog task ranks on the Backlog page, not here.
+        // A backlog task ranks on the Backlog page, not here. `project` only picks the
+        // neighbours: a rank orders its priority across every project, as the web UI's
+        // filtered Queue does (docs/operator-api.md, "Board and Queue": "With `project`, the
+        // neighbours come from that project's Queue").
         rank::move_task(store, id, after, before)
             .await
             .map_err(rank_err)?

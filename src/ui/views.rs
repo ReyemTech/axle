@@ -3,7 +3,6 @@
 //! ever a `title` (hover) attribute.
 
 use super::components::{Nav, ProjectPicker, Shell};
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use askama::Template;
@@ -23,7 +22,7 @@ use crate::domain::{
 };
 use crate::events::Event;
 use crate::http::AppState;
-use crate::service::delivery::readiness::{Blocker, MergeReason, Readiness};
+use crate::service::delivery::readiness::Blocker;
 use crate::service::settings;
 use crate::service::tasks::Progress;
 use crate::store::{Store, StoreError, StoreResult, TaskFilter};
@@ -657,140 +656,10 @@ pub struct CardView {
     pub csrf: &'static str,
 }
 
-/// What a delivering card in the Shipping column waits on, by the furthest stage its task has
-/// reached. `order` is the column's order after the cards that need the human.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShipTag {
-    /// In PR, and every open PR of its stack is ready: CI passing, merge state clean, no
-    /// change request, not queued (`service::delivery::readiness`). With the risk tier
-    /// auto-merge decided for its current PR, when one is known (`with_merge_risk`).
-    ReadyToMerge(Option<MergeRisk>),
-    /// In PR (or not yet there): waiting for the owner's merge, with what still stands in
-    /// the way when GitHub has read the stack (`None`: nothing to judge by).
-    NeedsMerge(Option<MergeReason>),
-    /// The latest queue removal still stands at an open PR's current head.
-    RemovedFromQueue(MergeReason),
-    /// Still claimed, with an open linked PR: the agent is working through its review.
-    AgentWorking,
-    WaitingRelease,
-    WaitingDeploy,
-    Deployed,
-    /// Its project has no delivery stage column (stages off).
-    Shipping,
-    /// It can never leave its stage on its own (`service::delivery::stuck`): needs you.
-    Stuck(StuckWhy),
-}
+pub use crate::service::board::{ShipTag, StuckWhy};
 
-/// Why a delivering task is stuck.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StuckWhy {
-    /// Every linked PR closed without merging.
-    PrsClosed,
-    /// At Merged, in a project with a "No releases" card.
-    NoReleases,
-}
-
+/// The tag's words, key and tooltip (its order is `service::board`).
 impl ShipTag {
-    /// The tag of a delivering task whose project enables `enabled`, before its PRs are read
-    /// (`with_readiness`).
-    pub fn of(enabled: &[DeliveryStage], furthest: Option<DeliveryStage>) -> Self {
-        if stage_column(enabled, furthest).is_none() {
-            return Self::Shipping;
-        }
-        match furthest {
-            None | Some(DeliveryStage::InPr) => Self::NeedsMerge(None),
-            Some(DeliveryStage::Merged) => Self::WaitingRelease,
-            Some(DeliveryStage::Released) => Self::WaitingDeploy,
-            Some(DeliveryStage::Deployed) => Self::Deployed,
-        }
-    }
-
-    /// A merge tag judged by the task's PR stack (`stack`, its `task_prs` rows) when its
-    /// project reads GitHub (`github`); any other tag as it is. Only a `delivering` task is
-    /// judged (`status`): it got there through the engine's clean check, review threads
-    /// included, and the Reopen rule sends it back to claimed on new unresolved threads (see
-    /// `service::delivery::readiness`). A claimed task with an open PR is never Ready.
-    pub fn with_readiness(self, stack: &[TaskPr], github: bool, status: TaskStatus) -> Self {
-        self.with_snapshot_blockers(stack, &HashMap::new(), github, status)
-    }
-
-    /// A merge tag judged by GitHub's rows and the blockers only the PRs' snapshots show
-    /// (`readiness::snapshot_blockers`: queue removals still at their current head,
-    /// unresolved review threads).
-    pub fn with_snapshot_blockers(
-        self,
-        stack: &[TaskPr],
-        removals: &HashMap<String, crate::service::delivery::readiness::Blocker>,
-        github: bool,
-        status: TaskStatus,
-    ) -> Self {
-        if !matches!(self, Self::NeedsMerge(_)) || !github || status != TaskStatus::Delivering {
-            return self;
-        }
-        match crate::service::delivery::readiness::merge_readiness_with_blockers(stack, removals) {
-            Readiness::Ready => Self::ReadyToMerge(None),
-            Readiness::NotReady(r) if matches!(r.blocker, Blocker::RemovedFromQueue(_)) => {
-                Self::RemovedFromQueue(r)
-            }
-            Readiness::NotReady(r) => Self::NeedsMerge(Some(r)),
-            Readiness::Unknown => Self::NeedsMerge(None),
-        }
-    }
-
-    /// A Ready tag with the risk tier auto-merge decided for the stack's current PR
-    /// (`store::current_pr`), from `risks` (by PR URL, `auto_merge::merge_risks`); any other
-    /// tag, or a PR with no known tier, as it is.
-    pub fn with_merge_risk(self, stack: &[TaskPr], risks: &HashMap<String, MergeRisk>) -> Self {
-        match self {
-            Self::ReadyToMerge(None) => Self::ReadyToMerge(
-                crate::store::current_pr(stack).and_then(|p| risks.get(&p.url).copied()),
-            ),
-            other => other,
-        }
-    }
-
-    /// A merge tag of a stack whose every PR closed unmerged, or a waiting-for-release tag
-    /// in a project that records no releases (`no_releases`), as `Stuck`; any other as it is.
-    pub fn with_stuck(self, stack: &[TaskPr], no_releases: bool) -> Self {
-        match self {
-            Self::ReadyToMerge(_) | Self::NeedsMerge(_) | Self::RemovedFromQueue(_)
-                if crate::service::delivery::stuck::closed_since(stack).is_some() =>
-            {
-                Self::Stuck(StuckWhy::PrsClosed)
-            }
-            Self::WaitingRelease if no_releases => Self::Stuck(StuckWhy::NoReleases),
-            other => other,
-        }
-    }
-
-    /// Whether the card waits on the human (its merge, or a stuck delivery).
-    pub fn needs_you(&self) -> bool {
-        matches!(
-            self,
-            Self::ReadyToMerge(_)
-                | Self::NeedsMerge(_)
-                | Self::RemovedFromQueue(_)
-                | Self::Stuck(_)
-        )
-    }
-
-    /// The column's order: stuck first, then ready, a merge with a reason, a plain merge,
-    /// then by stage.
-    pub fn order(&self) -> u8 {
-        match self {
-            Self::Stuck(_) => 0,
-            Self::ReadyToMerge(_) => 1,
-            Self::NeedsMerge(Some(_)) => 2,
-            Self::RemovedFromQueue(_) => 2,
-            Self::NeedsMerge(None) => 3,
-            Self::AgentWorking => 4,
-            Self::WaitingRelease => 5,
-            Self::WaitingDeploy => 6,
-            Self::Deployed => 7,
-            Self::Shipping => 8,
-        }
-    }
-
     pub fn text(&self) -> String {
         match self {
             Self::ReadyToMerge(None) => "Ready to merge".into(),
@@ -1896,18 +1765,6 @@ fn activity_href(scope: Scope, auto: bool) -> String {
     super::activity::href(&pairs)
 }
 
-/// How urgently a card asks for attention (`service::board::attention`), its subtasks read
-/// from its progress line.
-fn attention(task: &Task, card: &CardView, urgent: &HashSet<TaskId>) -> u8 {
-    let sub = |status: &str| {
-        card.progress
-            .as_ref()
-            .is_some_and(|p| p.stations.iter().any(|s| s.status == status))
-    };
-    let lease = card.lease.as_ref().map(|l| (l.left, l.ttl));
-    crate::service::board::attention(task, urgent.contains(&task.id), sub, lease)
-}
-
 /// The Done column's head: what you have not acked, and the History links.
 pub struct DoneHead {
     /// Top-level unseen done tasks (may exceed the cards shown).
@@ -2304,7 +2161,7 @@ async fn columns(
                 );
             }
         }
-        let (tasks, counts) = crate::service::board::status_tasks(
+        let (mut tasks, counts) = crate::service::board::status_tasks(
             &*state.store,
             crate::service::board::Filter { project, priority },
             status,
@@ -2327,6 +2184,16 @@ async fn columns(
         labels
             .prefetch_children_with_settings(&tasks, Some(&all_settings))
             .await?;
+        if counts.is_none() {
+            // The order is data (`service::board`); the cards render it.
+            crate::service::board::order_by_attention(
+                &mut tasks,
+                &urgent,
+                |id, s| labels.cached_children(id).iter().any(|c| c.status == s),
+                ctx.now,
+                ctx.lease_ttl,
+            );
+        }
         for t in &tasks {
             let mut c = card(labels, ctx, t).await?;
             c.blocked_by = blocked_by.of(t.id);
@@ -2353,14 +2220,6 @@ async fn columns(
                 "Ack all".to_string()
             };
         } else {
-            // Attention first, then priority; ties keep the column's order.
-            let mut ranked: Vec<((u8, Reverse<i64>), CardView)> = tasks
-                .iter()
-                .zip(cards)
-                .map(|(t, c)| ((attention(t, &c, &urgent), Reverse(t.priority.rank())), c))
-                .collect();
-            ranked.sort_by_key(|(rank, _)| *rank);
-            cards = ranked.into_iter().map(|(_, c)| c).collect();
             // Open work its blockers gate sits apart, below what can be claimed now.
             (gated, cards) = cards.into_iter().partition(|c| !c.blocked_by.is_empty());
             gated_total = gated.len();
@@ -2642,9 +2501,6 @@ struct StageBoard {
     now: OffsetDateTime,
     health: super::delivery::SourceHealth,
     d: crate::service::board::Delivery,
-    /// The Shipping column's tasks (`Delivery::shipping`) with their ship tags, by their own
-    /// project's stages.
-    tagged: Vec<(Task, ShipTag)>,
     engine_host: String,
 }
 
@@ -2656,25 +2512,11 @@ impl StageBoard {
             priority: scope.priority,
         };
         let d = crate::service::board::Delivery::load(&*state.store, filter, stage_columns).await?;
-        let tagged = d
-            .shipping
-            .iter()
-            .map(|t| {
-                let tag = if t.status == TaskStatus::Delivering {
-                    let own = d.enabled.get(&t.project_id).map_or(&[][..], Vec::as_slice);
-                    ShipTag::of(own, t.delivery_stage)
-                } else {
-                    ShipTag::AgentWorking
-                };
-                (t.clone(), tag)
-            })
-            .collect();
         Ok(Self {
             store: state.store.clone(),
             now: state.clock.now(),
             health: super::delivery::SourceHealth::of(state).await?,
             d,
-            tagged,
             engine_host: crate::delivery::engine::github::github_host(&state.config.github.api_url),
         })
     }
@@ -2692,84 +2534,42 @@ impl StageBoard {
         board: ShippingCtx<'_>,
         all_settings: &crate::service::settings::AllEffective,
     ) -> StoreResult<Option<ColumnView>> {
-        if self.d.stages.is_empty() && self.tagged.is_empty() {
+        if self.d.stages.is_empty() && self.d.shipping.is_empty() {
             return Ok(None);
         }
-        let mut ranked = Vec::with_capacity(self.tagged.len());
-        let tasks: Vec<Task> = self.tagged.iter().map(|(t, _)| t.clone()).collect();
         labels
-            .prefetch_children_with_settings(&tasks, Some(all_settings))
+            .prefetch_children_with_settings(&self.d.shipping, Some(all_settings))
             .await?;
-        let ids: Vec<TaskId> = tasks.iter().map(|t| t.id).collect();
-        let rows = if ids.is_empty() {
-            Vec::new()
-        } else {
-            self.store.task_prs(&ids).await?
-        };
+        // The order is data (`service::board`); this renders it.
+        let crate::service::board::Shipping {
+            cards: ordered,
+            rows,
+        } = self
+            .d
+            .shipping_order(&*self.store, &self.engine_host, board.urgent, self.now)
+            .await?;
         let mut stacks: HashMap<TaskId, Vec<TaskPr>> = HashMap::new();
         for p in &rows {
             stacks.entry(p.task_id).or_default().push(p.clone());
         }
-        let github_tasks: HashSet<TaskId> = self
-            .tagged
-            .iter()
-            .filter(|(task, _)| self.d.github.contains(&task.project_id))
-            .map(|(task, _)| task.id)
-            .collect();
-        let removal_rows: Vec<TaskPr> = rows
-            .iter()
-            .filter(|pr| github_tasks.contains(&pr.task_id))
-            .cloned()
-            .collect();
-        let removals = if removal_rows.is_empty() {
-            HashMap::new()
-        } else {
-            super::delivery::snapshot_blockers(&*self.store, &self.engine_host, &removal_rows)
-                .await?
-        };
-        // The risk tier of each delivering GitHub task's current PR, in one read.
+        // The risk tier of each delivering GitHub task's current PR, in one read; it words
+        // the Ready tag and orders nothing.
         let risks = super::auto_merge::merge_risks(
             &*self.store,
             &self.engine_host,
-            self.tagged
+            ordered
                 .iter()
-                .filter(|(t, _)| t.status == TaskStatus::Delivering && github_tasks.contains(&t.id))
+                .filter(|(t, _)| {
+                    t.status == TaskStatus::Delivering && self.d.github.contains(&t.project_id)
+                })
                 .filter_map(|(t, _)| stacks.get(&t.id).map(Vec::as_slice)),
         )
         .await?;
-        // The projects whose merged tasks wait on releases they never record: read only
-        // when a task here waits for a release.
-        let no_releases: HashSet<ProjectId> = if self
-            .tagged
-            .iter()
-            .any(|(_, tag)| *tag == ShipTag::WaitingRelease)
-        {
-            crate::service::delivery::stuck::no_release_projects(&*self.store, self.now)
-                .await?
-                .into_iter()
-                .map(|p| p.project_id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-        for (t, tag) in &self.tagged {
-            let mut c = card(labels, ctx, t).await?;
+        let mut cards = Vec::with_capacity(ordered.len());
+        for (t, tag) in ordered {
+            let mut c = card(labels, ctx, &t).await?;
             c.stage = t.delivery_stage.map(|s| s.label());
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
-            let tag = tag
-                .clone()
-                .with_snapshot_blockers(
-                    stack,
-                    &removals,
-                    self.d.github.contains(&t.project_id),
-                    t.status,
-                )
-                .with_merge_risk(stack, &risks);
-            let tag = if t.status == TaskStatus::Delivering {
-                tag.with_stuck(stack, no_releases.contains(&t.project_id))
-            } else {
-                tag
-            };
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);
             c.overlaps = board.overlaps.of(t.id);
@@ -2777,17 +2577,9 @@ impl StageBoard {
             c.nudge = board.overlaps.nudge(t.id);
             c.fleet = board.overlaps.fleet(t.id);
             c.show_project = board.scope.project.is_none();
-            let rank = (
-                !(tag.needs_you() || c.urgent),
-                tag.order(),
-                Reverse(t.priority.rank()),
-            );
-            c.ship = Some(tag);
-            ranked.push((rank, c));
+            c.ship = Some(tag.with_merge_risk(stack, &risks));
+            cards.push(c);
         }
-        // Stable: ties keep the store's order.
-        ranked.sort_by_key(|(rank, _)| *rank);
-        let mut cards: Vec<CardView> = ranked.into_iter().map(|(_, c)| c).collect();
         let total = cards.len();
         let (more, fewer, expanded) = cap_cards(
             &mut cards,

@@ -247,19 +247,7 @@ pub async fn panel(
     Ok(Some(AutoMergePanel { mode, rows }))
 }
 
-/// The risk tier auto-merge decided for a PR (`risk_tiers::classify`, its gate 6), as the
-/// board's "Ready to merge" tag names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeRisk {
-    /// A high-risk path: auto-merge leaves the merge to the owner.
-    High,
-    /// It cleared every gate, risk included: auto-merge takes it.
-    Low,
-    /// High risk with a current owner approval.
-    Approved,
-    /// High risk whose approval is absent or has lapsed.
-    ApprovalNeededAgain,
-}
+pub use crate::service::board::MergeRisk;
 
 impl MergeRisk {
     pub fn word(self) -> &'static str {

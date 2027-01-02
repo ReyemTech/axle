@@ -154,8 +154,11 @@ shows before "Show more". Open also has `requested` (work requests awaiting appr
 at most 50 cards. A card is its `task` with its state: `urgent` (urgent mail in its
 thread), `blocked_by` (blocker ids), `stage` and `waiting_for` (a delivering card's own
 stage), `in_pr` (a claimed task with an open PR, shown with the delivering work) and
-`lease` (`left`, `ttl` seconds). Two orders differ from the web UI's: a parent is not lifted
-by a subtask's state, and Shipping orders urgent mail, then priority, not by ship tag.
+`lease` (`left`, `ttl` seconds). The order is the web UI's, from the same code: attention first (urgent mail,
+a plan awaiting you, blocked or in review itself or through a subtask, a lease running
+out), then priority; Shipping puts what needs you first (a merge, a stuck delivery, urgent
+mail), then its ship tag (ready to merge, a merge with a reason, a plain merge, then by
+stage), then priority.
 
 `GET /v1/operator/queue` is the Queue: open tasks by priority, urgent first, each group in
 the order autonomy offers them, with the `reason`, whether you `ranked` it and how many
