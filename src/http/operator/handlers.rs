@@ -56,7 +56,7 @@ fn task_err(e: TaskError) -> ApiError {
         TaskError::PlanChanged => conflict("plan_changed"),
         TaskError::RequestChanged => conflict("request_changed"),
         TaskError::SpecChangeStale => conflict("spec_change_changed"),
-        e => crate::ui::actions::task_error(e).into(),
+        e => crate::service::task_page::task_refusal(e).into(),
     }
 }
 
@@ -75,7 +75,7 @@ impl From<crate::service::task_page::ActionError> for ApiError {
 }
 
 fn message_err(e: MessageError) -> ApiError {
-    crate::ui::actions::message_error(e).into()
+    crate::service::task_page::message_refusal(e).into()
 }
 
 fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
@@ -217,7 +217,7 @@ pub(super) async fn task(
         .into_iter()
         .collect();
     let thread = state.messages.thread(id).await.map_err(message_err)?;
-    let plan = crate::ui::needs::latest_plan(&state, id)
+    let plan = crate::service::task_page::latest_plan(&*state.store, id)
         .await
         .map_err(ApiError::internal)?;
     let projects = state
@@ -1448,8 +1448,11 @@ pub(super) async fn mark_done(
             .map_err(task_err)?;
     } else {
         if task.status == TaskStatus::Delivering {
-            crate::ui::actions::post_human_note(&state, id, note.as_deref().unwrap_or_default())
-                .await?;
+            state
+                .messages
+                .post_human_note(id, note.as_deref().unwrap_or_default())
+                .await
+                .map_err(message_err)?;
         }
         state.delivery.mark_done(id).await.map_err(delivery_err)?;
     }
@@ -1761,7 +1764,7 @@ pub(super) async fn send_message(
     let b = body(b)?;
     required(&b.body)?;
     let (kind, id) = b.to.split_once(':').unwrap_or(("", ""));
-    let to = crate::ui::actions::address(kind, id)?;
+    let to = crate::service::messages::address(kind, id)?;
     let reply_to = match b.reply_to.as_deref().filter(|r| !r.trim().is_empty()) {
         Some(r) => Some(parse(r, "message")?),
         None => None,

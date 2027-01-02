@@ -21,6 +21,7 @@ use crate::http::AppState;
 use crate::service::auth::AuthError;
 use crate::service::delivery::DeliveryError;
 use crate::service::messages::{MessageError, NewMessage};
+use crate::service::task_page::capitalise;
 use crate::service::tasks::{Caller, DoneScope, TaskError};
 use crate::store::StoreError;
 
@@ -29,25 +30,7 @@ fn see_other(to: &str) -> Response {
 }
 
 pub(crate) fn message_error(e: MessageError) -> UiError {
-    match e {
-        MessageError::BodyTooLarge { limit } => {
-            UiError::Invalid(format!("The message is over {limit} bytes."))
-        }
-        e @ MessageError::TooLong { .. } => UiError::Invalid(capitalise(&e.to_string())),
-        MessageError::NotFound(what) => UiError::Invalid(format!("That {what} does not exist.")),
-        MessageError::RequestChanged => {
-            UiError::Conflict("Nothing was done: this request changed — review it again.".into())
-        }
-        MessageError::AlreadySettled => {
-            UiError::Conflict("Nothing was done: that question is already settled.".into())
-        }
-        e @ (MessageError::MismatchedReply
-        | MessageError::BadOptions(_)
-        | MessageError::OptionsNeedHuman
-        | MessageError::TaskNeedsHuman
-        | MessageError::BadSettle(_)) => UiError::Invalid(capitalise(&e.to_string())),
-        MessageError::Store(e) => e.into(),
-    }
+    crate::service::task_page::message_refusal(e).into()
 }
 
 impl From<crate::service::task_page::ActionError> for UiError {
@@ -65,80 +48,7 @@ impl From<crate::service::task_page::ActionError> for UiError {
 }
 
 pub(crate) fn task_error(e: TaskError) -> UiError {
-    match e {
-        TaskError::NotFound => UiError::NotFound("No such task."),
-        TaskError::Message(e) => message_error(e),
-        TaskError::Store(e) => e.into(),
-        e @ (TaskError::InvalidTransition { .. }
-        | TaskError::Closed(_)
-        | TaskError::NotOwner
-        | TaskError::LeaseLost
-        | TaskError::PlanNotApproved(_)
-        | TaskError::NotPlanning(_)
-        | TaskError::NoPlanToReview(_)
-        | TaskError::PlanChanged
-        | TaskError::SpecChangeStale
-        | TaskError::DuplicateOfDone
-        | TaskError::TooManyLinks(_)
-        | TaskError::RequestChanged
-        | TaskError::Blocked { .. }
-        | TaskError::ReservedByFleet { .. }
-        | TaskError::OverLimit(_)
-        | TaskError::ParentChanged
-        | TaskError::ReleaseRefused
-        | TaskError::Unchecked(_)
-        | TaskError::PushChanged
-        | TaskError::SpecsPending(_)
-        | TaskError::BlockHasLiveDelegation
-        | TaskError::BlockHasOpenPr
-        | TaskError::TaskChanged) => UiError::Conflict(capitalise(&e.to_string())),
-        e @ (TaskError::SelfLink
-        | TaskError::BlockCycle(_)
-        | TaskError::UnknownLinkTarget(_)
-        | TaskError::DuplicateTwice
-        | TaskError::OwnParent
-        | TaskError::UnknownParent
-        | TaskError::ParentIsDescendant
-        | TaskError::WaitOnDescendant) => UiError::Invalid(capitalise(&e.to_string())),
-        e @ (TaskError::AlreadyAChild
-        | TaskError::ParentClosed(_)
-        | TaskError::ParentInBacklog
-        | TaskError::BacklogAction(_)
-        | TaskError::MoveMakesAncestorWait { .. }) => UiError::Conflict(capitalise(&e.to_string())),
-        e @ (TaskError::ReasonRequired
-        | TaskError::NothingToUpdate
-        | TaskError::WaitOnSelf
-        | TaskError::WaitTargetNotFound
-        | TaskError::WaitOnClosed(_)
-        | TaskError::WaitAlreadySatisfied(..)
-        | TaskError::UntilWithoutDependency
-        | TaskError::WaitOnAncestor
-        | TaskError::WaitCycle(_)
-        | TaskError::EmptyPlan
-        | TaskError::InvalidSpecs(_)
-        | TaskError::InvalidOrder(_)
-        | TaskError::NoteRequired
-        | TaskError::UnknownProject
-        | TaskError::InvalidLeaseTtl
-        | TaskError::ChildExtraProjects
-        | TaskError::ChildProjectMismatch
-        | TaskError::InvalidField { .. }
-        | TaskError::Paths(_)
-        | TaskError::UrgentHumanOnly
-        | TaskError::SourceCapped
-        | TaskError::TaskNestingLimit(_)
-        | TaskError::OptionRequired
-        | TaskError::Guard(_)) => UiError::Invalid(capitalise(&e.to_string())),
-    }
-}
-
-/// Service messages are lower-case fragments; pages show sentences.
-fn capitalise(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) => format!("{}{}.", c.to_uppercase(), chars.as_str()),
-        None => String::new(),
-    }
+    crate::service::task_page::task_refusal(e).into()
 }
 
 fn task_id(raw: &str) -> UiResult<TaskId> {
@@ -994,29 +904,6 @@ pub async fn cancel(
     Ok(see_other(&back_to(&form.back, id)))
 }
 
-/// Posts `note` (when not blank) into task `id`'s thread as the human: what "Complete
-/// anyway" records before a delivering task is marked done.
-pub(crate) async fn post_human_note(state: &AppState, id: TaskId, note: &str) -> UiResult<()> {
-    if note.trim().is_empty() {
-        return Ok(());
-    }
-    state
-        .messages
-        .send(
-            &Actor::Human,
-            NewMessage {
-                to: Address::Task(id),
-                subject: Some("Completed without a merged PR".into()),
-                body: note.to_string(),
-                importance: Importance::Normal,
-                reply_to: None,
-            },
-        )
-        .await
-        .map_err(message_error)?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------- delivery
 
 /// The outcome of a delivery action: back to the task page, or the page again with the
@@ -1166,7 +1053,7 @@ pub async fn merge_pr(
 #[derive(Deserialize)]
 pub struct MarkDoneForm {
     /// Recorded with the `done` event; for a `delivering` task, posted into its thread
-    /// first (`post_human_note`, "Complete anyway").
+    /// first (`MessageService::post_human_note`, "Complete anyway").
     #[serde(default)]
     note: String,
     /// `only` or `subtree`; empty asks first when the task has open subtasks.
@@ -1197,7 +1084,11 @@ pub async fn mark_done(
     // planning, requested) gets that path's refusal in the Delivery panel, as before.
     if !crate::service::tasks::HUMAN_DONE_FROM.contains(&task.status) {
         if task.status == crate::domain::TaskStatus::Delivering {
-            post_human_note(&state, id, &form.note).await?;
+            state
+                .messages
+                .post_human_note(id, &form.note)
+                .await
+                .map_err(message_error)?;
         }
         let result = state.delivery.mark_done(id).await;
         if result.is_ok() && needs_return(&form.back).is_some() {
@@ -1357,15 +1248,8 @@ fn reply_body(option: &str, typed: String) -> String {
     }
 }
 
-pub(crate) fn address(kind: &str, id: &str) -> UiResult<Address> {
-    let bad = || UiError::Invalid("Pick who the message is for.".into());
-    let id: uuid::Uuid = id.trim().parse().map_err(|_| bad())?;
-    Ok(match kind.trim() {
-        "project" => Address::Project(id.into()),
-        "agent" => Address::Agent(id.into()),
-        "task" => Address::Task(id.into()),
-        _ => return Err(bad()),
-    })
+fn address(kind: &str, id: &str) -> UiResult<Address> {
+    Ok(crate::service::messages::address(kind, id)?)
 }
 
 /// Sends a message as the human to a project, an agent or a task thread.
