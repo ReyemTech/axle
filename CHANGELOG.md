@@ -7,6 +7,44 @@ include breaking changes.
 
 ## [Unreleased]
 
+## [0.4.6](https://github.com/ReyemTech/axle/compare/v0.4.5...v0.4.6) - 2027-01-02
+
+### Added
+
+- *(ui)* React Backlog page with bulk actions
+- *(ui)* React Task page with state-driven actions
+- *(operator)* Chat's agent list, conversation and read routes
+- *(operator)* board and queue routes
+- *(ui)* React shell with top bar, scope, counters, live events and palette
+- *(settings)* release and deploy settings with all-projects defaults
+- *(ui)* embed the React bundle, mount the operator API at /ui/api, serve the React shell
+- *(operator)* task page routes for links, delivery, estimate, spec changes and hand-off
+
+### Fixed
+
+- *(ui)* a React page starts in the URL's ?project= scope
+- *(operator)* expose plan_only so Plan this claims keep Move to backlog
+- *(operator)* a Queue rank clear refuses a backlog task
+- *(board)* a Shipping card's stage comes from its project's stages
+- *(board)* one ordering for the classic board and the API
+- *(settings)* refuse a delivery save with a locked field before writing
+- *(settings)* write only the delivery fields a save changes
+- *(settings)* resolve delivery settings inside the sync's write
+- *(operator)* expose a pending spec change before it is decided
+- *(operator)* match a PR's pause mark by forge and host too
+- *(ui)* give /ui/api requests the store's real scope id
+- *(settings)* mark work.schedules as enforced
+
+### Other
+
+- Merge pull request #971 from ReyemTech/axl-55c69fd3
+- Merge pull request #967 from ReyemTech/axl-e1e5ed42
+- *(needs)* card data lives in service::needs
+- operator handlers use services, never src/ui
+- Merge pull request #966 from ReyemTech/axl-cefef987
+- shared task-page actions live in services
+- *(settings)* specs for work.schedules enforced
+
 ## [0.4.5](https://github.com/ReyemTech/axle/compare/v0.4.4...v0.4.5) - 2027-01-01
 
 ### Added
