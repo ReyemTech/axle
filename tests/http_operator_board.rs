@@ -374,3 +374,34 @@ store_matrix!(shipping_cards_show_their_stage_column, |store| async move {
         (json!("merged"), json!(true))
     );
 });
+
+store_matrix!(clearing_a_rank_refuses_a_backlog_task, |store| async move {
+    let app = app(store).await;
+    let parked = app
+        .state
+        .tasks
+        .create(
+            Caller::Human,
+            NewTask {
+                project_id: app.project,
+                title: "parked".into(),
+                requires_plan: Some(false),
+                backlog: true,
+                ..NewTask::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    let device = app.operator(OperatorRole::Device).await;
+    let (status, body) = app
+        .call(
+            "POST",
+            "/v1/operator/queue/rank",
+            &device,
+            Some(json!({"task": parked.to_string(), "clear": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "not_open");
+});

@@ -180,7 +180,7 @@ neighbours come from that project's Queue, but a rank orders the priority across
 project, as the web UI's filtered Queue does. A neighbour that is no longer
 an open task of that priority, or a move a concurrent one beat three times, is 409
 `queue_changed`: nothing moved, read the Queue again. A task that is not open is 409
-`not_open` (a backlog task ranks on the Backlog page). The answer's `position` (from 1) and
+`not_open` (a backlog task ranks on the Backlog page, and a clear never touches one). The answer's `position` (from 1) and
 `of` word the announcement: "now 2 of 5 in high priority".
 
 ## Dispatch a task to a selected target

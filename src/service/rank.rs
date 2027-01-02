@@ -359,6 +359,35 @@ pub async fn clear(store: &dyn Store, id: TaskId) -> Result<Task, RankError> {
     store.get_task(id).await?.ok_or(RankError::NotFound)
 }
 
+/// Clears the rank of open task `id` only (the Queue's clear): a task that is not open, or
+/// that left the queue for the backlog while the clear ran, is `NotOpen` with its rank
+/// kept. The store's rank guard admits open and backlog tasks alike, so the clear expects
+/// the rank it read, and a park that won the race gets its rank back (unless something set
+/// another since).
+pub async fn clear_open(store: &dyn Store, id: TaskId) -> Result<Task, RankError> {
+    let task = store.get_task(id).await?.ok_or(RankError::NotFound)?;
+    if task.status != TaskStatus::Open {
+        return Err(RankError::NotOpen);
+    }
+    let had = task.rank.clone();
+    if !store
+        .set_task_ranks(&[(id, None)], &[(id, had.clone())], Some(task.priority))
+        .await?
+    {
+        return Err(RankError::Stale);
+    }
+    let now = store.get_task(id).await?.ok_or(RankError::NotFound)?;
+    if now.status != TaskStatus::Open {
+        if had.is_some() {
+            store
+                .set_task_ranks(&[(id, had)], &[(id, None)], None)
+                .await?;
+        }
+        return Err(RankError::NotOpen);
+    }
+    Ok(now)
+}
+
 /// `n` ascending rank keys of one width, spread evenly with room between them and none
 /// ending in `0`: the keys an approved order (`task_propose_plan`'s `order`) writes, top first.
 pub fn spread(n: usize) -> Vec<String> {

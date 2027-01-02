@@ -457,7 +457,7 @@ pub(super) async fn rank_task(
     }
     let store = &*state.store;
     let task = if r.clear {
-        rank::clear(store, id).await.map_err(rank_err)?
+        rank::clear_open(store, id).await.map_err(rank_err)?
     } else if let Some(to) = r.position {
         let task = store
             .get_task(id)
