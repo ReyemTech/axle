@@ -74,6 +74,56 @@ describe("NeedsPage", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: /^Answer$/ })).toBeNull());
   });
 
+  it("shows a spec change's reason and each spec before it is approved", async () => {
+    const spec = (name: string, run: string) => ({
+      name,
+      given: "a task",
+      when: "it runs",
+      then: "it holds",
+      run,
+    });
+    serve({
+      needs: [
+        need({
+          key: "spec-change:t3",
+          need: "spec-change",
+          label: "Approve spec change",
+          title: "Harden the store",
+          plan_id: null,
+          plan_body: null,
+          pending_spec_change: {
+            proposal: "sp1",
+            at: "2027-01-02T10:00:00Z",
+            reason: "The old check is flaky.",
+            proposer_agent_id: null,
+            current: [spec("store-holds", "cargo test a")],
+            proposed: [spec("store-holds", "cargo test b"), spec("store-races", "cargo test c")],
+          },
+        }),
+      ],
+      snoozed: [],
+      dismissed: [],
+    });
+    const user = userEvent.setup();
+    renderApp(<NeedsPage />);
+    const card = await screen.findByRole("article", {
+      name: "Approve spec change: Harden the store",
+    });
+    expect(within(card).getByText("The old check is flaky.")).toBeInTheDocument();
+    await user.click(within(card).getByRole("button", { name: "Approve spec change" }));
+    const sheet = await screen.findByRole("dialog", { name: "Approve spec change" });
+    const changes = within(sheet).getByRole("list", { name: "Spec changes" });
+    expect(
+      within(changes).getByText(
+        "Changes store-holds: its check command goes from cargo test a to cargo test b"
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(changes).getByText("Adds store-races, checked by cargo test c")
+    ).toBeInTheDocument();
+    expect(within(sheet).getByText("The old check is flaky.")).toBeInTheDocument();
+  });
+
   it("snoozes from More actions, with the fingerprint it showed", async () => {
     const post = serve();
     const user = userEvent.setup();

@@ -15,7 +15,7 @@ export type Ask =
       /** A choice or some text, either, is needed. */
       requireAny?: boolean;
       /** What the sheet shows above the input. */
-      show?: "plan" | "question" | "preview";
+      show?: "plan" | "question" | "preview" | "spec";
     }
   /** A ConfirmDialog, for what cannot be undone. */
   | { kind: "confirm"; words: string; danger?: boolean }
@@ -139,12 +139,12 @@ function kindActions(n: Need): CardAction[] {
             {
               label: "Approve spec change",
               action: "spec-approve",
-              ask: sheet({ show: "preview", note: "Note (optional)" }),
+              ask: sheet({ show: "spec", note: "Note (optional)" }),
             },
             {
               label: "Reject spec change",
               action: "spec-reject",
-              ask: sheet({ show: "preview", note: "Why (optional)" }),
+              ask: sheet({ show: "spec", note: "Why (optional)" }),
             },
           ]
         : [];
@@ -174,22 +174,25 @@ function kindActions(n: Need): CardAction[] {
     case "keeps-releasing":
       return [{ label: "Start again", action: "start", ask: run }, ...answerOrReply(n)];
     case "reply":
-      return n.reply_to
-        ? [
-            {
-              label: "Reply",
-              action: "reply",
-              ask: sheet({
-                show: "preview",
-                choices: n.quick_replies,
-                note: n.quick_replies.length > 0 ? "Add a note (optional)" : "Reply",
-                noteRequired: n.quick_replies.length === 0,
-                requireAny: true,
-              }),
-            },
-            ...(n.message_id ? [{ label: "Archive", action: "archive" as const, ask: run }] : []),
-          ]
-        : [];
+      // Reply needs where a reply goes; Archive only the message.
+      return [
+        ...(n.reply_to
+          ? [
+              {
+                label: "Reply",
+                action: "reply" as const,
+                ask: sheet({
+                  show: "preview",
+                  choices: n.quick_replies,
+                  note: n.quick_replies.length > 0 ? "Add a note (optional)" : "Reply",
+                  noteRequired: n.quick_replies.length === 0,
+                  requireAny: true,
+                }),
+              },
+            ]
+          : []),
+        ...(n.message_id ? [{ label: "Archive", action: "archive" as const, ask: run }] : []),
+      ];
     case "ready-to-merge":
       return n.merge?.state === "ready"
         ? [

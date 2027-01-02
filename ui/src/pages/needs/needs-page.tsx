@@ -21,6 +21,7 @@ import { PeerText, RowAction, TaskCard, type MenuGroup } from "@/components/patt
 import { span } from "@/lib/format";
 import { projectLabel } from "@/lib/project";
 import { canDismiss, cardActions, type CardAction } from "./need-actions";
+import { SpecChange } from "./spec-change";
 
 /** The action whose sheet or confirm is open, on which card. */
 interface Asking {
@@ -48,19 +49,31 @@ export function inScope<T extends { project_key?: string | null }>(
 }
 
 function Body({ n }: { n: Need }) {
+  if (n.pending_spec_change?.reason)
+    return <PeerText clip>{n.pending_spec_change.reason}</PeerText>;
   if (n.ask) return <PeerText>{n.ask}</PeerText>;
   if (n.plan_body) return <PeerText clip>{n.plan_body}</PeerText>;
   if (n.preview) return <PeerText clip>{n.preview}</PeerText>;
   return null;
 }
 
-/** What the sheet shows above its input: the whole plan, the question, or the preview. */
-function SheetBody({ n, show }: { n: Need; show: "plan" | "question" | "preview" | undefined }) {
+/** What the sheet shows above its input: the whole plan, the question, the spec change or the preview. */
+function SheetBody({
+  n,
+  show,
+}: {
+  n: Need;
+  show: "plan" | "question" | "preview" | "spec" | undefined;
+}) {
   const text = show === "plan" ? n.plan_body : show === "question" ? n.ask : n.preview;
   return (
     <>
       <p className="text-title">{n.title}</p>
-      {text ? <PeerText>{text}</PeerText> : null}
+      {show === "spec" && n.pending_spec_change ? (
+        <SpecChange change={n.pending_spec_change} />
+      ) : text ? (
+        <PeerText>{text}</PeerText>
+      ) : null}
       {n.stall_line ? <p className="text-meta text-muted">{n.stall_line}</p> : null}
     </>
   );

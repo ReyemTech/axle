@@ -80,6 +80,27 @@ describe("cardActions", () => {
     });
   });
 
+  it("offers Archive for any message, Reply only with somewhere to send it", () => {
+    expect(labels(need({ need: "reply", reply_to: null, message_id: "m" }))).toEqual([
+      "Archive",
+      "Open the page",
+    ]);
+    expect(labels(need({ need: "reply", reply_to: null, message_id: null }))).toEqual(["Open"]);
+  });
+
+  it("shows a spec change in its sheets", () => {
+    const change = {
+      proposal: "sp",
+      at: "",
+      reason: "r",
+      proposer_agent_id: null,
+      proposed: [],
+      current: [],
+    };
+    const acts = cardActions(need({ need: "spec-change", pending_spec_change: change }));
+    expect(acts.slice(0, 2).map((a) => a.ask)).toMatchObject([{ show: "spec" }, { show: "spec" }]);
+  });
+
   it("links a PR card's primary out of Axle", () => {
     const acts = cardActions(need({ need: "review-cap", pr_url: "https://gh/pr/1" }));
     expect(acts[0]).toMatchObject({ label: "Open the PR", external: true });
