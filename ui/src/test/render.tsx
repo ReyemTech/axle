@@ -41,3 +41,15 @@ export function shellData(path: string): { data: unknown; response: Response } |
   };
   return path in data ? { data: data[path], response: json({}) } : undefined;
 }
+
+/** The shell's reads plus one project, `p1` (`github.com/acme/api`), for pages that name it. */
+export function withProjects(path: string): { data: unknown; response: Response } | undefined {
+  if (path === "/v1/operator/projects")
+    return {
+      data: {
+        projects: [{ id: "p1", key: "github.com/acme/api", display_name: "api", hidden: false }],
+      },
+      response: json({}),
+    };
+  return shellData(path);
+}

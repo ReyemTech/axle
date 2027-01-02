@@ -20,6 +20,7 @@ export function invalidationsFor(event: PublicEvent): QueryKey[] {
         ...of(task),
         queryKeys.tasks(),
         queryKeys.board(),
+        queryKeys.queue(),
         queryKeys.needs(),
         queryKeys.stats(),
       ];

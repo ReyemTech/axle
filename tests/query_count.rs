@@ -118,6 +118,8 @@ async fn seed_n(projects: usize) -> (Board, common::TempDb) {
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_UI_AUTH" => Some("none".into()),
+        // The classic pages' costs (the React board is a static shell).
+        "AXL_UI_REACT" => Some("off".into()),
         _ => None,
     })
     .unwrap();
@@ -1375,6 +1377,8 @@ async fn wake_routing_calls() {
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_UI_AUTH" => Some("none".into()),
+        // The classic pages' costs (the React board is a static shell).
+        "AXL_UI_REACT" => Some("off".into()),
         _ => None,
     })
     .unwrap();

@@ -348,3 +348,42 @@ async fn ui_api_mount_task_page_is_react_unless_classic() {
     assert!(!classic.body.contains(r#"<div id="root">"#));
     assert!(classic.text().contains("Rotate the certificate"));
 }
+
+#[tokio::test]
+async fn ui_api_mount_board_and_queue_serve_react_unless_classic() {
+    let react = react_app().await;
+    let cookie = react.login().await;
+    for (path, classic_words) in [
+        ("/ui/board", "Columns"),
+        ("/ui/board/queue", "Open tasks grouped by priority"),
+    ] {
+        let page = react.get(path, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.body);
+        assert!(
+            page.body.contains(r#"<div id="root">"#),
+            "{path}: React by default"
+        );
+        let classic = react.get(&format!("{path}?classic=1"), Some(&cookie)).await;
+        assert_eq!(classic.status, StatusCode::OK);
+        assert!(
+            !classic.body.contains(r#"<div id="root">"#),
+            "{path}?classic=1"
+        );
+        assert!(classic.text().contains(classic_words), "{}", classic.body);
+    }
+    // The classic Queue's live refresh asks for the classic page itself: an htmx request
+    // without it would be sent on to the React page.
+    let queue = react.get("/ui/board/queue?classic=1", Some(&cookie)).await;
+    assert_eq!(
+        queue.attrs("#queue-groups", "hx-get"),
+        ["/ui/board/queue?project=&classic=1"]
+    );
+
+    // AXL_UI_REACT=off: the classic pages.
+    let off = app_with(|c| c.ui_react = false).await;
+    let cookie = off.login().await;
+    for path in ["/ui/board", "/ui/board/queue"] {
+        let page = off.get(path, Some(&cookie)).await;
+        assert!(!page.body.contains(r#"<div id="root">"#), "{path}");
+    }
+}

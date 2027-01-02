@@ -424,7 +424,7 @@ async fn the_queue_refreshes_live_like_the_board() {
     assert_eq!(trigger, "sse:board delay:300ms, every 60s");
     assert_eq!(
         page.attrs("#queue-groups", "hx-get"),
-        ["/ui/board/queue?project="]
+        ["/ui/board/queue?project=&classic=1"]
     );
     assert_eq!(page.attrs("#queue-groups", "hx-select"), ["#queue-groups"]);
     assert_eq!(page.attrs("#queue-groups", "hx-swap"), ["outerHTML"]);

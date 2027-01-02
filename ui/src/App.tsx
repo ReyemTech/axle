@@ -11,6 +11,8 @@ import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ChatPage } from "@/pages/chat/chat-page";
 import { TaskPage } from "@/pages/task/task-page";
+import { BoardPage } from "@/pages/board/board-page";
+import { QueuePage } from "@/pages/queue/queue-page";
 import { UsagePage } from "@/pages/usage/usage-page";
 
 // The gallery is a development page: in the dev server, the tests and a VITE_GALLERY=1 build
@@ -38,6 +40,8 @@ function Page({ path }: { path: string }) {
   if (route === "/ui/chat" || route.startsWith("/ui/chat/")) return <ChatPage />;
   const task = /^\/ui\/tasks\/([0-9a-fA-F-]{36})$/.exec(route);
   if (task?.[1]) return <TaskPage key={task[1]} id={task[1]} />;
+  if (route === "/ui/board") return <BoardPage />;
+  if (route === "/ui/board/queue") return <QueuePage />;
   return (
     <Shell>
       <PageHead title="Axle" meta="The React UI has two pages so far." />
