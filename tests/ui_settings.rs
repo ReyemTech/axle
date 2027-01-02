@@ -72,6 +72,8 @@ async fn app() -> App {
     let config = ServerConfig::from_lookup(|k| match k {
         "DATABASE_URL" => Some("sqlite::memory:".into()),
         "AXL_ADMIN_SECRET" => Some(SECRET.into()),
+        // These tests read the classic pages (the React ones have their own, ui_api_mount).
+        "AXL_UI_REACT" => Some("off".into()),
         _ => None,
     })
     .unwrap();
