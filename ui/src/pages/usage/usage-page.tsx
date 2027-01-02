@@ -9,7 +9,7 @@ import { PageHead } from "@/components/patterns/page-head";
 import { SelectField } from "@/components/patterns/select-field";
 import { StatGrid } from "@/components/patterns/stat-grid";
 import { Shell } from "@/components/patterns/shell";
-import { compact, exact, percent, usd, utcDay } from "@/lib/format";
+import { compact, exact, notPriced, percent, rowCost, totalCost, utcDay } from "@/lib/format";
 import { projectLabel } from "@/lib/project";
 
 type Row = components["schemas"]["UsageView"];
@@ -46,15 +46,25 @@ function remember(days: number, group: Dimension) {
 }
 
 function sum(rows: Row[]) {
-  const total = { input: 0, output: 0, cache_write: 0, cache_read: 0, cost: 0, est: 0, req: 0 };
+  const total = {
+    input: 0,
+    output: 0,
+    cache_write: 0,
+    cache_read: 0,
+    cost_micros: 0,
+    est: 0,
+    requests: 0,
+    unpriced: 0,
+  };
   for (const r of rows) {
     total.input += r.input;
     total.output += r.output;
     total.cache_write += r.cache_write;
     total.cache_read += r.cache_read;
-    total.cost += r.cost_micros;
+    total.cost_micros += r.cost_micros;
     total.est += r.estimated_cost_micros;
-    total.req += r.requests;
+    total.requests += r.requests;
+    total.unpriced += r.unpriced;
   }
   return total;
 }
@@ -89,11 +99,12 @@ export function UsagePage() {
         : r.key;
   const groupLabel = GROUPS.find((g) => g.value === group)?.label ?? "Project";
   const groupCost = (byGroup.data?.rows ?? []).reduce((n, r) => n + r.cost_micros, 0);
+  const groupUnpriced = (byGroup.data?.rows ?? []).some((r) => r.unpriced > 0);
 
   const dayColumns: Column<Row>[] = [
     { key: "day", header: "Day (UTC)", cell: (r) => utcDay(r.key ?? "") },
     { key: "tokens", header: "Tokens", cell: (r) => compact(tokens(r)), numeric: true },
-    { key: "cost", header: "API-equivalent cost", cell: (r) => usd(r.cost_micros), numeric: true },
+    { key: "cost", header: "API-equivalent cost", cell: rowCost, numeric: true },
   ];
   const groupColumns: Column<Row>[] = [
     { key: "name", header: groupLabel, cell: name },
@@ -102,11 +113,12 @@ export function UsagePage() {
     { key: "output", header: "Output", cell: (r) => compact(r.output), numeric: true },
     { key: "cw", header: "Cache write", cell: (r) => compact(r.cache_write), numeric: true },
     { key: "cr", header: "Cache read", cell: (r) => compact(r.cache_read), numeric: true },
-    { key: "cost", header: "API-equivalent cost", cell: (r) => usd(r.cost_micros), numeric: true },
+    { key: "cost", header: "API-equivalent cost", cell: rowCost, numeric: true },
     {
       key: "share",
-      header: "Share of cost",
-      cell: (r) => percent(r.cost_micros, groupCost),
+      // With unpriced requests the share is of the priced cost only, as on the classic page.
+      header: groupUnpriced ? "Share of priced cost" : "Share of cost",
+      cell: (r) => (notPriced(r) ? "Not priced" : percent(r.cost_micros, groupCost)),
       numeric: true,
     },
   ];
@@ -171,9 +183,13 @@ export function UsagePage() {
               },
               { label: "Cache write", value: compact(total.cache_write) },
               { label: "Cache read", value: compact(total.cache_read) },
-              { label: "API-equivalent cost", value: usd(total.cost) },
-              { label: "Of which subscription (est.)", value: usd(total.est) },
-              { label: "Requests", value: exact(total.req) },
+              { label: "API-equivalent cost", value: totalCost(total) },
+              { label: "Of which subscription (est.)", value: totalCost(total, total.est) },
+              {
+                label: "Requests",
+                value: exact(total.requests),
+                ...(total.unpriced > 0 ? { detail: `${exact(total.unpriced)} not priced` } : {}),
+              },
             ]}
           />
           <section aria-labelledby="usage-per-day" className="flex flex-col gap-sm">
@@ -182,7 +198,7 @@ export function UsagePage() {
             </h2>
             {dayRows.length > 0 ? (
               <BarChart
-                label={`Tokens per UTC day: ${compact(allTokens)} in all, ${usd(total.cost)}`}
+                label={`Tokens per UTC day: ${compact(allTokens)} in all, ${totalCost(total)}`}
                 bars={dayRows.map((r) => ({
                   key: r.key ?? "",
                   label: utcDay(r.key ?? ""),

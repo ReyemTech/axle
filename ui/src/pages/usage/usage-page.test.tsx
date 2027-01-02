@@ -19,7 +19,8 @@ const row = (key: string | null, cost: number, extra: object = {}) => ({
   ...extra,
 });
 
-function serve(failing = false) {
+/** Every row's `unpriced` out of its 2 requests (0: priced, 1: partly, 2: none). */
+function serve(failing = false, unpriced = 0) {
   return vi.spyOn(api, "GET").mockImplementation(((
     path: string,
     init: { params?: { query?: { group?: string } } }
@@ -42,8 +43,18 @@ function serve(failing = false) {
         : query?.group === "project"
           ? [row("p1", 3_000_000), row(null, 1_000_000)]
           : [row("claude-opus-4", 4_000_000)];
+    const shown = rows.map((r) =>
+      unpriced === 0
+        ? r
+        : {
+            ...r,
+            unpriced,
+            cost_micros: unpriced === 2 ? 0 : r.cost_micros,
+            estimated_cost_micros: 0,
+          }
+    );
     return Promise.resolve({
-      data: { from: "2026-12-16T00:00:00Z", group: query?.group, rows },
+      data: { from: "2026-12-16T00:00:00Z", group: query?.group, rows: shown },
       response: json({}),
     });
   }) as never);
@@ -95,6 +106,46 @@ describe("UsagePage", () => {
     const [refresh] = screen.getAllByRole("button", { name: "Refresh" });
     if (!refresh) throw new Error("no Refresh");
     await u.click(refresh);
+  });
+
+  it("writes a fully priced range as dollars", async () => {
+    serve();
+    renderApp(<UsagePage />);
+    const totals = await screen.findByLabelText("Totals");
+    expect(await within(totals).findByText("$4.00")).toBeInTheDocument();
+    expect(within(totals).queryByText(/not priced|unpriced/i)).toBeNull();
+    const byProject = screen.getByRole("table", { name: "Usage by project" });
+    expect(await within(byProject).findByText("$3.00")).toBeInTheDocument();
+    expect(within(byProject).getByRole("columnheader", { name: "Share of cost" })).toBeVisible();
+  });
+
+  it("says a partly priced range is a lower bound", async () => {
+    serve(false, 1);
+    renderApp(<UsagePage />);
+    const totals = await screen.findByLabelText("Totals");
+    expect(await within(totals).findByText("≥ $4.00 (some models unpriced)")).toBeInTheDocument();
+    expect(within(totals).getByText("2 not priced")).toBeInTheDocument();
+    const byProject = screen.getByRole("table", { name: "Usage by project" });
+    expect(await within(byProject).findByText("$3.00 + 1 not priced")).toBeInTheDocument();
+    expect(
+      within(byProject).getByRole("columnheader", { name: "Share of priced cost" })
+    ).toBeVisible();
+    // The phone's row cards say it too.
+    const cards = screen.getByRole("list", { name: "Usage by project" });
+    expect(within(cards).getAllByText("$3.00 + 1 not priced")).toHaveLength(1);
+  });
+
+  it("never shows $0.00 for a range with no price", async () => {
+    serve(false, 2);
+    renderApp(<UsagePage />);
+    const totals = await screen.findByLabelText("Totals");
+    expect(await within(totals).findAllByText("Not priced")).toHaveLength(2);
+    expect(screen.queryByText("$0.00")).toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Tokens per UTC day: 3.0k in all, Not priced" })
+    ).toBeInTheDocument();
+    const byProject = screen.getByRole("table", { name: "Usage by project" });
+    expect((await within(byProject).findAllByText("Not priced")).length).toBeGreaterThan(0);
   });
 
   it("says so when the server fails", async () => {

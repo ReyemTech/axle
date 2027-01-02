@@ -43,3 +43,35 @@ export function percent(part: number, whole: number): string {
   const p = (part / whole) * 100;
   return p < 1 ? "<1%" : `${Math.round(p)}%`;
 }
+
+/** What a cost sums: the priced micro-dollars, and how many of its requests had no price. */
+export interface Priced {
+  cost_micros: number;
+  requests: number;
+  unpriced: number;
+}
+
+/** Whether nothing in it has a price (requests, all unpriced): its cost is unknown, not $0. */
+export function notPriced(r: Priced): boolean {
+  return r.requests > 0 && r.unpriced >= r.requests;
+}
+
+/**
+ * A row's cost, as the classic Usage page words it: "Not priced" when none of its requests
+ * has a price, "$3.40 + 2 not priced" when some do not, else "$3.40".
+ */
+export function rowCost(r: Priced): string {
+  if (notPriced(r)) return "Not priced";
+  const dollars = usd(r.cost_micros);
+  return r.unpriced > 0 ? `${dollars} + ${exact(r.unpriced)} not priced` : dollars;
+}
+
+/**
+ * A summed cost: "Not priced" when nothing in it has a price, "≥ $X (some models unpriced)"
+ * when only some requests do (the sum is then a lower bound), else "$X". `micros` is the
+ * part shown (the whole cost, or its subscription estimate).
+ */
+export function totalCost(r: Priced, micros: number = r.cost_micros): string {
+  if (notPriced(r)) return "Not priced";
+  return r.unpriced > 0 ? `≥ ${usd(micros)} (some models unpriced)` : usd(micros);
+}
