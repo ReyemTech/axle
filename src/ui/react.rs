@@ -35,7 +35,8 @@ use crate::http::{ApiError, AppState};
 struct ReactShell<'a> {
     title: &'a str,
     csrf: &'a str,
-    /// The remembered project scope's id (the classic top bar's cookie); empty: All projects.
+    /// The scope the page starts in: the URL's `?project=`, else the remembered project scope
+    /// (the classic top bar's cookie); empty: All projects.
     scope: String,
     /// Whether the UI has a sign-in, so the top bar offers Log out.
     logout: bool,
@@ -85,7 +86,38 @@ pub async fn page(
         }
         return Some(Ok(res));
     }
-    Some(shell(state, session, headers, title, &url).await)
+    let scope = match url_scope(state, session, query).await {
+        Ok(scope) => scope,
+        Err(e) => return Some(Err(e)),
+    };
+    Some(shell(state, session, headers, title, &url, scope).await)
+}
+
+/// The scope a React page starts in (`<meta name="axl-scope">`, a project id or empty for
+/// All projects): the URL's `?project=` when it names one, as the classic page reads it (an
+/// id or key; blank is All projects; an unknown one is a 404), else the remembered scope.
+async fn url_scope(
+    state: &AppState,
+    session: &SessionCtx,
+    query: Option<&str>,
+) -> UiResult<String> {
+    let url = query.and_then(|q| {
+        serde_urlencoded::from_str::<Vec<(String, String)>>(q)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(k, _)| k == "project")
+            .map(|(_, v)| v)
+    });
+    let project = super::nav::scoped_project(state, session, url).await?;
+    let q = super::views::BoardQuery {
+        project,
+        expand: None,
+        priority: None,
+    };
+    Ok(super::views::board_filter(&*state.store, &q)
+        .await?
+        .map(|p| p.id.to_string())
+        .unwrap_or_default())
 }
 
 async fn shell(
@@ -94,6 +126,7 @@ async fn shell(
     headers: &HeaderMap,
     title: &str,
     url: &str,
+    scope: String,
 ) -> UiResult<Response> {
     let theme = crate::service::settings::effective_or_defaults(&*state.store, None)
         .await
@@ -106,7 +139,7 @@ async fn shell(
     let page = ReactShell {
         title,
         csrf: &session.csrf,
-        scope: session.scope.map(|id| id.to_string()).unwrap_or_default(),
+        scope,
         logout: session.logout,
         theme: matches!(theme, "light" | "dark").then_some(theme),
         density: if compact { "compact" } else { "comfortable" },
@@ -134,6 +167,7 @@ async fn gallery(
         &headers,
         "Component gallery",
         "/ui/dev/gallery",
+        session.scope.map(|id| id.to_string()).unwrap_or_default(),
     )
     .await
 }
