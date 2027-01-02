@@ -1685,28 +1685,39 @@ pub async fn set_project_delivery(
     } else {
         None
     };
-    if let Some((release, deploy, tag_pattern, environment)) = &sources
-        && let Err(e) = state
-            .delivery
-            .set_sources(
-                &project,
-                *release,
-                *deploy,
-                tag_pattern.as_deref(),
-                environment,
-            )
-            .await
-    {
-        return Err(UiError::Internal(e.to_string()));
+    // One save: the stages and the sources are written together or not at all.
+    let mut changes = vec![(
+        "delivery.stages",
+        serde_json::json!(stages.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+    )];
+    if let Some((release, deploy, tag_pattern, environment)) = &sources {
+        changes.extend([
+            (
+                "delivery.release_source",
+                serde_json::json!(release.as_str()),
+            ),
+            ("delivery.deploy_source", serde_json::json!(deploy.as_str())),
+            (
+                "delivery.tag_pattern",
+                serde_json::json!(tag_pattern.as_deref().unwrap_or_default()),
+            ),
+            (
+                "delivery.required_environment",
+                serde_json::json!(environment),
+            ),
+        ]);
     }
     let back =
         super::projects::project_back(field("back").unwrap_or_default(), "/ui/projects".into());
-    match state.delivery.set_stages(&project, stages).await {
+    match state.delivery.set_release_fields(&project, &changes).await {
         Ok(_) => Ok(see_other(&back)),
         Err(DeliveryError::Store(StoreError::NotFound(_))) => {
             Err(UiError::NotFound("No such project."))
         }
         Err(DeliveryError::Store(e)) => Err(e.into()),
+        Err(e @ (DeliveryError::BadField(_) | DeliveryError::NotNow(_))) => {
+            Err(UiError::Invalid(format!("Not saved: {e}")))
+        }
         Err(e) => Err(UiError::Internal(e.to_string())),
     }
 }

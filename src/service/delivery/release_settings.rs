@@ -14,8 +14,8 @@
 //!   `Store::sync_project_delivery`, which resolves the settings again inside its own
 //!   transaction, so a value computed from settings a later save replaced is never written;
 //! - table to settings: `set_stages` and `set_sources` (the Project page form, the CLI and
-//!   `/v1`) write the fields they change as the project's own settings, then the row the
-//!   same way.
+//!   `/v1`) write the fields they change as the project's own settings, all at once or none
+//!   (`Store::apply_settings_pack`), then the row the same way.
 //!
 //! A rolled-back binary reads only the table, which stays correct. The contract step, at
 //! least one release later: move those SQL readers to the settings, then drop the five
@@ -31,7 +31,7 @@ use crate::domain::{Project, ProjectDelivery, ProjectId};
 use crate::events::{Event, EventBus};
 use crate::service::settings;
 use crate::settings::{SettingError, SettingScope, check};
-use crate::store::{StagesApplied, StoreError};
+use crate::store::{PackSetting, StagesApplied, StoreError};
 
 use super::{DeliveryError, DeliveryService};
 
@@ -59,13 +59,14 @@ fn values(d: &ProjectDelivery) -> [(&'static str, Value); 5] {
 }
 
 impl DeliveryService {
-    /// Sets `changes` (key and value, the keys of [`KEYS`]) for `project` and rewrites its
-    /// row. Only the changed fields are written, as the project's own settings, and only those
+    /// Sets `changes` (key and value, the keys of [`KEYS`]) for `project` (a live one; the
+    /// Project page's Delivery form saves through it) and rewrites its row. Only the changed fields are written, as the project's own settings, and only those
     /// whose value differs from the one in force, so every other field keeps inheriting.
-    /// Refused before anything is written when a value is invalid. Then the row is
+    /// Refused before anything is written when a value is invalid or the workspace config
+    /// repo locks one of them; all of them are written in one transaction. Then the row is
     /// rewritten from the settings (`force`: the delivering tasks are recomputed even when it
     /// holds them already, as a save always did).
-    pub(super) async fn set_release_fields(
+    pub async fn set_release_fields(
         &self,
         project: &Project,
         changes: &[(&'static str, Value)],
@@ -86,16 +87,36 @@ impl DeliveryService {
             let entry = effective
                 .get(spec.key)
                 .ok_or_else(|| StoreError::Corrupt(format!("{key} is not registered")))?;
+            if entry.locked {
+                return Err(bad_field(SettingError::Locked(spec.key)));
+            }
             writes.push((spec.key, value, entry));
         }
-        for (key, value, _) in &writes {
-            match settings::set(&*self.store, self.clock.now(), scope, key, value).await {
-                Ok(_) => {}
-                Err(settings::SettingsError::Invalid(e)) => return Err(bad_field(e)),
-                Err(settings::SettingsError::Store(e)) => return Err(e.into()),
+        if !writes.is_empty() {
+            let pack: Vec<PackSetting<'_>> = writes
+                .iter()
+                .map(|(key, value, entry)| PackSetting {
+                    key,
+                    expected: entry.project.as_ref(),
+                    from: &entry.value,
+                    source: entry.source,
+                    commit: entry.commit.as_deref(),
+                    value,
+                })
+                .collect();
+            let written = self
+                .store
+                .apply_settings_pack(project.id, &pack, settings::HUMAN, self.clock.now())
+                .await?;
+            if !written {
+                return Err(DeliveryError::NotNow(
+                    "The delivery settings changed meanwhile; reload and save again.".into(),
+                ));
             }
             if let Some(bus) = &self.events {
-                bus.emit(Event::settings_changed(scope, key)).await;
+                for (key, _, _) in &writes {
+                    bus.emit(Event::settings_changed(scope, key)).await;
+                }
             }
         }
         let applied = self
