@@ -199,12 +199,12 @@ def thread(v):
         items.append(f'''<li class="msg"><div class="msg-head"><span class="msg-from">{who}</span>{pill("web") if agent else ""}{k}
 <time class="muted">{at}</time>{frame}</div><div class="peer-text md"><p>{body}</p></div></li>''')
     return f'''<section class="panel task-thread"><h2 class="panel-title">Thread</h2><ol class="thread">{"".join(items)}</ol>
-<div class="composer"><label class="p-label" for="post">Post as you</label><textarea id="post" rows="3"></textarea>
+<div class="composer" id="task-composer"><label class="p-label" for="post">Post as you</label><textarea id="post" rows="3"></textarea>
 <div class="composer-actions"><button type="button">Post as you</button></div></div></section>'''
 
 
 def rail(v):
-    return f'''<aside class="task-rail{' p-rail' if v.p else ''}" aria-label="Task details">
+    actions = "" if v.p else '''
   <section class="panel task-actions"><h2 class="panel-title">Actions</h2>
     <div class="task-action-buttons">
       <a class="secondary button-like" href="#">Post to the thread</a>
@@ -212,7 +212,8 @@ def rail(v):
       <button type="button" class="secondary">Move to backlog…</button>
       <button type="button" class="danger">Cancel task…</button>
     </div>
-  </section>
+  </section>'''
+    return f'''<aside class="task-rail{' p-rail' if v.p else ''}" aria-label="Task details">{actions}
   <section class="panel delivery-panel"><h2 class="panel-title">Delivery</h2>
     <p>{v.pr(412)} {chip("ci-pass", "CI passing")} {chip("ship-working", "PR open · agent working", quiet=True)}</p>
     <ol class="stage-rows"><li>{state("delivering", "In PR")}</li><li class="muted">Merged: waiting</li><li class="muted">Released: waiting</li></ol>
@@ -244,8 +245,22 @@ def task_current(v):
 
 def task_proposed(v):
     return f'''<div class="task-page"><section class="task-live">
-<header class="task-head" data-status="claimed" data-line="1">
+<header class="task-head p-head-card" data-status="claimed" data-line="1">
   <h1 class="task-title">Checkout: show tax per line item</h1>
+  <div class="p-page-actions" role="group" aria-label="Task actions">
+    <a class="button-like p-primary" href="#task-composer">Post to the thread</a>
+    <button type="button" class="secondary">Force release…</button>
+    <details class="p-menu" open><summary class="button-like">More actions{v.icon("chevron")}</summary>
+      <div class="p-menu-list" role="menu">
+        <button type="button" role="menuitem">Wake…</button>
+        <button type="button" role="menuitem">Move to backlog…</button>
+        <button type="button" role="menuitem">Message this agent</button>
+        <button type="button" role="menuitem">{v.icon("copy")}Copy task id</button>
+        <hr>
+        <button type="button" role="menuitem" class="p-danger-item">Cancel task…</button>
+      </div>
+    </details>
+  </div>
   <dl class="p-facts">
     <div><dt>State</dt><dd>{state("claimed", "claimed")}</dd></div>
     <div><dt>Project</dt><dd>{pill("web")}</dd></div>
@@ -410,7 +425,7 @@ Each compare page stacks the current identity (today's <code>static/app.css</cod
 <li><strong>Radius</strong>: chips, fields and tips at 4px instead of 3px; containers stay 6px.</li>
 <li><strong>Icons beside words</strong>: lucide chevrons on More, Key and disclosures, external-link on PR links, search on "Search or jump". No icon alone, none for state.</li>
 <li><strong>Live-change highlight</strong>: the claimed "Checkout" card shows the highlight as the static 2px left rule the reduced-motion mode uses, plus its words ("changed just now").</li>
-<li><strong>Layout</strong>: Needs you as one dense row per item; the Task page's fact line and sticky actions rail.</li>
+<li><strong>Layout</strong>: Needs you as one dense row per item; the Task page's actions in the head card (primary first, the rest under More actions, Cancel apart) above a fact line.</li>
 <li><strong>Body font</strong> (Decision B): tick "Body in Inter" at the top of a proposed frame to compare with the system sans.</li>
 </ul>
 <p class="muted">The logo, palette, signal aspects, density and dark themes are unchanged on purpose: the review recommends keeping them.</p>

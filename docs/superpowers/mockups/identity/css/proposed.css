@@ -87,3 +87,31 @@ summary.button-like.p-primary, .button-like.p-primary { background: var(--text);
 .p-lease { display: inline-flex; align-items: center; gap: 8px; }
 .p-lease .track { width: 80px; }
 .p-rail { position: sticky; top: 12px; }
+
+/* Task: page actions live in the head card (PageHead). Title left, actions right; at 820px
+   and below they wrap under the title. Primary first, then at most one more, then More actions. */
+.p-head-card { grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px 16px;
+  padding: 12px 14px; background: var(--card); border: 1px solid var(--card-border); border-radius: 6px; }
+.p-head-card .p-facts { grid-column: 1 / -1; border: 0; border-top: 1px solid var(--rule); border-radius: 0; background: none; margin: 0 -14px -12px; padding: 2px 0; }
+.p-page-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-end; }
+.p-menu { position: relative; }
+.p-menu > summary { list-style: none; display: inline-flex; align-items: center; }
+.p-menu > summary::-webkit-details-marker { display: none; }
+.p-menu[open] > summary { background: var(--band); border-color: var(--text); }
+.p-menu[open] > summary .icon { rotate: 180deg; }
+.p-menu-list { position: absolute; right: 0; top: calc(100% + 6px); z-index: 5; min-width: 200px; display: grid; padding: 4px;
+  background: var(--overlay); border: 1px solid var(--rule-strong); border-radius: 6px; box-shadow: var(--shadow-overlay);
+  animation: p-enter var(--motion-fast); }
+.p-menu-list button { display: flex; align-items: center; justify-content: flex-start; height: 30px; padding: 0 10px; border: 0; border-radius: 4px;
+  background: none; color: var(--text); font: 13px var(--font); text-align: left; cursor: pointer; }
+.p-menu-list button .icon { margin: 0 6px 0 0; }
+.p-menu-list button:hover { background: var(--band); }
+.p-menu-list hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--rule); }
+.p-menu-list .p-danger-item { color: var(--danger); font-weight: 600; }
+.p-menu-list .p-danger-item:hover { background: var(--danger-soft); }
+@media (max-width: 820px) {
+  .p-head-card { grid-template-columns: minmax(0, 1fr); }
+  .p-page-actions { justify-content: flex-start; }
+  .p-menu-list { right: auto; left: 0; }
+}
+@media (prefers-reduced-motion: reduce) { .p-menu-list { animation: none; } }

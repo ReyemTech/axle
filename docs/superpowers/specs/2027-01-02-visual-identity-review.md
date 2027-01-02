@@ -312,8 +312,14 @@ briefs, not identity rules, and each keeps or raises density:
   the end and a disclosure for the plan or reply, instead of a grid of tall cards. This fits
   about twice as many items per screen with no extra click, because the action stays on the
   row.
-- **Task:** one fact line under the title (state, project, holder, lease, PR, priority) and
-  a sticky actions rail, so the actions stay in view while the thread scrolls.
+- **Task:** the page's actions move into the head card, beside the title, as the owner
+  asked after the first round. **Post to the thread** is primary and **Force release…** is
+  secondary. A **More actions** menu holds Wake…, Move to backlog…, Message this agent and
+  Copy task id, then Cancel task… below a divider in danger text. At 820px and below the
+  actions wrap under the title. A labelled fact line (state, project, held by, lease,
+  delivery, priority, size) sits under both. The right column keeps Delivery and Context
+  only, so the thread gets the space the Actions panel used. `DESIGN.md` records this as The
+  Actions In The Head Rule.
 - **Board:** unchanged columns and cards, plus the live-change highlight on one card and the
   overlay elevation on the open Key popover. These are the two places the identity changes
   show.

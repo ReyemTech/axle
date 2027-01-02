@@ -224,7 +224,7 @@ components:
 > `docs/superpowers/specs/2027-01-02-visual-identity-review.md`). This revision keeps the
 > identity and changes four things for the React UI: the `overlay` elevation for floating
 > layers (The Flat Page Rule), two `motion` tokens, lucide icons beside words (Iconography),
-> and the 3px radius folded into 4px (`rounded.sm`). `static/app.css` is unchanged until the
+> and the 3px radius folded into 4px (`rounded.sm`). After the owner's first look it also moves page actions into the PageHead card (The Actions In The Head Rule, under Layout). `static/app.css` is unchanged until the
 > React pages replace it; until the owner decides, the server-rendered UI follows the
 > previous rules (flat everywhere, 3px fields and chips, no icons, no motion).
 
@@ -317,6 +317,8 @@ The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the
 ## Layout
 
 A single 1440px-max page with 16px padding (12px on phones). The board is a horizontal grid of five columns (open, claimed, blocked, review, done), each at least 220px wide, 8px gutters, scrolling horizontally with scroll-snap; at 520px and below each column is 86vw with mandatory snap. Task page is a content column plus a 260 to 340px actions column (32px gap), collapsing to one column at 820px. Inbox is a 2fr/3fr list-and-reader split with 24px gap, also collapsing at 820px, with the reader first when open. Overview agent rows are a five-column grid that reflows at 1100px and again at 520px.
+
+**The Actions In The Head Rule** (proposal). A page's actions live in its PageHead card, beside the title (at 820px and below they wrap under it), never in a separate panel lower down. The primary action comes first as the primary button, then at most two more as secondary buttons; every other action goes in a **More actions** menu (a DropdownMenu on the Overlay surface, labelled with words, never a bare "⋯"). A destructive action (Cancel task) sits last in that menu, below a divider, in danger text, and still opens its ConfirmDialog. On the task page the head card holds the title, the actions (Post to the thread, Force release…, More actions: Wake…, Move to backlog…, Message this agent, Copy task id, then Cancel task…) and one labelled fact line (state, project, held by, lease, delivery, priority, size); the right column keeps Delivery and Context only.
 
 Spacing rhythm is 4, 8, 12, 16, 24. Card stacks use 8px gaps; sections separate by 24px. Density is a requirement: a change may not fit fewer items per screen or add clicks to an intervention.
 
