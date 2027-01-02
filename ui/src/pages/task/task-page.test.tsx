@@ -1,8 +1,8 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api } from "@/api/client";
 import { json, renderApp, shellData } from "@/test/render";
+import { api } from "@/api/client";
 import { AGENT, PLAN, PR, TASK_ID, detail, held, mergeStatus, planWaiting } from "./fixtures";
 import type { MergeStatus, TaskDetail } from "./state";
 import { TaskPage, shortId } from "./task-page";
@@ -22,7 +22,11 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function serve(d: TaskDetail, merge?: MergeStatus | (() => MergeStatus)) {
+function serve(
+  d: TaskDetail,
+  merge?: MergeStatus | (() => MergeStatus),
+  children: TaskDetail["task"][] = []
+) {
   const ok = (data: unknown) => Promise.resolve({ data, response: json({}) });
   vi.spyOn(api, "GET").mockImplementation(((path: string) => {
     const shell = shellData(path);
@@ -43,7 +47,7 @@ function serve(d: TaskDetail, merge?: MergeStatus | (() => MergeStatus)) {
       return ok({
         events: [{ id: "e1", kind: "plan_submitted", at: "2027-01-02T09:10:00Z", agent_id: AGENT }],
       });
-    if (path.endsWith("/children")) return ok({ tasks: [] });
+    if (path.endsWith("/children")) return ok({ tasks: children });
     if (path.endsWith("/merge")) return ok(typeof merge === "function" ? merge() : merge);
     if (path.endsWith("/dispatch-targets"))
       return ok({ agents: [{ agent: AGENT, host: "build-01", harness: "codex" }], fleet: [] });
@@ -63,6 +67,14 @@ const first = async (name: string) => {
   if (!button) throw new Error(`no ${name} button`);
   return button;
 };
+
+/** Presses Merge 2 PRs and expects one merge write with `body`. */
+async function mergesWith(dialog: HTMLElement, spy: ReturnType<typeof serve>, body: object) {
+  await userEvent.click(within(dialog).getByRole("button", { name: "Merge 2 PRs" }));
+  await waitFor(() => {
+    expect(post(spy, "/v1/operator/tasks/{id}/merge")).toEqual([expect.objectContaining(body)]);
+  });
+}
 
 /** Opens a head action's modal. */
 async function openModal(action: string, title: string) {
@@ -129,12 +141,7 @@ describe("TaskPage", () => {
     renderApp(<TaskPage id={TASK_ID} />);
     const dialog = await openModal("Merge…", "Merge");
     expect(within(dialog).getAllByText(/Tax lines in the checkout API/).length).toBeGreaterThan(0);
-    await userEvent.click(within(dialog).getByRole("button", { name: "Merge 2 PRs" }));
-    await waitFor(() => {
-      expect(post(spy, "/v1/operator/tasks/{id}/merge")).toEqual([
-        expect.objectContaining({ fingerprint: "fp1", approve_high_risk: false }),
-      ]);
-    });
+    await mergesWith(dialog, spy, { fingerprint: "fp1", approve_high_risk: false });
   });
 
   it("waits for the high-risk approval before merging", async () => {
@@ -162,12 +169,7 @@ describe("TaskPage", () => {
     await userEvent.click(within(dialog).getByRole("button", { name: "Review the new stack" }));
     expect(within(dialog).getByRole("checkbox")).not.toBeChecked();
     await userEvent.click(within(dialog).getByRole("checkbox"));
-    await userEvent.click(within(dialog).getByRole("button", { name: "Merge 2 PRs" }));
-    await waitFor(() => {
-      expect(post(spy, "/v1/operator/tasks/{id}/merge")).toEqual([
-        expect.objectContaining({ fingerprint: "fp2", approve_high_risk: true }),
-      ]);
-    });
+    await mergesWith(dialog, spy, { fingerprint: "fp2", approve_high_risk: true });
   });
 
   it("answers the question with one of its choices", async () => {
@@ -201,6 +203,20 @@ describe("TaskPage", () => {
     await waitFor(() => {
       expect(post(spy, "/v1/operator/tasks/{id}/backlog")).toHaveLength(1);
     });
+  });
+
+  it("offers no Undo for Start when backlog subtasks start with it", async () => {
+    serve(detail({ status: "backlog" }), undefined, [
+      { ...detail({ status: "backlog" }).task, id: "child", parent_id: TASK_ID },
+    ]);
+    renderApp(<TaskPage id={TASK_ID} />);
+    await screen.findByRole("heading", { level: 1 });
+    await waitFor(() => {
+      expect(api.GET).toHaveBeenCalledWith("/v1/operator/tasks/{id}/children", expect.anything());
+    });
+    await userEvent.click(await first("Start"));
+    expect(await screen.findByText("Started")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
   });
 
   it("dispatches to a live agent it lists", async () => {

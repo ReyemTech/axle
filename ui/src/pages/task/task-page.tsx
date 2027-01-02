@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore } from "react";
-import { taskPost, useMergeStatus, useTask } from "@/api/task";
+import { taskPost, useChildren, useMergeStatus, useTask } from "@/api/task";
 import { HeadActions, type HeadAction } from "@/components/patterns/head-actions";
 import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
@@ -68,6 +68,11 @@ export const shortId = (id: string) => `axl-${id.replace(/-/g, "").slice(-8).toL
 /** The one-step writes, each with its toast and, where the API can, Undo. */
 function useOneSteps(id: string, d: TaskDetail | undefined, merge: MergeStatus | undefined) {
   const toBacklog = () => taskPost("/v1/operator/tasks/{id}/backlog", id);
+  // Start opens a backlog parent's backlog subtree too, which one Move to backlog cannot
+  // put back (it refuses a parent with started children): Undo only for a lone task.
+  const children = useChildren(id);
+  const lone =
+    children.data !== undefined && !children.data.tasks.some((c) => c.status === "backlog");
   const pr = d?.prs.find((p) => p.state === "open" && p.number != null);
   const pause = (paused: boolean) => () =>
     taskPost("/v1/operator/tasks/{id}/auto-merge", id, { pr: pr?.number, repo: pr?.repo, paused });
@@ -76,7 +81,7 @@ function useOneSteps(id: string, d: TaskDetail | undefined, merge: MergeStatus |
       run: () => taskPost("/v1/operator/tasks/{id}/start", id),
       success: "Started",
       failure: "Could not start",
-      undo: toBacklog,
+      ...(lone ? { undo: toBacklog } : {}),
     }),
     plan_this: useTaskWrite(id, {
       run: () => taskPost("/v1/operator/tasks/{id}/plan-this", id),
