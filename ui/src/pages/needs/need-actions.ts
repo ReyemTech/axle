@@ -12,6 +12,8 @@ export type Ask =
       /** The text box's label; absent: no text box. */
       note?: string;
       noteRequired?: boolean;
+      /** A choice or some text, either, is needed. */
+      requireAny?: boolean;
       /** What the sheet shows above the input. */
       show?: "plan" | "question" | "preview";
     }
@@ -182,6 +184,7 @@ function kindActions(n: Need): CardAction[] {
                 choices: n.quick_replies,
                 note: n.quick_replies.length > 0 ? "Add a note (optional)" : "Reply",
                 noteRequired: n.quick_replies.length === 0,
+                requireAny: true,
               }),
             },
             ...(n.message_id ? [{ label: "Archive", action: "archive" as const, ask: run }] : []),

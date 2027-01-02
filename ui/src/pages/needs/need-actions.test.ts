@@ -66,6 +66,20 @@ describe("cardActions", () => {
     expect(labels(need({ need: "source-install" }))).toEqual(["Open"]);
   });
 
+  it("lets a reply send a quick reply or a note, never nothing", () => {
+    const plain = cardActions(need({ need: "reply", reply_to: "agent:a", message_id: "m" }));
+    expect(plain.map((a) => a.label)).toEqual(["Reply", "Archive", "Open the page"]);
+    expect(plain[0]?.ask).toMatchObject({ note: "Reply", noteRequired: true });
+    const quick = cardActions(
+      need({ need: "reply", reply_to: "agent:a", message_id: "m", quick_replies: ["Yes"] })
+    );
+    expect(quick[0]?.ask).toMatchObject({
+      choices: ["Yes"],
+      noteRequired: false,
+      requireAny: true,
+    });
+  });
+
   it("links a PR card's primary out of Axle", () => {
     const acts = cardActions(need({ need: "review-cap", pr_url: "https://gh/pr/1" }));
     expect(acts[0]).toMatchObject({ label: "Open the PR", external: true });

@@ -23,6 +23,8 @@ export interface ActionSheetProps {
   /** The text box's label; absent: no text box. */
   note?: string | undefined;
   noteRequired?: boolean;
+  /** A choice or some text, either, is needed (a reply with quick replies). */
+  requireAny?: boolean;
   /** The send button's words: the action itself ("Approve plan"). */
   submitLabel: string;
   pending?: boolean;
@@ -43,6 +45,7 @@ export function ActionSheet({
   choiceRequired = false,
   note,
   noteRequired = false,
+  requireAny = false,
   submitLabel,
   pending = false,
   onSubmit,
@@ -54,8 +57,10 @@ export function ActionSheet({
     choiceRequired && !choice
       ? "Choose one to send."
       : noteRequired && text.trim() === ""
-        ? `Write the ${note?.toLowerCase() ?? "text"} to send.`
-        : null;
+        ? `Fill in “${note ?? "the text"}” to send.`
+        : requireAny && !choice && text.trim() === ""
+          ? "Choose one or write a note to send."
+          : null;
   return (
     <Dialog open={open} onOpenChange={onOpenChange} title={title}>
       <form

@@ -163,6 +163,7 @@ function AskFor({ asking, onClose }: { asking: Asking; onClose: () => void }) {
       choiceRequired={a.ask.choiceRequired ?? false}
       note={a.ask.note}
       noteRequired={a.ask.noteRequired ?? false}
+      requireAny={a.ask.requireAny ?? false}
       submitLabel={a.label}
       pending={act.isPending}
       onSubmit={({ choice, note }) => send(choice, note)}
