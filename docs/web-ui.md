@@ -763,7 +763,8 @@ reason. Drag a row's **Drag** handle with the mouse, or from the keyboard (Space
 arrows, Space to drop); or use **Move to top**, **Move up** and **Move down** (shown only where
 the move is possible) and **Clear rank** on a ranked row. A touch screen has no drag: the
 buttons are its path, at 44 px. The move shows at once; the toast says where the task went
-("now 2 of 5 in high priority"), or that the Queue changed meanwhile.
+("now 2 of 5 in high priority"), or that the Queue changed meanwhile. It re-reads on every task change and every
+60 seconds while the tab is visible, so a rank made elsewhere shows within a minute.
 
 **Open the classic page** (or `?classic=1`) opens the classic Board or Queue, with the Key,
 Ack, New task and the Needs you strip the React pages do not have yet.

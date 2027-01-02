@@ -26,10 +26,19 @@ export function useBoard(project: string | null, priority: string | null) {
   });
 }
 
+/**
+ * How often the Queue is re-read while the tab is visible: a rank from elsewhere (another tab,
+ * an approved reprioritize plan) sends no operator event, so this is the fallback, as the
+ * classic Queue's 60 s poll.
+ */
+export const QUEUE_REFRESH_MS = 60_000;
+
 /** Open tasks by priority, in pick order. */
 export function useQueue(project: string | null) {
   return useQuery({
     queryKey: queryKeys.queue(project),
+    refetchInterval: QUEUE_REFRESH_MS,
+    refetchIntervalInBackground: false,
     queryFn: async ({ signal }) =>
       unwrap(
         await api.GET("/v1/operator/queue", {
