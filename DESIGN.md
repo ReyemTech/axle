@@ -88,6 +88,8 @@ colors:
   chart-4-dark: "#f5a8c8"
   chart-5-dark: "#4fd0a0"
   chart-6-dark: "#a09ef5"
+  overlay: "#ffffff"
+  overlay-dark: "#1b3350"
 typography:
   page-title:
     fontFamily: "Manrope, system-ui, -apple-system, Segoe UI, Roboto, sans-serif"
@@ -137,10 +139,16 @@ typography:
     lineHeight: 1.45
 rounded:
   hairline: "1px"
-  sm: "3px"
+  sm: "4px"
   md: "4px"
   lg: "6px"
   full: "50%"
+elevation:
+  overlay: "0 6px 20px rgb(16 36 59 / 0.14), 0 1px 3px rgb(16 36 59 / 0.10)"
+  overlay-dark: "0 6px 20px rgb(0 0 0 / 0.40)"
+motion:
+  fast: "120ms cubic-bezier(0.2, 0, 0, 1)"
+  state: "1200ms ease-out"
 spacing:
   xs: "4px"
   sm: "8px"
@@ -212,6 +220,14 @@ components:
 
 # Design System: axle
 
+> **Proposal, pending owner decision** (`axl-eefc3a89`, see
+> `docs/superpowers/specs/2027-01-02-visual-identity-review.md`). This revision keeps the
+> identity and changes four things for the React UI: the `overlay` elevation for floating
+> layers (The Flat Page Rule), two `motion` tokens, lucide icons beside words (Iconography),
+> and the 3px radius folded into 4px (`rounded.sm`). `static/app.css` is unchanged until the
+> React pages replace it; until the owner decides, the server-rendered UI follows the
+> previous rules (flat everywhere, 3px fields and chips, no icons, no motion).
+
 ## Overview
 
 **Creative North Star: "Block Signalling"**
@@ -223,7 +239,7 @@ The first build was pure hairlines and read as too minimal and hard to scan. The
 **Key Characteristics:**
 - HivePipe Mist ground and Navy ink; saturated colour is reserved for state and for project lines. Signal Orange is the brand's, and appears only in the logo and the active tab.
 - Three signal hues (red, green, amber), each with a text-safe twin for type.
-- Flat: no shadows. Depth is tonal (ground, band, card) plus 1px borders.
+- Flat pages: depth is tonal (ground, band, card) plus 1px borders. Only layers that float over content (popover, menu, dialog, toast) carry the one `overlay` elevation.
 - Tabular numerals everywhere; monospace for agent ids, leases and keys.
 - Manrope (self-hosted, embedded) for page titles, headlines and emphasis; the system stack for body text (strict CSP, no external assets).
 - Light and dark themes via `prefers-color-scheme`, same roles in both.
@@ -256,9 +272,13 @@ The HivePipe palette: a cool Mist field with Navy ink, Signal Orange kept to the
 - **Bar** (#10243b Navy / #071320): the top bar stays navy in both themes, with its own text, field and rule tokens.
 - **Focus** (#1f5fd1 / #7aa7ff): focus rings only. It stays blue: Signal Orange fails 3:1 on Mist.
 - **Heat** (`heat-0` to `heat-4`): a five-step navy ramp from Band to Navy (light #e6eaf0 → #10243b, dark #24405f → #f3f5f8) for the Usage heatmap's levels. It measures amount, like the ink share bars; it never means state or project.
+- **Overlay** (#ffffff / #1b3350): the surface of popovers, menus, combobox lists, tooltips, dialogs and toasts, with a Rule Strong border and the `overlay` elevation. In dark mode it is one tonal step above the card (the top bar's field tone), because a shadow barely reads on navy; text, muted, the text-safe twins, accent text and focus all meet 4.5:1 on it (ink 11.75, muted 5.30, danger 4.66) and Rule Strong 3.20:1.
 - **Chart series** (`chart-1` to `chart-6`): six hues for the series of a Metrics chart, apart from the project lines and the signal hues: cyan #00739c, olive #66730a, plum #8c3aa0, wine #7a1f4d, sea green #157a5a and indigo #4b47c4, each lightened in dark mode (#4fc3f0, #b8c64a, #d08ae6, a pale rose #f5a8c8, #4fd0a0, #a09ef5). Against the card they measure 5.3, 5.2, 6.5, 9.9, 5.3 and 7.0 to 1 in light, and 7.0, 7.6, 5.7, 7.6, 7.3 and 5.9 to 1 in dark. See The Series Keep Their Words Rule.
 
 `tests/ui/contrast.rs` reads these tokens from `static/app.css` and holds them to WCAG AA in the light, system dark and owner dark themes: 4.5:1 for text, muted, accent text and the text-safe twins on the ground, card and band; 3:1 for Rule Strong on the card, the focus ring on the ground and the orange tab underline on the bar. It also checks that the two dark blocks carry the same tokens.
+
+### React roles
+`ui/src/styles/tokens.css` maps shadcn's role names onto these tokens, so primitives restyle without new colours: `background`/`foreground` = ground/ink, `card` = card, `popover` = overlay, `primary`/`primary-foreground` = ink/ground, `secondary` = card, `muted`/`muted-foreground` = band/muted, `accent` (shadcn's hover wash, not Axle's accent text) = surface-2, `destructive` = danger, `border` = card-border, `input` = rule-strong, `ring` = focus. Links keep `accent-text`.
 
 ### Named Rules
 **The Signal Is State Rule.** Red, green and amber appear only to report state. Never use them for decoration, branding, or button fills (the one exception is the danger button's soft red, which marks a destructive act).
@@ -302,19 +322,33 @@ Spacing rhythm is 4, 8, 12, 16, 24. Card stacks use 8px gaps; sections separate 
 
 ## Elevation & Depth
 
-Flat. There are no shadows anywhere. Depth is tonal: ground, then the band (a darker or lighter wash for a column), then the card sitting on it with a 1px border. The only floating element, the board key popover, uses the card surface and border plus `z-index: 5`. State changes show as border or background shifts (card hover darkens the border; a blocked card turns soft red), not lift.
+Flat pages. Depth on the page is tonal: ground, then the band (a darker or lighter wash for a column), then the card sitting on it with a 1px border. Layers that float over other content (the board Key popover, picker and combobox lists, menus, tooltips, dialogs, toasts, the command palette) use the Overlay surface, a 1px Rule Strong border and the one `overlay` elevation (light: `0 6px 20px rgb(16 36 59 / 0.14), 0 1px 3px rgb(16 36 59 / 0.10)`; dark: `0 6px 20px rgb(0 0 0 / 0.40)` on the lighter Overlay tone). State changes show as border or background shifts (card hover darkens the border; a blocked card turns soft red), not lift.
 
 ### Named Rules
-**The Flat Always Rule.** No `box-shadow`. Separation comes from tone and 1px borders.
+**The Flat Page Rule.** Nothing on the page casts a shadow: cards, columns, panels, lists, inputs and buttons separate by tone and 1px borders. The `overlay` elevation is the only `box-shadow`, and only a layer that floats over other content carries it. It never means state. (Replaces The Flat Always Rule; if the owner chooses flat everywhere, overlays keep the Overlay surface with a 2px Rule Strong border instead.)
 
 **The Selected Is An Outline Rule.** Keyboard selection and focus are a 2px ink (or focus-blue) outline with a 1px offset, never a fill.
 
 ## Shapes
 
-Quiet geometry. Cards, panels, columns, lists and the reader use a 6px radius; buttons and the segmented control 4px; form fields and the error bar 3px. State glyphs are 10px circles, except blocked and urgent which become a 1px-radius square, so shape carries state without colour. Track rules and line swatches are straight bars (2px track, 4px swatch, 8px lease occupancy bar). Dividers are 1px rules; nothing is rounded beyond 6px except the circular glyphs. The 1px `hairline` radius is used only on the blocked square glyph. The one literal `#000` in the stylesheet is the opaque stop of the phone project-filter fade mask (`mask-image`); it is an alpha mask, not a colour.
+Quiet geometry. Cards, panels, columns, lists and the reader use a 6px radius; buttons, the segmented control, form fields, chips, tips and the error bar 4px (React: `--radius: 6px`, `--radius-sm: 4px`). State glyphs are 10px circles, except blocked and urgent which become a 1px-radius square, so shape carries state without colour. Track rules and line swatches are straight bars (2px track, 4px swatch, 8px lease occupancy bar). Dividers are 1px rules; nothing is rounded beyond 6px except the circular glyphs, and there are only two corner sizes, 6px for containers and 4px for controls. The 1px `hairline` radius is used only on the blocked square glyph. The one literal `#000` in the stylesheet is the opaque stop of the phone project-filter fade mask (`mask-image`); it is an alpha mask, not a colour.
 
 ### Named Rules
 **The Shape Carries State Rule.** Ring is open, half-filled is claimed, square is blocked, ringed centre is review, solid is done or live, a solid dot inside an outer ring is delivering (block cleared, train still moving), diagonal slash is cancelled, a dashed red ring is planning (block reserved, work not started) and a dashed amber ring with a centre is a plan awaiting the human. Do not reuse these shapes for non-state meaning.
+
+## Motion
+
+Two tokens, and nothing moves that is not one of them. **Fast** (`motion.fast`, 120ms, `cubic-bezier(0.2, 0, 0, 1)`): an overlay's enter and exit (fade plus a 4px slide toward its anchor, no zoom) and hover colour changes. **State** (`motion.state`, 1200ms, ease-out): the live-change highlight, a Selection-tone background on a card, row or count that a live update just changed, fading to its own fill, so a glance at the second screen shows what moved. No layout animation: cards never slide between columns, nothing bounces or pulses for attention. The primary button's 1px press nudge stays.
+
+### Named Rules
+**The Still When Asked Rule.** Under `prefers-reduced-motion: reduce` both tokens are `0ms`; the live-change highlight becomes a static 2px Selection-tone left rule that clears at the next render, so the change is still shown without motion. Motion is never the only sign of a change: the words on the card changed too.
+
+## Iconography
+
+State is drawn by Axle's own signal aspects (`.aspect`, React `StateLabel`), never by an icon. Beside that, [lucide](https://lucide.dev) icons (ISC, tree-shaken, inline SVG, `currentColor`, 14px, `aria-hidden="true"`) are allowed as a secondary cue inside a labelled control or link: chevrons on disclosures, selects and the More menu, external-link on `PR #123` and other links that open a new tab, copy, search, and the check on a selected picker option. shadcn primitives that ship an icon-only control are changed to carry words (the Dialog's X becomes a labelled **Close** button).
+
+### Named Rules
+**The Icon Beside A Word Rule.** An icon is never alone, never a state, and never replaces a verb. An ESLint rule fails any `lucide-react` icon whose parent has no text child.
 
 ## Components
 
@@ -324,7 +358,7 @@ Quiet geometry. Cards, panels, columns, lists and the reader use a 6px radius; b
 - **Secondary:** card fill, ink text, Rule Strong border; hover to Surface 2 with ink border. Used for Force release, New task when open.
 - **Danger:** soft red fill, danger text and border; hover fills solid danger. Used for Cancel task.
 - **Link:** bare muted text for Log out and low-stakes actions.
-- **Key button:** the board Key control is a `summary` styled as a secondary button; open, it takes the band fill and an ink border, and its popover (card fill, Rule Strong border, 6px below the button) lists every glyph with a word.
+- **Key button:** the board Key control is a `summary` styled as a secondary button; open, it takes the band fill and an ink border, and its popover (Overlay fill, Rule Strong border, the `overlay` elevation, 6px below the button) lists every glyph with a word.
 - **Always labelled:** every button carries a verb label ("Post as you", "Create subtask", "Cancel task"). Never an icon-only button. Destructive forms confirm via JS.
 
 ### Cards (task card)
@@ -374,7 +408,7 @@ A row of 10px station glyphs joined by 2px ink segments, one per child, followed
 
 ### Tips
 A tip explains an element whose words need more (a chip's reason, a count's scope, a mark's meaning); it is never the only place a state is named, and never a `title` alone, which keyboard and touch never show. Markup comes from `ui::tipped` (the chip macros use it for their `title` argument): a `.has-tip` wrapper around the element and its tip, a `span.tip` with a fresh id (`ui::components::tip_id`) and `aria-hidden="true"`, which the element names in `aria-describedby`, so a screen reader reads the tip as the description and the element's own words stay its name. A span with a tip takes `tabindex="0"`; a link or button is focusable already.
-- **Shown:** on hover and on focus (`:focus-within`, so a tap on touch shows it too), under the element: card fill, ink text, 1px Rule Strong border, 3px radius, 4px 8px padding, 12.5px/400, at most 320px wide and wrapping. Where CSS anchor positioning works it is fixed to the element and flips to stay on screen, so a scrolling board column never clips it; elsewhere `static/app.js` fixes it under the element (above it near the viewport's bottom), and without script it is absolutely positioned under the element.
+- **Shown:** on hover and on focus (`:focus-within`, so a tap on touch shows it too), under the element: ink text, Overlay fill, 1px Rule Strong border, 4px radius, the `overlay` elevation, 4px 8px padding, 12.5px/400, at most 320px wide and wrapping. Where CSS anchor positioning works it is fixed to the element and flips to stay on screen, so a scrolling board column never clips it; elsewhere `static/app.js` fixes it under the element (above it near the viewport's bottom), and without script it is absolutely positioned under the element.
 - **Dismiss:** `Esc` hides the open tip until the pointer and focus have left it; moving the pointer onto the tip keeps it open (WCAG 1.4.13).
 - **Use it for** meaning: blocked-by, nudge, overlaps, priority, ship and delivery chip reasons, the top bar's counts, a card's queued or requested mark and live or stale owner. **Keep `title`** where it only repeats visible words or gives an exact value (a truncated title, a station's status beside its word, exact token counts, `<time>`).
 
@@ -382,18 +416,18 @@ A tip explains an element whose words need more (a chip's reason, a count's scop
 The universal state mark: a 10px glyph followed by its word (`.state`, `.presence`, `.importance`, `.token-state`). Text colour uses the text-safe twin for blocked, review, done and stale.
 
 ### Inputs / Fields
-- **Style:** 30px tall, 1px Rule Strong border, 3px radius, Surface fill, 5px 9px padding. Labels sit above in muted 12px/600.
+- **Style:** 30px tall, 1px Rule Strong border, 4px radius, Surface fill, 5px 9px padding. Labels sit above in muted 12px/600.
 - **Hover / Focus:** border goes to ink on hover, to Focus blue with a 2px outline on focus.
 - **Error:** soft red bar with danger text, 8px 10px padding.
-- **Notice:** a one-line page notice at the top of the page (e.g. "Your session was refreshed, please try again."): Warn Soft fill, 1px warn border, 3px radius, warn 600 text, 8px 10px padding.
+- **Notice:** a one-line page notice at the top of the page (e.g. "Your session was refreshed, please try again."): Warn Soft fill, 1px warn border, 4px radius, warn 600 text, 8px 10px padding.
 
 ### Picker
-A searchable choice (`picker::select` in `templates/components/picker.html`, enhanced by `static/picker.js`). The macro renders a labelled native `<select data-picker>` that works without JavaScript; the script hides it (still in the form, still submitted) and shows a text field with the Input style (30px, Rule Strong border, Surface fill) that filters a listbox popup on the card surface (Rule Strong border, 4px radius, no shadow, `z-index: 6`). Typing filters by a case- and accent-insensitive substring of the label or its group; optgroups become uppercase muted group heads. Keys: Down/Up, Home/End, PageUp/PageDown move; Enter chooses; Esc closes (and drops what was typed); Tab leaves. Every choice is written back to the select with a bubbling `input` and `change`, so forms and `hx-trigger="change"` behave as before; the text field's own `change` never leaves the picker, so leaving it after a search saves nothing. An option's hint (`PickerOptions::hint`, `data-hint`) is a Muted 12px line under its label in the list and its native tooltip, never in a chip.
+A searchable choice (`picker::select` in `templates/components/picker.html`, enhanced by `static/picker.js`). The macro renders a labelled native `<select data-picker>` that works without JavaScript; the script hides it (still in the form, still submitted) and shows a text field with the Input style (30px, Rule Strong border, Surface fill) that filters a listbox popup on the Overlay surface (Rule Strong border, 4px radius, the `overlay` elevation, `z-index: 6`). Typing filters by a case- and accent-insensitive substring of the label or its group; optgroups become uppercase muted group heads. Keys: Down/Up, Home/End, PageUp/PageDown move; Enter chooses; Esc closes (and drops what was typed); Tab leaves. Every choice is written back to the select with a bubbling `input` and `change`, so forms and `hx-trigger="change"` behave as before; the text field's own `change` never leaves the picker, so leaving it after a search saves nothing. An option's hint (`PickerOptions::hint`, `data-hint`) is a Muted 12px line under its label in the list and its native tooltip, never in a chip.
 - **When:** a picker for a long or growing list (agents, repositories, tasks, more than about 12 options) where typing beats scrolling. A short fixed list (importance, priority, range, group by) stays a native select. Every project choice is the `ProjectPicker`, which is this picker: no page has a native project select or side-by-side project buttons (`tests/ui/picker.rs` greps the templates for one).
 - **Recent group:** options marked `data-initial` are what an empty field shows; typing matches every option and the server's results join them. The `ProjectPicker`'s Recent group is "All projects" (where offered), the five most active projects (the top bar's `project_activity` ranking, read from the shared counts) and the chosen project when it is not among them; the rest follow under **Projects**. A picker with more than `EMBED_MAX` (40) projects embeds only its Recent group and leaves the rest to `/ui/options/projects` (listed projects only), so without JavaScript such a select offers only the Recent group. A picker over a restricted set (the task page's subtask and add-project pickers, `ProjectPicker::restricted`) has no `src`: it embeds every allowed choice and filters only those, so a search never offers a project the form would refuse.
 - **Org › Repo:** a project reads `org › name` (`Project::label`: the forge key's owner, or a local project's host, then the display name). The org is Muted, the name Text, in the picker's rows (`pick-org`) and in every project pill (`project-org`); the words stay whole for assistive tech and search. Typed text matches word by word, split on spaces, `›` and `/`, so `acme axle` finds `acme › axle`.
 - **Single:** the field shows the chosen label and selects it on focus, so typing replaces it.
-- **Multiple** (`multiple = true`): chosen values are chips (card fill, Card Border, 3px radius, 12.5px), each with its label and a labelled **Remove** button ("Remove claude@mbp" for assistive tech). Backspace in the empty field removes the last chip. The chips wrap up to two rows and then scroll; when they overflow, "N selected" shows beside them (it is always there for screen readers).
+- **Multiple** (`multiple = true`): chosen values are chips (card fill, Card Border, 4px radius, 12.5px), each with its label and a labelled **Remove** button ("Remove claude@mbp" for assistive tech). Backspace in the empty field removes the last chip. The chips wrap up to two rows and then scroll; when they overflow, "N selected" shows beside them (it is always there for screen readers).
 - **Server search** (`src`): for lists too long to ship, the typed text is appended to `src` (same origin) after 200 ms and the answer is a fragment of `<option>` elements (in `<optgroup>`s, which the picker keeps), merged with the selected options so a choice is never lost. "Searching…", "No matches" and "Search failed" are status text in a live region.
 - **When `src`:** the list can grow without bound with the data (agents, tasks, repositories, message recipients), so shipping every option would make the page heavy or the list cut off. Point `src` at `/ui/options/{kind}?…&q=` (`agents`, `recipients`, `tasks`, `repos`, `projects`; `ui::options`), which ranks prefixes first, then recent activity, and caps at 20. The select then renders only the chosen values, plus the top few when the page already has them or one capped read finds them (Usage's agents, New message's recipients); a page whose request budget is tight (the task page, Engine) renders only the chosen values and leaves the rest to `src`. A list bounded by configuration (harnesses, hosts, projects in a form) filters itself without `src`.
 - **Nothing chosen yet:** a required single picker starts with a blank option (no value, no text, selected), so the form cannot submit the first real option by accident; the script never shows it as a row and the field shows its placeholder.
@@ -465,7 +499,7 @@ Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is 
 - **Do** keep red, green and amber for state, and use the text-safe twins (`danger`, `ok`, `warn`) for type.
 - **Do** keep Signal Orange to the logo and the active tab; use `--brand-accent-text` for links.
 - **Do** colour a project's track rule or swatch with its line colour, consistently across surfaces.
-- **Do** surface tasks as bordered cards on column bands, 6px radius, no shadows.
+- **Do** surface tasks as bordered cards on column bands, 6px radius, no shadows; only floating layers take the `overlay` elevation.
 - **Do** label every button with a verb; use ink for primary, bordered for secondary, soft red for destructive.
 - **Do** use tabular numerals and mono for agent ids and lease times.
 - **Do** make the blocked and review columns louder only when they hold work.
@@ -473,9 +507,9 @@ Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is 
 
 ### Don't:
 - **Don't** convey state by glyph or colour alone; a lone dot is a bug.
-- **Don't** use `box-shadow`, gradient glows or a decorative accent hue.
+- **Don't** use `box-shadow` on page surfaces, gradient glows or a decorative accent hue.
 - **Don't** use project line colours to mean status, or signal colours to mean project.
-- **Don't** add icon-only buttons or external fonts, scripts, styles or images (strict CSP, one binary). Manrope is self-hosted and embedded; no other webfont.
+- **Don't** add icon-only buttons, icons that mean state, or external fonts, scripts, styles or images (strict CSP, one binary). Manrope is self-hosted and embedded; no other webfont.
 - **Don't** nest cards inside cards; panels and lists are one level on the ground or band.
 - **Don't** add chrome, extra clicks or padding that reduces how much state fits on screen.
 - **Don't** dress it as a terminal or a generic SaaS dashboard.
