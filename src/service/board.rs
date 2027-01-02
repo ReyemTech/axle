@@ -333,6 +333,17 @@ pub fn order_by_attention(
     });
 }
 
+/// The stage a delivery card shows and whether it is still "waiting for" it: a delivering
+/// task's stage column by its project's `enabled` stages (the board's placement rule); any
+/// other task's own stage, reached.
+pub fn shown_stage(enabled: &[DeliveryStage], task: &Task) -> Option<(DeliveryStage, bool)> {
+    if task.status == TaskStatus::Delivering {
+        stage_column(enabled, task.delivery_stage)
+    } else {
+        task.delivery_stage.map(|s| (s, false))
+    }
+}
+
 /// The single Shipping column in its order, with the PR rows read to judge it.
 #[derive(Debug, Clone)]
 pub struct Shipping {
@@ -345,6 +356,15 @@ pub struct Shipping {
 }
 
 impl Delivery {
+    /// The stage a card of this board shows ([`shown_stage`] by its project's stages).
+    pub fn shown_stage(&self, task: &Task) -> Option<(DeliveryStage, bool)> {
+        let own = self
+            .enabled
+            .get(&task.project_id)
+            .map_or(&[][..], Vec::as_slice);
+        shown_stage(own, task)
+    }
+
     /// The Shipping column's cards, tagged and ordered. The PR rows are read once: they
     /// judge the merge tags (GitHub projects, with the queue removals and review threads
     /// only the snapshots show, read from `engine_host`) and the stuck ones.

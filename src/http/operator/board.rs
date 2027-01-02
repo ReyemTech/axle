@@ -288,7 +288,7 @@ pub(super) async fn board(
 }
 
 /// The stage columns, or the one Shipping column (none when nothing delivers and the board
-/// has no stage), in the classic board's order (`service::board`).
+/// has no stage), in the classic board's order and with its stage words (`service::board`).
 async fn delivery_columns(
     state: &AppState,
     cards: &Cards<'_>,
@@ -323,9 +323,13 @@ async fn delivery_columns(
     let here = shipping
         .cards
         .iter()
-        .map(|(t, _)| BoardCard {
-            stage: t.delivery_stage.map(|s| word(&s)),
-            ..cards.card(t)
+        .map(|(t, _)| {
+            let shown = d.shown_stage(t);
+            BoardCard {
+                stage: shown.map(|(s, _)| word(&s)),
+                waiting_for: shown.is_some_and(|(_, w)| w),
+                ..cards.card(t)
+            }
         })
         .collect();
     Ok(vec![column("delivering", None, "Shipping", here)])

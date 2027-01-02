@@ -14,7 +14,6 @@ use serde::Deserialize;
 use time::{Duration, OffsetDateTime};
 
 use super::SessionCtx;
-use crate::delivery::stages::column as stage_column;
 use crate::domain::{
     Actor, Address, Agent, AgentId, DeliveryStage, Importance, PlanState, PrState, Priority,
     Project, ProjectId, SessionId, Task, TaskEvent, TaskEventKind, TaskId, TaskPr, TaskStatus,
@@ -2424,7 +2423,7 @@ async fn decorate_one(state: &AppState, card: &mut CardView, task: &Task) -> Sto
     };
     if task.status == TaskStatus::Delivering {
         let enabled = delivery.as_ref().map_or(&[][..], |d| d.stages.as_slice());
-        if let Some((stage, waiting)) = stage_column(enabled, task.delivery_stage) {
+        if let Some((stage, waiting)) = crate::service::board::shown_stage(enabled, task) {
             card.stage = Some(stage.label());
             card.waiting_for = waiting.then(|| stage.label());
         }
@@ -2568,7 +2567,10 @@ impl StageBoard {
         let mut cards = Vec::with_capacity(ordered.len());
         for (t, tag) in ordered {
             let mut c = card(labels, ctx, &t).await?;
-            c.stage = t.delivery_stage.map(|s| s.label());
+            if let Some((stage, waiting)) = self.d.shown_stage(&t) {
+                c.stage = Some(stage.label());
+                c.waiting_for = waiting.then(|| stage.label());
+            }
             let stack = stacks.get(&t.id).map_or(&[][..], Vec::as_slice);
             c.compact = board.compact;
             c.urgent = board.urgent.contains(&t.id);

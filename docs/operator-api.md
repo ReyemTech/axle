@@ -154,7 +154,9 @@ shows before "Show more". Open also has `requested` (work requests awaiting appr
 at most 50 cards. A card is its `task` with its state: `urgent` (urgent mail in its
 thread), `blocked_by` (blocker ids), `stage` and `waiting_for` (a delivering card's own
 stage), `in_pr` (a claimed task with an open PR, shown with the delivering work) and
-`lease` (`left`, `ttl` seconds). The order is the web UI's, from the same code: attention first (urgent mail,
+`lease` (`left`, `ttl` seconds). A delivering card's `stage` is its stage column by its
+project's enabled stages, so one that has reached none yet shows the first, with
+`waiting_for`. The order is the web UI's, from the same code: attention first (urgent mail,
 a plan awaiting you, blocked or in review itself or through a subtask, a lease running
 out), then priority; Shipping puts what needs you first (a merge, a stuck delivery, urgent
 mail), then its ship tag (ready to merge, a merge with a reason, a plain merge, then by

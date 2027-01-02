@@ -8,7 +8,8 @@ use axle::clock::TestClock;
 use axle::config::ServerConfig;
 use axle::domain::{OperatorRole, Priority, ProjectId, SessionId, TaskId};
 use axle::http::{AppState, router};
-use axle::service::identity::{IdentityInput, IdentityService};
+use axle::service::identity::{IdentityInput, IdentityService, Resolved};
+use axle::service::tasks::Completion;
 use axle::service::tasks::{Caller, NewTask};
 use axle::store::Store;
 use axum::Router;
@@ -25,6 +26,7 @@ struct App {
     clock: Arc<TestClock>,
     router: Router,
     project: ProjectId,
+    agent: Resolved,
 }
 
 async fn app(store: Arc<dyn Store>) -> App {
@@ -36,7 +38,7 @@ async fn app(store: Arc<dyn Store>) -> App {
     .unwrap();
     let state = AppState::new(store, clock.clone(), config);
     let (token, _) = state.auth.create("mac").await.unwrap();
-    let project = IdentityService::resolve(
+    let agent = IdentityService::resolve(
         &*state.store,
         &*clock,
         IdentityInput {
@@ -49,15 +51,13 @@ async fn app(store: Arc<dyn Store>) -> App {
         },
     )
     .await
-    .unwrap()
-    .agent
-    .project_id
     .unwrap();
     App {
         router: router(state.clone()),
         clock,
         state,
-        project,
+        project: agent.agent.project_id.unwrap(),
+        agent,
     }
 }
 
@@ -314,4 +314,63 @@ store_matrix!(queue_ranks_by_drop_and_by_position, |store| async move {
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+});
+
+store_matrix!(shipping_cards_show_their_stage_column, |store| async move {
+    use axle::domain::DeliveryStage;
+    let app = app(store).await;
+    // The project's first enabled stage is Merged; the task has not merged yet.
+    let project = app
+        .state
+        .store
+        .get_project(app.project)
+        .await
+        .unwrap()
+        .unwrap();
+    app.state
+        .delivery
+        .set_stages(&project, vec![DeliveryStage::Merged])
+        .await
+        .unwrap();
+    let id = app.open("shipping one", Priority::Normal).await;
+    app.state.tasks.claim(&app.agent, id).await.unwrap();
+    app.state
+        .delivery
+        .link_pr(
+            Caller::Agent(&app.agent),
+            id,
+            "https://github.com/acme/web/pull/3",
+        )
+        .await
+        .unwrap();
+    let done = app
+        .state
+        .tasks
+        .complete(
+            &app.agent,
+            id,
+            Completion {
+                summary: "done".into(),
+                ..Completion::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, axle::domain::TaskStatus::Delivering);
+    let viewer = app.operator(OperatorRole::Teammate).await;
+    let (status, board) = app.call("GET", "/v1/operator/board", &viewer, None).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let shipping = board["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["label"] == "Shipping")
+        .expect("a Shipping column");
+    let card = &shipping["cards"][0];
+    assert_eq!(card["task"]["title"], "shipping one");
+    // Waiting for its project's first stage, as the stage columns and the classic board say.
+    assert_eq!(
+        (card["stage"].clone(), card["waiting_for"].clone()),
+        (json!("merged"), json!(true))
+    );
 });
