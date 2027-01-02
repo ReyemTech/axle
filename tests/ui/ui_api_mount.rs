@@ -404,3 +404,26 @@ async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{page} unknown");
     }
 }
+
+#[tokio::test]
+async fn ui_api_mount_needs_serves_react_unless_classic() {
+    let react = react_app().await;
+    let cookie = react.login().await;
+    let shell = react.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(shell.status, StatusCode::OK);
+    assert!(
+        shell.body.contains(r#"<div id="root">"#),
+        "React by default"
+    );
+    assert!(shell.body.contains("<title>Needs you"), "{}", shell.body);
+    let classic = react.get("/ui/needs?classic=1", Some(&cookie)).await;
+    assert_eq!(classic.status, StatusCode::OK);
+    assert!(!classic.body.contains(r#"<div id="root">"#));
+    assert!(classic.text().contains("Nothing needs you right now"));
+
+    let off = app_with(|c| c.ui_react = false).await;
+    let cookie = off.login().await;
+    let page = off.get("/ui/needs", Some(&cookie)).await;
+    assert!(!page.body.contains(r#"<div id="root">"#));
+    assert!(page.text().contains("Nothing needs you right now"));
+}

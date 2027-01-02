@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
 import { RadioGroup, RadioItem } from "@/components/ui/radio-group";
+import { Cards } from "./cards";
 import { Patterns } from "./patterns";
 import { Primitives } from "./primitives";
 import { SmallScreens } from "./small-screens";
@@ -55,6 +56,7 @@ export function Gallery() {
       <Primitives />
       <h2 className="font-display text-headline">Patterns</h2>
       <Patterns />
+      <Cards />
       <h2 className="font-display text-headline">Small screens</h2>
       <SmallScreens />
     </Shell>

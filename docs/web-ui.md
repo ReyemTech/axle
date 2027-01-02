@@ -679,8 +679,8 @@ change in both themes. It is off by default.
 The web UI is moving to a React app in `ui/` (see `AGENTS.md`, "Web UI"), page by page. The
 binary embeds its bundle; a page it has taken over serves the React page, the rest stay
 classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`), the
-**[Backlog](#backlog)** (`/ui/backlog`) and the **task page** (`/ui/tasks/{id}`, see
-[The React task page](#the-react-task-page)).
+**[Backlog](#backlog)** (`/ui/backlog`), **[Needs you](#the-needs-you-page)** (`/ui/needs`) and the
+**task page** (`/ui/tasks/{id}`, see [The React task page](#the-react-task-page)).
 
 - **Kill switch.** `AXL_UI_REACT=off` ([configuration](configuration.md)) serves every
   migrated URL's classic page again; `?classic=1` does it for one request (each React
@@ -1173,7 +1173,30 @@ hold until you decide (see [Correcting an approved spec](specs.md#correcting-an-
 
 ### The Needs you page
 
-`/ui/needs` (**Needs you** in the top bar, with its count kept live like the top bar's) shows every card in full, grouped by kind, each
+`/ui/needs` (**Needs you** in the top bar) is a [React page](#react-ui). Its cards are grouped
+by kind, one per row on a phone and two side by side on a wide screen. Each card shows its
+state in words (**Waiting on you** for a decision, **Problem** for something an agent could not
+fix), its kind, the title (a link to the task or the page it is about), one line with the
+project, the agent, how long it has waited and its priority unless normal, and the agent's
+question, plan or preview, framed as agent-written. Under it is the one action that clears
+the card (**Approve plan**, **Answer**, **Approve request**, **Reply**, **Merge**, **Release
+the task**, **Start again**, **Wake now**, **Approve install**, **Approve update**, or **Open**
+for a kind it cannot act on) and **More actions** with the rest: the other decisions
+(**Request changes**, **Decline request**, **Reject install**, **Revert update**, …), **Open
+the page**, **Snooze for** 1 hour, 4 hours, tomorrow 09:00 or 1 week, and **Dismiss**.
+
+Anything to read or type opens in a sheet (a bottom sheet on a phone): Approve plan shows the
+whole plan with its paths to choose from and an optional note, Answer the agent's choices or
+a text box. What cannot be undone (Release, Merge, Reject install, Revert update) asks first
+and says what it does, including where unpushed work would be left. **Snoozed** and
+**Dismissed**, collapsed below the cards, list the hidden cards with **Restore**. In a project
+scope the page shows that project's cards and those about no project. **Refresh** reads it
+again; **Open the classic page** (`?classic=1`) opens the page below. The GitHub App, config,
+plugin contents and fleet cards link to their classic pages to act there.
+
+#### Classic Needs you page
+
+The classic page (`?classic=1`, or `AXL_UI_REACT=off`) shows every card in full, grouped by kind, each
 group headed by its kind and count: plan text, reply boxes and every action. Actions taken
 here bring you back here. The page re-reads its cards when one comes, goes or changes (and once
 a minute, so each card's waiting time stays current), not on every live update. With nothing

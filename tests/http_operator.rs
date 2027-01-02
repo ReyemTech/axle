@@ -1000,6 +1000,25 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("post", "/v1/operator/inbox/{id}/archive", "device"),
     ("post", "/v1/operator/needs/hide", "device"),
     ("post", "/v1/operator/needs/unhide", "device"),
+    (
+        "post",
+        "/v1/operator/sources/pending/{id}/approve",
+        "device",
+    ),
+    ("post", "/v1/operator/sources/pending/{id}/reject", "device"),
+    (
+        "post",
+        "/v1/operator/sources/updates/{id}/approve",
+        "device",
+    ),
+    ("post", "/v1/operator/sources/updates/{id}/reject", "device"),
+    (
+        "post",
+        "/v1/operator/stalls/{kind}/{id}/redispatch",
+        "device",
+    ),
+    ("post", "/v1/operator/stalls/{kind}/{id}/release", "device"),
+    ("post", "/v1/operator/done/ack", "device"),
     ("post", "/v1/operator/wake-pause", "device"),
     ("post", "/v1/operator/settings/set", "device"),
     ("post", "/v1/operator/settings/reset", "device"),
@@ -1022,6 +1041,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
 fn probe(path: &str) -> String {
     path.replace("{id}", &uuid::Uuid::now_v7().to_string())
         .replace("{other}", &uuid::Uuid::now_v7().to_string())
+        .replace("{kind}", "task")
 }
 
 /// Whether the router has the route: an unmatched path is a bare 404 (no JSON), a matched
@@ -4094,3 +4114,235 @@ stream_matrix!(
         }
     }
 );
+
+// ---------------------------------------------------------------- needs you: the React page's routes
+
+fn card<'a>(needs: &'a Value, need: &str) -> &'a Value {
+    needs["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["need"] == need)
+        .unwrap_or_else(|| panic!("a {need} card: {needs}"))
+}
+
+store_matrix!(needs_you_sources_stalls_and_done_ack, |store: Arc<
+    dyn axle::store::Store,
+>| async move {
+    use axle::store::{
+        DelegationActivity, DelegationDispatch, DelegationStatus, PendingChangeWrite,
+    };
+    let app = serve(store, None, "sqlite::memory:", |_| {});
+    let device = app.paired("pixel").await;
+    let teammate = app.operator("reader", OperatorRole::Teammate).await;
+    let store = &app.state.store;
+    let now = app.clock.now();
+
+    // A plugin install and a plugin commit card, decided by their change id.
+    let install = uuid::Uuid::now_v7();
+    let commit = uuid::Uuid::now_v7();
+    for (id, kind) in [(install, "source_install"), (commit, "plugin_commit")] {
+        store
+            .create_pending_change(&PendingChangeWrite {
+                id,
+                kind: kind.into(),
+                subject: format!("acme/{kind} @ {}", "0".repeat(40)),
+                from_value: None,
+                to_value: Some(json!({"skills": [], "external": [], "dropped": []})),
+                snapshot_id: None,
+                created_at: now,
+            })
+            .await
+            .unwrap();
+    }
+    let (status, needs) = app
+        .call("GET", "/v1/operator/needs", Some(&device), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{needs}");
+    let c = card(&needs, "source-install");
+    assert_eq!(c["change_id"], install.to_string(), "{c}");
+    assert!(c["href"].is_string(), "{c}");
+    assert!(needs["snoozed"].as_array().unwrap().is_empty());
+    assert_eq!(
+        card(&needs, "plugin-commit")["change_id"],
+        commit.to_string()
+    );
+
+    // A teammate may not decide; a device may, once.
+    let approve = format!("/v1/operator/sources/pending/{install}/approve");
+    let (status, _) = app
+        .call("POST", &approve, Some(&teammate), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = app
+        .call("POST", &approve, Some(&device), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = app
+        .call("POST", &approve, Some(&device), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "no longer open: {body}");
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/sources/pending/{commit}/reject"),
+            Some(&device),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(store.open_pending_changes().await.unwrap().is_empty());
+    let (status, _) = app
+        .call(
+            "POST",
+            &format!(
+                "/v1/operator/sources/updates/{}/approve",
+                uuid::Uuid::now_v7()
+            ),
+            Some(&device),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A stalled delegation: re-dispatch, then release (marked lost). A task cannot be
+    // re-dispatched.
+    let by = app.agent(INFRA, "mac").await;
+    let d = store
+        .record_delegation(&DelegationDispatch {
+            session: by.session.id,
+            agent: by.agent.id,
+            project: by.agent.project_id,
+            call_id: Some("c1"),
+            description: "review the store",
+            brief: "go",
+            model: None,
+            subagent_type: Some("Explore"),
+            isolation: None,
+            task_hints: &[],
+            launch: None,
+            now,
+        })
+        .await
+        .unwrap();
+    store
+        .delegation_activity(&DelegationActivity {
+            session: by.session.id,
+            harness_agent_id: "ag-1",
+            agent_type: None,
+            tool: Some("Grep"),
+            start: false,
+            finish: false,
+            reopen: false,
+            output_path: None,
+            now,
+        })
+        .await
+        .unwrap();
+    app.clock.advance(Duration::minutes(31));
+    let (_, needs) = app
+        .call("GET", "/v1/operator/needs", Some(&device), None)
+        .await;
+    let stall = &card(&needs, "stalled")["stall"];
+    assert_eq!(stall["kind"], "delegation", "{needs}");
+    assert_eq!(stall["id"], d.id.to_string());
+    assert_eq!(stall["can_redispatch"], true);
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/stalls/delegation/{}/redispatch", d.id),
+            Some(&device),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/stalls/task/{}/redispatch", d.id),
+            Some(&device),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, _) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/stalls/nothing/{}/release", d.id),
+            Some(&device),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = app
+        .call(
+            "POST",
+            &format!("/v1/operator/stalls/delegation/{}/release", d.id),
+            Some(&device),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let lost = store
+        .get_delegation(d.id, app.clock.now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lost.status, DelegationStatus::Lost);
+
+    // Bulk done ack: exactly the listed finished tasks; a bad id refuses them all.
+    let mut done = Vec::new();
+    for title in ["one", "two", "three"] {
+        let t = app
+            .state
+            .tasks
+            .create(
+                Caller::Human,
+                NewTask {
+                    project_id: by.agent.project_id.unwrap(),
+                    title: title.into(),
+                    requires_plan: Some(false),
+                    ..NewTask::default()
+                },
+            )
+            .await
+            .unwrap();
+        app.state.tasks.claim(&by, t.id).await.unwrap();
+        app.state
+            .tasks
+            .complete(&by, t.id, axle::service::tasks::Completion::default())
+            .await
+            .unwrap();
+        done.push(t.id);
+    }
+    let acked = |id: TaskId| async move {
+        store
+            .get_task(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .acked_at
+            .is_some()
+    };
+    let (status, _) = app
+        .call(
+            "POST",
+            "/v1/operator/done/ack",
+            Some(&device),
+            Some(json!({"ids": [done[0].to_string(), "nope"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!acked(done[0]).await);
+    let (status, body) = app
+        .call(
+            "POST",
+            "/v1/operator/done/ack",
+            Some(&device),
+            Some(json!({"ids": [done[0].to_string(), done[1].to_string()]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(acked(done[0]).await && acked(done[1]).await);
+    assert!(!acked(done[2]).await, "only the listed tasks");
+});

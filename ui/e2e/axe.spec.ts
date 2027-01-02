@@ -1,6 +1,6 @@
 import AxeBuilder from "@axe-core/playwright";
 import { randomUUID } from "node:crypto";
-import { expect, open, test } from "./fixtures";
+import { expect, mockNeeds, open, test } from "./fixtures";
 import { seedAgent } from "./seed";
 
 const scan = async (page: import("@playwright/test").Page) =>
@@ -27,6 +27,14 @@ test("Chat has no axe violations @axe", async ({ page, request }) => {
 test("Backlog has no axe violations @axe", async ({ page }) => {
   await open(page, "/ui/backlog");
   await expect(page.getByRole("heading", { name: /Nothing in the backlog|Parked/ })).toBeVisible();
+  expect(await scan(page)).toEqual([]);
+});
+
+test("Needs you with cards has no axe violations @axe", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await mockNeeds(page);
+  await open(page, "/ui/needs");
+  await expect(page.getByRole("article").first()).toBeVisible();
   expect(await scan(page)).toEqual([]);
 });
 

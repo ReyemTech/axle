@@ -849,6 +849,32 @@ pub async fn decide_install(
         .await
 }
 
+/// Approve or Reject on a Needs you install card: a plugin-commit card
+/// (`plugin_asks::COMMIT_KIND`) is only closed (its Mark resolved), any other is decided by
+/// [`decide_install`]. `false`: the source moved and nothing was written; `NotFound`: the
+/// card is not open.
+pub async fn decide_install_card(
+    store: &dyn Store,
+    id: Uuid,
+    approve: bool,
+    actor: &str,
+    now: OffsetDateTime,
+) -> StoreResult<bool> {
+    let decision = if approve { "approved" } else { "rejected" };
+    if let Some(change) = store
+        .open_pending_changes()
+        .await?
+        .into_iter()
+        .find(|x| x.id == id && x.kind == crate::service::plugin_asks::COMMIT_KIND)
+    {
+        store
+            .decide_pending_change(change.id, decision, actor, now)
+            .await?;
+        return Ok(true);
+    }
+    decide_install(store, id, approve, actor, now).await
+}
+
 /// Subscribes `project` to `repo` at exactly `commit` with the `pin` policy, as enabling a
 /// registry `skill-source` entry does, and queues the install decision its contents need,
 /// like an add on the Agent context page. The repository is read first, so a failed read

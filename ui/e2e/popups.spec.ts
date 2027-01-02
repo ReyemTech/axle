@@ -75,6 +75,17 @@ test.describe("popups are wide enough and on screen @popups", () => {
     }
   });
 
+  test("an action sheet, a bottom sheet on a phone", async ({ page, isMobile }) => {
+    const section = page.locator("section", { hasText: "TaskCard and ActionSheet" });
+    await section.getByRole("button", { name: "Answer" }).click();
+    const sheet = page.getByRole("dialog", { name: "Answer", exact: true });
+    await fits(page, sheet);
+    if (isMobile) expect((await sheet.boundingBox())?.width).toBe(390);
+    await page.keyboard.press("Escape");
+    await section.getByRole("button", { name: "More actions" }).first().click();
+    await fits(page, page.getByRole("menu"));
+  });
+
   test("a touch screen gets 44px targets", async ({ page, isMobile }) => {
     const box = await page.getByRole("button", { name: "Open dialog" }).boundingBox();
     expect(box?.height).toBe(isMobile ? 44 : 30);
