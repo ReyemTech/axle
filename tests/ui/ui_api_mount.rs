@@ -362,7 +362,7 @@ async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
         "/ui/scope",
         &cookie,
         &form(&csrf, &[("project", &remembered.to_string())]),
-        "http://localhost/ui/backlog",
+        "http://localhost/ui/usage",
     )
     .await;
     let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
@@ -375,7 +375,9 @@ async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
         }
     };
     // A bookmarked or classic return link's project, by id or key, on every React page.
-    for page in ["/ui/backlog", "/ui/usage"] {
+    let task = app.task(&infra, "Scoped", None).await;
+    let task_page = format!("/ui/tasks/{}", task.id);
+    for page in ["/ui/", "/ui/usage", "/ui/chat", task_page.as_str()] {
         let (status, scope) = scope_of(format!("{page}?project={asked}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(scope, [asked.to_string()], "{page}");
