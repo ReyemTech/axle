@@ -26,6 +26,15 @@ ui-dev:
     cd ui && npm ci && npx vite --host 127.0.0.1 --port 5173
 
 # The built bundle on 127.0.0.1:4173 under the production page CSP, reading production through
-# the proxy (read-only unless AXL_PREVIEW_WRITES=1). See docs/web-ui.md, "React UI preview".
+# the proxy (read-only unless AXL_PREVIEW_WRITES=1), with the component gallery built in. See
+# docs/web-ui.md, "React UI preview".
 ui-preview:
-    cd ui && npm ci && npm run build && npx vite preview --host 127.0.0.1 --port 4173 --strictPort
+    cd ui && npm ci && VITE_GALLERY=1 npm run build && npx vite preview --host 127.0.0.1 --port 4173 --strictPort
+
+# The Playwright specs (ui/e2e/: @csp, @axe, @popups at desktop size and 390x844) against a
+# real `axl serve` embedding the bundle built with the gallery. Needs `npx playwright install
+# chromium` once.
+ui-e2e:
+    cd ui && npm ci && VITE_GALLERY=1 npm run build
+    AXL_REQUIRE_UI=1 cargo build --bin axl
+    cd ui && npx playwright test

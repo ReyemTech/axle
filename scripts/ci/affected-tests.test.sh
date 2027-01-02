@@ -69,6 +69,8 @@ check "react ui openapi snapshot" code=true ui=true \
   "filter=($UNIT | (binary(=misc) & test(/^http_openapi_snapshot::/))) - ($NOPG)" -- ui/openapi.json
 check "design tokens run the ui job" code=false ui=true -- DESIGN.md
 check "the page csp runs the ui job" code=true ui=true -- src/ui/mod.rs
+check "the react shell runs the ui jobs" code=true ui=true -- \
+  src/ui/react.rs templates/components/react_shell.html
 check "operator api runs its snapshot" code=true ui=false \
   "tests=misc server" -- src/http/operator/mod.rs
 
