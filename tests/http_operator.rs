@@ -901,6 +901,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/needs", "teammate"),
     ("get", "/v1/operator/inbox", "teammate"),
     ("get", "/v1/operator/chats", "device"),
+    ("get", "/v1/operator/chats/agents", "device"),
+    ("get", "/v1/operator/chats/agents/{id}", "device"),
     ("get", "/v1/operator/settings", "teammate"),
     ("get", "/v1/operator/autonomy", "teammate"),
     ("get", "/v1/operator/usage", "teammate"),
@@ -908,6 +910,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("get", "/v1/operator/stats", "teammate"),
     ("get", "/v1/operator/wake-pause", "teammate"),
     ("get", "/v1/operator/events", "teammate"),
+    ("post", "/v1/operator/chats/agents/{id}/read", "device"),
     ("post", "/v1/operator/tasks", "device"),
     ("post", "/v1/operator/tasks/{id}/post", "device"),
     ("post", "/v1/operator/tasks/{id}/plan/approve", "device"),
@@ -3810,5 +3813,115 @@ stream_matrix!(
             .map(axle::service::specs::of)
             .unwrap();
         assert_eq!(approved[0].then, "a vault key");
+    }
+);
+
+stream_matrix!(
+    chat_agents_conversation_and_read,
+    untuned,
+    |app: App| async move {
+        use axle::domain::{Actor, Address};
+        use axle::service::messages::NewMessage;
+
+        let device = app.paired("pixel").await;
+        let teammate = app.operator("viewer", OperatorRole::Teammate).await;
+        let agent = app.agent(INFRA, "mac").await;
+        let id = agent.agent.id;
+        let (status, sent) = app
+            .call(
+                "POST",
+                "/v1/operator/messages",
+                Some(&device),
+                Some(json!({"to": format!("agent:{id}"), "body": "hello"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
+        app.clock.advance(Duration::seconds(1));
+        let asked = app
+            .state
+            .messages
+            .send_with_options(
+                &Actor::Agent(id, agent.session.id),
+                NewMessage {
+                    to: Address::Human,
+                    subject: None,
+                    body: "**Ship** it? <script>alert(1)</script>".into(),
+                    importance: Importance::Normal,
+                    reply_to: None,
+                },
+                &["Yes".to_string(), "No".to_string()],
+            )
+            .await
+            .unwrap();
+
+        // The list: the agent, waiting on you (its last message asks), one unread.
+        let (status, list) = app
+            .call("GET", "/v1/operator/chats/agents", Some(&device), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let row = &list["agents"][0];
+        assert_eq!(row["agent"]["id"], id.to_string());
+        assert_eq!(row["agent"]["host"], "mac");
+        assert_eq!(row["agent"]["state"], "waiting_on_you");
+        assert_eq!(row["agent"]["queues"], false);
+        assert_eq!(row["unread"], 1);
+        assert_eq!(row["last"]["direction"], "from_agent");
+        // Plain text: markdown and tags stripped.
+        assert_eq!(row["last"]["text"], "Ship it? alert(1)");
+
+        // The conversation: oldest first, the agent's markdown rendered safely.
+        let path = format!("/v1/operator/chats/agents/{id}");
+        let (status, conv) = app.call("GET", &path, Some(&device), None).await;
+        assert_eq!(status, StatusCode::OK, "{conv}");
+        assert_eq!(conv["agent"]["id"], id.to_string());
+        assert_eq!(conv["older"], Value::Null);
+        let msgs = conv["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{conv}");
+        assert_eq!(msgs[0]["id"], sent["id"]);
+        assert_eq!(msgs[0]["direction"], "to_agent");
+        assert_eq!(msgs[0]["receipt"], "sent");
+        assert_eq!(msgs[1]["id"], asked.id.to_string());
+        assert_eq!(msgs[1]["options"], json!(["Yes", "No"]));
+        assert_eq!(msgs[1]["unread"], true);
+        assert_eq!(msgs[1]["receipt"], Value::Null);
+        let html = msgs[1]["html"].as_str().unwrap();
+        assert!(html.contains("<strong>Ship</strong>"), "{html}");
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+
+        // Reading is its own write: the GET marked nothing.
+        let read = format!("{path}/read");
+        let (status, done) = app
+            .call("POST", &read, Some(&device), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(done["read"], 1);
+        let (_, done) = app
+            .call("POST", &read, Some(&device), Some(json!({})))
+            .await;
+        assert_eq!(done["read"], 0);
+        let (_, list) = app
+            .call("GET", "/v1/operator/chats/agents", Some(&device), None)
+            .await;
+        assert_eq!(list["agents"][0]["unread"], 0);
+
+        // Chats are the device's: a teammate is refused; unknown ids are 404.
+        for (method, p) in [
+            ("GET", "/v1/operator/chats/agents".to_string()),
+            ("GET", path.clone()),
+            ("POST", read.clone()),
+        ] {
+            let (status, body) = app.call(method, &p, Some(&teammate), Some(json!({}))).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{p}: {body}");
+        }
+        let nobody = AgentId::new();
+        for (method, p) in [
+            ("GET", format!("/v1/operator/chats/agents/{nobody}")),
+            ("POST", format!("/v1/operator/chats/agents/{nobody}/read")),
+            ("GET", format!("{path}?before=not-a-message")),
+        ] {
+            let (status, body) = app.call(method, &p, Some(&device), Some(json!({}))).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{p}: {body}");
+        }
     }
 );

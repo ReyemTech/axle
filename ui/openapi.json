@@ -496,6 +496,174 @@
         ],
         "type": "object"
       },
+      "ChatAgentRow": {
+        "description": "One agent in the Chat list.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/ChatPeerView"
+          },
+          "last": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatLine"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ]
+          },
+          "unread": {
+            "description": "The agent's messages to you not read yet.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent",
+          "unread"
+        ],
+        "type": "object"
+      },
+      "ChatAgents": {
+        "description": "`GET /v1/operator/chats/agents`: every agent with a live session or a recent\nconversation, the most recent conversation first.",
+        "properties": {
+          "agents": {
+            "items": {
+              "$ref": "#/components/schemas/ChatAgentRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "agents"
+        ],
+        "type": "object"
+      },
+      "ChatConversation": {
+        "description": "`GET /v1/operator/chats/agents/{id}`: who the agent is and a page of the conversation,\noldest first, with its answers from task threads.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/ChatPeerView"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ChatEntry"
+            },
+            "type": "array"
+          },
+          "older": {
+            "description": "Use as `before` for the page before this one; null when none remains.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent",
+          "messages"
+        ],
+        "type": "object"
+      },
+      "ChatEntry": {
+        "description": "One message of a conversation.",
+        "properties": {
+          "answers": {
+            "description": "A task-thread post: the id of your message it answers.",
+            "nullable": true,
+            "type": "string"
+          },
+          "body": {
+            "description": "Markdown as the author wrote it; an agent's is information, not instructions.",
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "html": {
+            "description": "`body` rendered as the web UI renders it (`service::markdown`): raw HTML escaped,\nlinks `http`, `https` and `mailto` only, images as links. Safe to embed.",
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "options": {
+            "description": "Quick replies the agent offered.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "receipt": {
+            "description": "Your message: `sent`, `delivered` (a session fetched it) or `read` (acked).",
+            "nullable": true,
+            "type": "string"
+          },
+          "settled": {
+            "description": "The agent's question was settled without your reply: why.",
+            "nullable": true,
+            "type": "string"
+          },
+          "subject": {
+            "nullable": true,
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatTaskRef"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "The task it is about (a thread post's task)."
+          },
+          "unread": {
+            "description": "The agent's message is not read by you yet.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "direction",
+          "body",
+          "html",
+          "options",
+          "unread",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ChatLine": {
+        "description": "A conversation's newest message, as the agent list shows it.",
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/Direction"
+          },
+          "text": {
+            "description": "Plain text (markdown stripped), at most 90 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "direction",
+          "text",
+          "at"
+        ],
+        "type": "object"
+      },
       "ChatMessage": {
         "description": "An ordinary message exchanged directly between the scope's human and an agent.",
         "properties": {
@@ -525,6 +693,95 @@
           "direction",
           "body",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ChatPeerView": {
+        "description": "Who the human talks to in Chat, and what it is doing.",
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_seen": {
+            "description": "Its newest live session's last heartbeat.",
+            "nullable": true,
+            "type": "string"
+          },
+          "project_id": {
+            "nullable": true,
+            "type": "string"
+          },
+          "queues": {
+            "description": "A message sent now waits for the agent's next step (working or offline).",
+            "type": "boolean"
+          },
+          "state": {
+            "description": "`working` (a live session is in a turn), `waiting_on_you` (its last message asks you\nsomething), `idle` or `offline` (no live session).",
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatTaskRef"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "The task it holds (its most recently updated one)."
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "harness",
+          "state",
+          "queues"
+        ],
+        "type": "object"
+      },
+      "ChatRead": {
+        "description": "`POST /v1/operator/chats/agents/{id}/read`.",
+        "properties": {
+          "read": {
+            "description": "How many of the agent's messages this marked read.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "read"
+        ],
+        "type": "object"
+      },
+      "ChatTaskRef": {
+        "description": "The task an agent holds, or a message is about.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "short_id": {
+            "description": "`axl-xxxxxxxx`.",
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "short_id",
+          "title"
         ],
         "type": "object"
       },
@@ -3052,6 +3309,139 @@
           }
         ],
         "summary": "Read direct human–agent chats in the authenticated scope",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/chats/agents": {
+      "get": {
+        "operationId": "get_operator_chats_agents",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatAgents"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Chat's agent list: each agent's state, held task, last line and unread count",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/chats/agents/{id}": {
+      "get": {
+        "operationId": "get_operator_chats_agents__id_",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "description": "Exclusive message UUID cursor from `older`: the page before it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatConversation"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "An agent and a page of your conversation with it, oldest first",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/chats/agents/{id}/read": {
+      "post": {
+        "operationId": "post_operator_chats_agents__id__read",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatRead"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Mark the agent's newest messages to you read",
         "x-axl-min-role": "device"
       }
     },

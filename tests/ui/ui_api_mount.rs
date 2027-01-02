@@ -291,3 +291,41 @@ async fn ui_api_mount_shell_names_the_remembered_scope() {
         [pid.to_string()]
     );
 }
+
+#[tokio::test]
+async fn ui_api_mount_chat_is_react_with_a_classic_switch() {
+    let app = react_app().await;
+    let cookie = app.login().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let id = infra.agent.id;
+    for path in ["/ui/chat".to_string(), format!("/ui/chat/{id}")] {
+        let page = app.get(&path, Some(&cookie)).await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert!(page.body.contains(r#"<div id="root">"#), "{path} is React");
+        assert!(
+            page.body.contains("<title>Chat · axle</title>"),
+            "{}",
+            page.body
+        );
+        let classic = app.get(&format!("{path}?classic=1"), Some(&cookie)).await;
+        assert_eq!(classic.status, StatusCode::OK, "{path}?classic=1");
+        assert!(!classic.body.contains(r#"<div id="root">"#));
+        assert!(classic.body.contains(r#"data-component="chat""#), "{path}");
+    }
+    // A malformed agent is still the classic 404, before any shell.
+    assert_eq!(
+        app.get("/ui/chat/not-an-id", Some(&cookie)).await.status,
+        StatusCode::NOT_FOUND
+    );
+    // The page's reads reach the operator table with the cookie.
+    let res = app
+        .send(
+            api("GET", "/ui/api/v1/operator/chats/agents", Some(&cookie))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    let body: serde_json::Value = serde_json::from_str(&res.body).unwrap();
+    assert_eq!(body["agents"][0]["agent"]["id"], id.to_string());
+}

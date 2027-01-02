@@ -36,7 +36,7 @@ pub mod github_credentials;
 pub mod handoff;
 pub mod home;
 mod knowledge;
-pub mod markdown;
+pub use crate::service::markdown;
 pub mod move_grant;
 pub mod nav;
 pub mod needs;

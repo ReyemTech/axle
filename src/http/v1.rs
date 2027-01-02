@@ -135,7 +135,8 @@ async fn conversation(
         (None, Some(a)) => crate::service::chat::Page::After(a),
         (None, None) => crate::service::chat::Page::Latest,
     };
-    let conv = crate::ui::chat::service(&state)
+    let conv = state
+        .chat()
         .conversation(agent, page)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;

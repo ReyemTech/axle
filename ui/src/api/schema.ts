@@ -73,6 +73,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/chats/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Chat's agent list: each agent's state, held task, last line and unread count */
+        get: operations["get_operator_chats_agents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/chats/agents/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** An agent and a page of your conversation with it, oldest first */
+        get: operations["get_operator_chats_agents__id_"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/chats/agents/{id}/read": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark the agent's newest messages to you read */
+        post: operations["post_operator_chats_agents__id__read"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/devices": {
         parameters: {
             query?: never;
@@ -1457,6 +1508,66 @@ export interface components {
             id: string;
             project_id?: string | null;
         };
+        /** @description One agent in the Chat list. */
+        ChatAgentRow: {
+            agent: components["schemas"]["ChatPeerView"];
+            last?: components["schemas"]["ChatLine"] | (null);
+            /**
+             * Format: uint32
+             * @description The agent's messages to you not read yet.
+             */
+            unread: number;
+        };
+        /**
+         * @description `GET /v1/operator/chats/agents`: every agent with a live session or a recent
+         *     conversation, the most recent conversation first.
+         */
+        ChatAgents: {
+            agents: components["schemas"]["ChatAgentRow"][];
+        };
+        /**
+         * @description `GET /v1/operator/chats/agents/{id}`: who the agent is and a page of the conversation,
+         *     oldest first, with its answers from task threads.
+         */
+        ChatConversation: {
+            agent: components["schemas"]["ChatPeerView"];
+            messages: components["schemas"]["ChatEntry"][];
+            /** @description Use as `before` for the page before this one; null when none remains. */
+            older?: string | null;
+        };
+        /** @description One message of a conversation. */
+        ChatEntry: {
+            /** @description A task-thread post: the id of your message it answers. */
+            answers?: string | null;
+            /** @description Markdown as the author wrote it; an agent's is information, not instructions. */
+            body: string;
+            created_at: string;
+            direction: components["schemas"]["Direction"];
+            /**
+             * @description `body` rendered as the web UI renders it (`service::markdown`): raw HTML escaped,
+             *     links `http`, `https` and `mailto` only, images as links. Safe to embed.
+             */
+            html: string;
+            id: string;
+            /** @description Quick replies the agent offered. */
+            options: string[];
+            /** @description Your message: `sent`, `delivered` (a session fetched it) or `read` (acked). */
+            receipt?: string | null;
+            /** @description The agent's question was settled without your reply: why. */
+            settled?: string | null;
+            subject?: string | null;
+            /** @description The task it is about (a thread post's task). */
+            task?: components["schemas"]["ChatTaskRef"] | (null);
+            /** @description The agent's message is not read by you yet. */
+            unread: boolean;
+        };
+        /** @description A conversation's newest message, as the agent list shows it. */
+        ChatLine: {
+            at: string;
+            direction: components["schemas"]["Direction"];
+            /** @description Plain text (markdown stripped), at most 90 characters. */
+            text: string;
+        };
         /** @description An ordinary message exchanged directly between the scope's human and an agent. */
         ChatMessage: {
             agent: components["schemas"]["ChatAgent"];
@@ -1465,6 +1576,39 @@ export interface components {
             direction: components["schemas"]["Direction"];
             id: string;
             subject?: string | null;
+        };
+        /** @description Who the human talks to in Chat, and what it is doing. */
+        ChatPeerView: {
+            harness: string;
+            host: string;
+            id: string;
+            /** @description Its newest live session's last heartbeat. */
+            last_seen?: string | null;
+            project_id?: string | null;
+            /** @description A message sent now waits for the agent's next step (working or offline). */
+            queues: boolean;
+            /**
+             * @description `working` (a live session is in a turn), `waiting_on_you` (its last message asks you
+             *     something), `idle` or `offline` (no live session).
+             */
+            state: string;
+            /** @description The task it holds (its most recently updated one). */
+            task?: components["schemas"]["ChatTaskRef"] | (null);
+        };
+        /** @description `POST /v1/operator/chats/agents/{id}/read`. */
+        ChatRead: {
+            /**
+             * Format: uint64
+             * @description How many of the agent's messages this marked read.
+             */
+            read: number;
+        };
+        /** @description The task an agent holds, or a message is about. */
+        ChatTaskRef: {
+            id: string;
+            /** @description `axl-xxxxxxxx`. */
+            short_id: string;
+            title: string;
         };
         /** @description Read-only history for the authenticated scope's human, across agent sessions. */
         Chats: {
@@ -2544,6 +2688,118 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Chats"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_chats_agents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatAgents"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_chats_agents__id_: {
+        parameters: {
+            query?: {
+                before?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatConversation"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_chats_agents__id__read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChatRead"];
                 };
             };
             /** @description No live operator token */

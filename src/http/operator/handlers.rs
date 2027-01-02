@@ -524,6 +524,89 @@ pub(super) async fn chats(
     Ok(Json(page.into()))
 }
 
+fn chat_err(e: crate::service::chat::ChatError) -> ApiError {
+    use crate::service::chat::ChatError;
+    match e {
+        ChatError::NoAgent => not_found("agent"),
+        ChatError::Message(e) => message_err(e),
+        ChatError::Store(e) => ApiError::internal(e),
+    }
+}
+
+pub(super) async fn chat_agents(State(state): State<AppState>) -> ApiResult<ChatAgents> {
+    let list = state.chat().list().await.map_err(chat_err)?;
+    Ok(Json(ChatAgents {
+        agents: list.iter().map(ChatAgentRow::from).collect(),
+    }))
+}
+
+pub(super) async fn chat_conversation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ConversationQuery>,
+) -> ApiResult<ChatConversation> {
+    let agent: AgentId = parse(&id, "agent")?;
+    let page = match q.before.as_deref().filter(|b| !b.trim().is_empty()) {
+        Some(b) => crate::service::chat::Page::Before(parse(b, "message")?),
+        None => crate::service::chat::Page::Latest,
+    };
+    let chat = state.chat();
+    let peer = chat
+        .peer(agent)
+        .await
+        .map_err(chat_err)?
+        .ok_or_else(|| not_found("agent"))?;
+    let conv = chat.conversation(agent, page).await.map_err(chat_err)?;
+    // The tasks the messages are about, in one read.
+    let mut ids: Vec<TaskId> = conv.messages.iter().filter_map(|m| m.task).collect();
+    ids.sort();
+    ids.dedup();
+    let titles: std::collections::HashMap<TaskId, String> = state
+        .store
+        .get_tasks(&ids)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .map(|t| (t.id, t.title))
+        .collect();
+    let messages = conv
+        .messages
+        .iter()
+        .map(|m| {
+            let task = m.task.and_then(|t| {
+                titles.get(&t).map(|title| ChatTaskRef {
+                    id: t.to_string(),
+                    short_id: crate::domain::short_id(t),
+                    title: title.clone(),
+                })
+            });
+            ChatEntry::new(m, task)
+        })
+        .collect();
+    Ok(Json(ChatConversation {
+        agent: ChatPeerView::from(&peer),
+        messages,
+        older: conv.older.map(|o| o.to_string()),
+    }))
+}
+
+pub(super) async fn chat_read(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<ChatRead> {
+    let agent: AgentId = parse(&id, "agent")?;
+    let chat = state.chat();
+    if chat.peer(agent).await.map_err(chat_err)?.is_none() {
+        return Err(not_found("agent"));
+    }
+    let read = chat.mark_read(agent).await.map_err(chat_err)?;
+    if read > 0 {
+        // The classic top bar's counts too.
+        state.ui.pulse.invalidate();
+    }
+    Ok(Json(ChatRead { read }))
+}
+
 pub(super) async fn settings(
     state: State<AppState>,
     Query(q): Query<ProjectQuery>,

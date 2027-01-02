@@ -8,7 +8,7 @@
 use askama::Template;
 use axum::Extension;
 use axum::Form;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -21,19 +21,8 @@ use super::views::{Labels, ProjectLabel, UiError, UiResult, ago, html};
 use crate::domain::{AgentId, MessageId, short_id};
 use crate::http::AppState;
 use crate::service::chat::{
-    ChatChannel, ChatError, ChatMessage, ChatPeer, ChatService, Direction, Page, WebChannel,
+    ChatChannel, ChatError, ChatMessage, ChatPeer, Direction, Page, WebChannel,
 };
-
-/// `ChatService` over the app's store, messages and bus.
-pub fn service(state: &AppState) -> ChatService {
-    ChatService::new(
-        state.store.clone(),
-        state.clock.clone(),
-        state.messages.clone(),
-        state.bus.clone(),
-        state.config.presence_stale,
-    )
-}
 
 fn chat_error(e: ChatError) -> UiError {
     match e {
@@ -229,7 +218,7 @@ async fn rows(
     current: Option<AgentId>,
 ) -> UiResult<Vec<RowView>> {
     let now = state.clock.now();
-    let list = service(state).list().await.map_err(chat_error)?;
+    let list = state.chat().list().await.map_err(chat_error)?;
     Ok(list
         .iter()
         .map(|s| RowView {
@@ -292,11 +281,25 @@ struct Items {
     token: String,
 }
 
-/// `GET /ui/chat`: the list of agents.
+/// `GET /ui/chat`: the list of agents (the React page unless `?classic=1`).
 pub async fn chat_list(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
 ) -> UiResult<Response> {
+    if let Some(react) = super::react::page(
+        &state,
+        &session,
+        &headers,
+        "/ui/chat",
+        raw.as_deref(),
+        "Chat",
+    )
+    .await
+    {
+        return react;
+    }
     let mut labels = Labels::load(&*state.store).await?;
     let rows = rows(&state, &mut labels, None).await?;
     html(&ChatPage {
@@ -334,14 +337,23 @@ pub struct RailQuery {
     current: Option<String>,
 }
 
-/// `GET /ui/chat/{agent}`: the conversation; marks the agent's messages read.
+/// `GET /ui/chat/{agent}`: the conversation; marks the agent's messages read (the React
+/// page unless `?classic=1`, which marks them read itself).
 pub async fn chat_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     Path(agent): Path<String>,
 ) -> UiResult<Response> {
     let agent = parse_agent(&agent)?;
-    let chat = service(&state);
+    let path = format!("/ui/chat/{agent}");
+    if let Some(react) =
+        super::react::page(&state, &session, &headers, &path, raw.as_deref(), "Chat").await
+    {
+        return react;
+    }
+    let chat = state.chat();
     let peer = chat
         .peer(agent)
         .await
@@ -380,7 +392,8 @@ pub async fn chat_page(
 /// `GET /ui/chat/{agent}/head`: the header, for its live refresh.
 pub async fn head(State(state): State<AppState>, Path(agent): Path<String>) -> UiResult<Response> {
     let agent = parse_agent(&agent)?;
-    let peer = service(&state)
+    let peer = state
+        .chat()
         .peer(agent)
         .await
         .map_err(chat_error)?
@@ -411,7 +424,7 @@ pub async fn messages(
     let agent = parse_agent(&agent)?;
     let before = parse_message(q.before.as_deref())?;
     let after = parse_message(q.after.as_deref())?;
-    let chat = service(&state);
+    let chat = state.chat();
     let peer = chat
         .peer(agent)
         .await
@@ -529,7 +542,7 @@ pub async fn send(
     if body.trim().is_empty() {
         return Err(UiError::Invalid("Write a message first.".into()));
     }
-    let chat = service(&state);
+    let chat = state.chat();
     let sent = match reply_to {
         // A quick reply answers (and archives) the agent's question.
         Some(_) => chat.send(agent, &body, reply_to).await,
