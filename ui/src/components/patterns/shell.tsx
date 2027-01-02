@@ -13,7 +13,9 @@ export function Shell({ children }: { children: ReactNode }) {
         </a>
         <span className="text-meta text-bar-muted">React preview</span>
       </header>
-      <main className="mx-auto flex max-w-6xl flex-col gap-lg p-lg">{children}</main>
+      <main className="@container mx-auto flex max-w-6xl flex-col gap-lg p-md sm:p-lg">
+        {children}
+      </main>
     </div>
   );
 }

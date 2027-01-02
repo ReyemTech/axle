@@ -93,6 +93,16 @@
   --row-py: 3px;
 }
 
+/* Small screens (DESIGN.md): a touch pointer gets 44px targets, whatever the density; a
+   mouse keeps the dense sizes, so a desktop page fits as much as before. */
+@media (pointer: coarse) {
+  :root,
+  :root[data-density="compact"] {
+    --control-h: 44px;
+    --row-py: 12px;
+  }
+}
+
 /* Tailwind reads the tokens and nothing else: no default palette, radii or shadows. */
 @theme inline {
   --color-*: initial;

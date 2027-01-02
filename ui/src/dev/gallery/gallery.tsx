@@ -4,6 +4,7 @@ import { Shell } from "@/components/patterns/shell";
 import { RadioGroup, RadioItem } from "@/components/ui/radio-group";
 import { Patterns } from "./patterns";
 import { Primitives } from "./primitives";
+import { SmallScreens } from "./small-screens";
 
 type Theme = "system" | "light" | "dark";
 type Density = "comfortable" | "compact";
@@ -32,7 +33,7 @@ export function Gallery() {
               aria-label="Theme"
               value={theme}
               onValueChange={(v) => setTheme(v as Theme)}
-              className="flex-row gap-md"
+              className="flex-row flex-wrap gap-md"
             >
               <RadioItem value="system">System theme</RadioItem>
               <RadioItem value="light">Light</RadioItem>
@@ -42,7 +43,7 @@ export function Gallery() {
               aria-label="Density"
               value={density}
               onValueChange={(v) => setDensity(v as Density)}
-              className="flex-row gap-md"
+              className="flex-row flex-wrap gap-md"
             >
               <RadioItem value="comfortable">Comfortable</RadioItem>
               <RadioItem value="compact">Compact</RadioItem>
@@ -54,6 +55,8 @@ export function Gallery() {
       <Primitives />
       <h2 className="font-display text-headline">Patterns</h2>
       <Patterns />
+      <h2 className="font-display text-headline">Small screens</h2>
+      <SmallScreens />
     </Shell>
   );
 }

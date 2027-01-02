@@ -16,10 +16,12 @@ export default defineConfig(({ mode }) => {
     plugins: [react(), tailwindcss()],
     resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
     build: {
-      // Stable names, one chunk: src/ui/assets.rs hashes contents into the URL itself.
+      // Stable names, one chunk: src/ui/assets.rs hashes contents into the URL itself
+      // (build.rs embeds every file here). No code splitting: a lazy chunk imports the entry
+      // by its plain name, a second copy of the app beside the hashed one. The gallery is
+      // left out instead unless VITE_GALLERY=1 (the preview and the Playwright build).
       assetsInlineLimit: 0,
       cssCodeSplit: false,
-      // One bundle on purpose; revisit splitting past about 300 KB gzipped.
       chunkSizeWarningLimit: 1000,
       rolldownOptions: {
         output: {
@@ -29,6 +31,12 @@ export default defineConfig(({ mode }) => {
           codeSplitting: false,
         },
       },
+    },
+    // Relative links from app.css (`url(./font.woff2)`): the server serves the bundle under
+    // /ui/static/react/ and rewrites each to its hashed name; the preview serves it at /ui/.
+    experimental: {
+      renderBuiltUrl: (_file: string, { hostType }: { hostType: string }) =>
+        hostType === "css" ? { relative: true } : undefined,
     },
     server: { proxy },
     preview: {

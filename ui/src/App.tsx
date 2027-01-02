@@ -1,25 +1,45 @@
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { createQueryClient } from "@/api/query";
 import { EmptyState } from "@/components/patterns/empty-state";
 import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
 import { ToastProvider } from "@/components/ui/toast";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Gallery } from "@/dev/gallery/gallery";
+import { UsagePage } from "@/pages/usage/usage-page";
+
+// The gallery is a development page: in the dev server, the tests and a VITE_GALLERY=1 build
+// (the preview, Playwright) only, so the production bundle does not carry it.
+const GALLERY = import.meta.env.DEV || import.meta.env.VITE_GALLERY === "1";
+const Gallery = GALLERY
+  ? lazy(async () => ({ default: (await import("@/dev/gallery/gallery")).Gallery }))
+  : null;
 
 function Page({ path }: { path: string }) {
-  if (path.replace(/\/$/, "") === "/ui/dev/gallery") return <Gallery />;
+  const route = path.replace(/\/$/, "");
+  if (route === "/ui/dev/gallery" && Gallery)
+    return (
+      <Suspense
+        fallback={
+          <p className="p-lg text-body text-muted" role="status">
+            Loading the gallery…
+          </p>
+        }
+      >
+        <Gallery />
+      </Suspense>
+    );
+  if (route === "/ui/usage") return <UsagePage />;
   return (
     <Shell>
-      <PageHead title="Axle" meta="The React UI has no pages yet." />
+      <PageHead title="Axle" meta="The React UI has one page so far." />
       <EmptyState
-        title="Nothing migrated yet"
-        body="The first page arrives in step 0b. The component gallery shows every part so far."
+        title="This page is not in the React UI yet"
+        body="Usage is the first page it has taken over."
         action={
-          <a className="font-semibold text-accent-text underline" href="/ui/dev/gallery">
-            Open the component gallery
+          <a className="font-semibold text-accent-text underline" href="/ui/usage">
+            Open Usage
           </a>
         }
       />

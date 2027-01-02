@@ -14,8 +14,9 @@ describe("gallery", () => {
     } as never);
     const u = userEvent.setup();
     render(<App path="/ui/dev/gallery" />);
+    // A lazy chunk: it appears once loaded.
     expect(
-      screen.getByRole("heading", { level: 1, name: "Component gallery" })
+      await screen.findByRole("heading", { level: 1, name: "Component gallery" })
     ).toBeInTheDocument();
     for (const name of ["Button", "StateLabel", "ProjectPicker", "Live usage (from the API)"]) {
       expect(screen.getByRole("heading", { name })).toBeInTheDocument();
@@ -29,11 +30,8 @@ describe("gallery", () => {
     expect(document.documentElement.dataset.density).toBe("compact");
   });
 
-  it("the root shows the placeholder page with a link to the gallery", () => {
+  it("the root shows the placeholder page with a link to Usage", () => {
     render(<App path="/ui/" />);
-    expect(screen.getByRole("link", { name: "Open the component gallery" })).toHaveAttribute(
-      "href",
-      "/ui/dev/gallery"
-    );
+    expect(screen.getByRole("link", { name: "Open Usage" })).toHaveAttribute("href", "/ui/usage");
   });
 });

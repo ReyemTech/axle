@@ -3,4 +3,7 @@
 export const queryKeys = {
   all: ["axle"] as const,
   usage: (days?: number) => [...queryKeys.all, "usage", days ?? null] as const,
+  usageBreakdown: (days: number, group: string) =>
+    [...queryKeys.all, "usage", "breakdown", days, group] as const,
+  projects: () => [...queryKeys.all, "projects"] as const,
 };
