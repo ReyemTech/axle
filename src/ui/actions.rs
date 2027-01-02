@@ -694,8 +694,6 @@ pub async fn revise_estimate(
     Form(form): Form<EstimateForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let size = crate::service::sizing::parse_size(&form.size)
-        .map_err(|e| UiError::Invalid(e.to_string()))?;
     let requirements: Vec<String> = form
         .requirements
         .split([',', '\n'])
@@ -703,7 +701,22 @@ pub async fn revise_estimate(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    crate::service::sizing::parse_requirements(&requirements)
+    revise_estimate_as_human(&state, id, &form.size, &form.rationale, &requirements).await?;
+    Ok(see_other(&format!("/ui/tasks/{id}")))
+}
+
+/// Revises the task's size (when it changes; `rationale` is required then) and sets its
+/// capability requirements, as the human. Shared with the operator API.
+pub(crate) async fn revise_estimate_as_human(
+    state: &AppState,
+    id: TaskId,
+    size: &str,
+    rationale: &str,
+    requirements: &[String],
+) -> UiResult<()> {
+    let size =
+        crate::service::sizing::parse_size(size).map_err(|e| UiError::Invalid(e.to_string()))?;
+    crate::service::sizing::parse_requirements(requirements)
         .map_err(|e| UiError::Invalid(e.to_string()))?;
     let sizing =
         crate::service::sizing::SizingService::new(state.store.clone(), state.clock.clone())
@@ -718,15 +731,15 @@ pub async fn revise_estimate(
         .ok_or(UiError::NotFound("No such task."))?;
     if current.size != size {
         sizing
-            .revise_estimate(Caller::Human, id, size, &form.rationale)
+            .revise_estimate(Caller::Human, id, size, rationale)
             .await
             .map_err(|e| UiError::Invalid(e.to_string()))?;
     }
     sizing
-        .set_requirements(Caller::Human, id, &requirements)
+        .set_requirements(Caller::Human, id, requirements)
         .await
         .map_err(|e| UiError::Invalid(e.to_string()))?;
-    Ok(see_other(&format!("/ui/tasks/{id}")))
+    Ok(())
 }
 
 /// A form's priority field: blank is `None`; anything but the four words is refused.
@@ -787,34 +800,7 @@ pub async fn add_related(
     Form(form): Form<RelatedForm>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let result = async {
-        let target = pasted_task(&form.task)?;
-        let kind: LinkKind = form.kind.trim().parse().map_err(|_| {
-            UiError::Invalid(
-                "A link is relates, follow-up, duplicate, blocked-by or blocks.".into(),
-            )
-        })?;
-        let until: Vec<(TaskId, crate::domain::DependUntil)> = match form.until.trim() {
-            "" => Vec::new(),
-            raw => {
-                let until = raw.parse().map_err(|_| {
-                    UiError::Invalid("Wait for merged, released, deployed or done.".into())
-                })?;
-                if kind.stored().0 != LinkKind::BlockedBy {
-                    return Err(UiError::Invalid(
-                        "A stage to wait for goes only with blocked by or blocking.".into(),
-                    ));
-                }
-                vec![(target, until)]
-            }
-        };
-        state
-            .tasks
-            .relate_with(Caller::Human, id, &[(target, kind)], &[], &until)
-            .await
-            .map_err(task_error)
-    }
-    .await;
+    let result = add_related_as_human(&state, id, &form.task, &form.kind, &form.until).await;
     let (status, why) = match result {
         Ok(_) => return Ok(see_other(&format!("/ui/tasks/{id}"))),
         Err(UiError::Invalid(why)) => (StatusCode::UNPROCESSABLE_ENTITY, why),
@@ -832,8 +818,44 @@ pub async fn add_related(
     Ok((status, page).into_response())
 }
 
+/// Links task `id` to `task` (an id or a link to its page) as the human: `kind` is
+/// `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`, `until` the stage a
+/// blocker must reach (empty: the default). Shared with the operator API.
+pub(crate) async fn add_related_as_human(
+    state: &AppState,
+    id: TaskId,
+    task: &str,
+    kind: &str,
+    until: &str,
+) -> UiResult<()> {
+    let target = pasted_task(task)?;
+    let kind: LinkKind = kind.trim().parse().map_err(|_| {
+        UiError::Invalid("A link is relates, follow-up, duplicate, blocked-by or blocks.".into())
+    })?;
+    let until: Vec<(TaskId, crate::domain::DependUntil)> = match until.trim() {
+        "" => Vec::new(),
+        raw => {
+            let until = raw.parse().map_err(|_| {
+                UiError::Invalid("Wait for merged, released, deployed or done.".into())
+            })?;
+            if kind.stored().0 != LinkKind::BlockedBy {
+                return Err(UiError::Invalid(
+                    "A stage to wait for goes only with blocked by or blocking.".into(),
+                ));
+            }
+            vec![(target, until)]
+        }
+    };
+    state
+        .tasks
+        .relate_with(Caller::Human, id, &[(target, kind)], &[], &until)
+        .await
+        .map_err(task_error)?;
+    Ok(())
+}
+
 /// A task id typed or pasted by the human: a bare id or a link to its page.
-fn pasted_task(raw: &str) -> UiResult<TaskId> {
+pub(crate) fn pasted_task(raw: &str) -> UiResult<TaskId> {
     let raw = raw.trim().trim_end_matches('/');
     let raw = raw.split(['?', '#']).next().unwrap_or_default();
     let raw = raw.rsplit('/').next().unwrap_or_default();
@@ -1135,25 +1157,8 @@ pub async fn recheck(
     Path(id): Path<String>,
 ) -> UiResult<Response> {
     let id = task_id(&id)?;
-    let repo = state
-        .store
-        .task_pr(id)
-        .await?
-        .filter(|pr| pr.number.is_some())
-        .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo));
-    let refusal = match (&state.engine_handle, repo) {
-        (None, _) => {
-            "The GitHub source is off: set AXL_GITHUB_TOKEN (or a GitHub App) and restart the server."
-        }
-        (Some(_), None) => "This task has no GitHub pull request to recheck.",
-        (Some(_), Some(repo)) => {
-            let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-            state
-                .bus
-                .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
-                .await?;
-            return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
-        }
+    let Err(refusal) = recheck_task(&state, id).await? else {
+        return Ok(see_other(&format!("/ui/tasks/{id}?rechecked=1")));
     };
     let page = render_task_page(
         &state,
@@ -1164,6 +1169,35 @@ pub async fn recheck(
     )
     .await?;
     Ok((StatusCode::CONFLICT, page).into_response())
+}
+
+/// Asks the delivery engine to observe task `id`'s repo at once; `Err` with the refusal in
+/// words when the GitHub source is off or the task has no GitHub PR. Shared with the
+/// operator API.
+pub(crate) async fn recheck_task(
+    state: &AppState,
+    id: TaskId,
+) -> UiResult<Result<(), &'static str>> {
+    let repo = state
+        .store
+        .task_pr(id)
+        .await?
+        .filter(|pr| pr.number.is_some())
+        .and_then(|pr| crate::delivery::links::RepoRef::parse(&pr.repo));
+    match (&state.engine_handle, repo) {
+        (None, _) => Ok(Err(
+            "The GitHub source is off: set AXL_GITHUB_TOKEN (or a GitHub App) and restart the server.",
+        )),
+        (Some(_), None) => Ok(Err("This task has no GitHub pull request to recheck.")),
+        (Some(_), Some(repo)) => {
+            let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+            state
+                .bus
+                .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+                .await?;
+            Ok(Ok(()))
+        }
+    }
 }
 
 /// **Merge PR**: re-checks readiness and merges on GitHub, or adds the PR to its base
@@ -2338,6 +2372,17 @@ pub async fn cancel_limit_continue(
     Form(form): Form<CancelLimitContinueForm>,
 ) -> UiResult<Response> {
     let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    cancel_limit_continue_of(&state, id, &form.wait_id).await?;
+    Ok(see_other(&format!("/ui/tasks/{id}")))
+}
+
+/// Cancels the task's owner session's reset continuation `wait_id`. Shared with the
+/// operator API.
+pub(crate) async fn cancel_limit_continue_of(
+    state: &AppState,
+    id: TaskId,
+    wait_id: &str,
+) -> UiResult<()> {
     let task = state
         .store
         .get_task(id)
@@ -2348,14 +2393,14 @@ pub async fn cancel_limit_continue(
         .ok_or(UiError::Conflict("This task has no owning session.".into()))?;
     if !state
         .store
-        .cancel_limit_continue(session, &form.wait_id, state.clock.now())
+        .cancel_limit_continue(session, wait_id, state.clock.now())
         .await?
     {
         return Err(UiError::Conflict(
             "That continuation has already ended.".into(),
         ));
     }
-    Ok(see_other(&format!("/ui/tasks/{id}")))
+    Ok(())
 }
 
 /// A task or handoff page the form came from (`/ui/tasks/<id>`, `/ui/handoffs/<id>`), to go

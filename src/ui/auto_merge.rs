@@ -710,51 +710,7 @@ pub async fn pause(
     Form(form): Form<PauseForm>,
 ) -> UiResult<Response> {
     let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
-    let task = state
-        .store
-        .get_task(id)
-        .await?
-        .ok_or(UiError::NotFound("No such task."))?;
-    let effective = settings::effective_or_defaults(&*state.store, Some(task.project_id)).await;
-    if effective.auto_merge() == "off" {
-        return Err(UiError::Invalid(
-            "Auto-merge is off for this project (delivery.auto_merge).".into(),
-        ));
-    }
-    let pr = state
-        .store
-        .task_prs(&[task.id])
-        .await?
-        .into_iter()
-        .find(|p| p.number == Some(form.pr) && (form.repo.is_empty() || p.repo == form.repo))
-        .ok_or(UiError::NotFound("No such PR on this task."))?;
-    let key = PrKey {
-        forge: "github".into(),
-        host: crate::delivery::engine::github::github_host(&state.config.github.api_url),
-        repo_path: pr.repo.clone(),
-        number: form.pr,
-    };
-    state
-        .delivery
-        .set_auto_merge_paused(
-            state.merger.as_deref(),
-            &task,
-            &pr,
-            &key,
-            form.paused == "true",
-        )
-        .await
-        .map_err(|e| UiError::Internal(e.to_string()))?;
-    // The engine reads the mark on its next pass; nudge it so the decision follows soon.
-    if state.engine_handle.is_some()
-        && let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo)
-    {
-        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
-        state
-            .bus
-            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
-            .await?;
-    }
+    set_paused(&state, id, form.pr, &form.repo, form.paused == "true").await?;
     Ok(Redirect::to(&format!("/ui/tasks/{id}#auto-merge")).into_response())
 }
 
@@ -775,6 +731,70 @@ pub async fn approve(
     Form(form): Form<ApprovalForm>,
 ) -> UiResult<Response> {
     let id: TaskId = id.parse().map_err(|_| UiError::NotFound("No such task."))?;
+    set_approval(&state, id, form.pr, &form.repo, form.approved == "true").await?;
+    Ok(Redirect::to(&format!("/ui/tasks/{id}#auto-merge")).into_response())
+}
+
+/// Pauses (`paused`) or resumes auto-merge on the task's PR `pr_number` (in `repo`, empty:
+/// any), and nudges the engine. Shared with the operator API.
+pub(crate) async fn set_paused(
+    state: &AppState,
+    id: TaskId,
+    pr_number: i64,
+    repo: &str,
+    paused: bool,
+) -> UiResult<()> {
+    let task = state
+        .store
+        .get_task(id)
+        .await?
+        .ok_or(UiError::NotFound("No such task."))?;
+    let effective = settings::effective_or_defaults(&*state.store, Some(task.project_id)).await;
+    if effective.auto_merge() == "off" {
+        return Err(UiError::Invalid(
+            "Auto-merge is off for this project (delivery.auto_merge).".into(),
+        ));
+    }
+    let pr = state
+        .store
+        .task_prs(&[task.id])
+        .await?
+        .into_iter()
+        .find(|p| p.number == Some(pr_number) && (repo.is_empty() || p.repo == repo))
+        .ok_or(UiError::NotFound("No such PR on this task."))?;
+    let key = PrKey {
+        forge: "github".into(),
+        host: crate::delivery::engine::github::github_host(&state.config.github.api_url),
+        repo_path: pr.repo.clone(),
+        number: pr_number,
+    };
+    state
+        .delivery
+        .set_auto_merge_paused(state.merger.as_deref(), &task, &pr, &key, paused)
+        .await
+        .map_err(|e| UiError::Internal(e.to_string()))?;
+    // The engine reads the mark on its next pass; nudge it so the decision follows soon.
+    if state.engine_handle.is_some()
+        && let Some(repo) = crate::delivery::links::RepoRef::parse(&pr.repo)
+    {
+        let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+        state
+            .bus
+            .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Records (`approved`) or withdraws the owner's one-time approval for the task's high-risk
+/// PR `pr_number`, and nudges the engine. Shared with the operator API.
+pub(crate) async fn set_approval(
+    state: &AppState,
+    id: TaskId,
+    pr_number: i64,
+    repo: &str,
+    approved: bool,
+) -> UiResult<()> {
     let task = state
         .store
         .get_task(id)
@@ -785,18 +805,18 @@ pub async fn approve(
         .task_prs(&[task.id])
         .await?
         .into_iter()
-        .find(|p| p.number == Some(form.pr) && (form.repo.is_empty() || p.repo == form.repo))
+        .find(|p| p.number == Some(pr_number) && (repo.is_empty() || p.repo == repo))
         .ok_or(UiError::NotFound("No such PR on this task."))?;
     let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
     let key = PrKey {
         forge: "github".into(),
         host: host.clone(),
         repo_path: pr.repo.clone(),
-        number: form.pr,
+        number: pr_number,
     };
     state
         .delivery
-        .set_merge_approval(&task, &key, form.approved == "true")
+        .set_merge_approval(&task, &key, approved)
         .await
         .map_err(|e| UiError::Invalid(e.to_string()))?;
     if state.engine_handle.is_some()
@@ -807,7 +827,7 @@ pub async fn approve(
             .nudge_engine(&host, &repo, crate::store::WorkOrigin::Manual)
             .await?;
     }
-    Ok(Redirect::to(&format!("/ui/tasks/{id}#auto-merge")).into_response())
+    Ok(())
 }
 
 #[cfg(test)]

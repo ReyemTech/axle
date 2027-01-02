@@ -55,6 +55,7 @@ fn task_err(e: TaskError) -> ApiError {
         TaskError::NotFound => not_found("task"),
         TaskError::PlanChanged => conflict("plan_changed"),
         TaskError::RequestChanged => conflict("request_changed"),
+        TaskError::SpecChangeStale => conflict("spec_change_changed"),
         e => crate::ui::actions::task_error(e).into(),
     }
 }
@@ -205,6 +206,38 @@ pub(super) async fn task(
     let plan = crate::ui::needs::latest_plan(&state, id)
         .await
         .map_err(ApiError::internal)?;
+    let projects = state
+        .store
+        .task_projects(id)
+        .await
+        .map_err(ApiError::internal)?;
+    let related = state.tasks.related(id).await.map_err(task_err)?;
+    let (limit_continue, handoff) = match task.owner_session_id {
+        Some(session) => (
+            state
+                .store
+                .limit_waits_for_session(session)
+                .await
+                .map_err(ApiError::internal)?
+                .into_iter()
+                .find(|w| {
+                    w.continue_at.is_some() && w.cancelled_at.is_none() && w.sent_at.is_none()
+                })
+                .and_then(|w| {
+                    Some(LimitContinueView {
+                        continue_at: ts(w.continue_at?),
+                        wait_id: w.id,
+                    })
+                }),
+            state
+                .store
+                .live_handoff(session)
+                .await
+                .map_err(ApiError::internal)?
+                .map(|h| h.id.to_string()),
+        ),
+        None => (None, None),
+    };
     Ok(Json(TaskDetail {
         task: TaskView::from(&task),
         plan: plan.as_ref().map(MessageView::from),
@@ -213,6 +246,178 @@ pub(super) async fn task(
             .map(|e| EventView::new(e, devices.get(&e.id).cloned()))
             .collect(),
         thread: thread.iter().map(MessageView::from).collect(),
+        projects: projects.iter().map(ToString::to_string).collect(),
+        related: related
+            .iter()
+            .map(|r| RelatedView {
+                task_id: r.other.id.to_string(),
+                kind: r.link.kind.as_str().into(),
+                outgoing: r.outgoing,
+                label: r.label().into(),
+                title: r.other.title.clone(),
+                status: r.other.status.as_str().into(),
+            })
+            .collect(),
+        prs: task_prs(&state, id).await?,
+        limit_continue,
+        handoff,
+    }))
+}
+
+/// The task's PRs with each one's auto-merge pause (one batched read of the marks).
+async fn task_prs(state: &AppState, id: TaskId) -> Result<Vec<TaskPrView>, ApiError> {
+    use crate::store::PrKey;
+    let prs = state
+        .store
+        .task_prs(&[id])
+        .await
+        .map_err(ApiError::internal)?;
+    let host = crate::delivery::engine::github::github_host(&state.config.github.api_url);
+    let key = |repo: &str, number: i64| PrKey {
+        forge: "github".into(),
+        host: host.clone(),
+        repo_path: repo.to_string(),
+        number,
+    };
+    let keys: Vec<PrKey> = prs
+        .iter()
+        .filter_map(|p| Some(key(&p.repo, p.number?)))
+        .collect();
+    let marks = state
+        .store
+        .engine_marks_of(&keys)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(prs
+        .iter()
+        .map(|p| {
+            let own: Vec<_> = marks
+                .iter()
+                .filter(|m| {
+                    Some(m.key.number) == p.number && m.key.repo_path.eq_ignore_ascii_case(&p.repo)
+                })
+                .cloned()
+                .collect();
+            TaskPrView {
+                repo: p.repo.clone(),
+                number: p.number,
+                url: p.url.clone(),
+                state: word(&p.state),
+                auto_merge_paused: crate::delivery::engine::decide::auto_merge::pause_marked(&own),
+            }
+        })
+        .collect())
+}
+
+/// A task that exists, or a 404.
+async fn existing(state: &AppState, id: TaskId) -> Result<crate::domain::Task, ApiError> {
+    state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))
+}
+
+pub(super) async fn children(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Tasks> {
+    let id: TaskId = parse(&id, "task")?;
+    existing(&state, id).await?;
+    let tasks = state
+        .store
+        .list_tasks(&TaskFilter {
+            parent: Some(id),
+            ..TaskFilter::default()
+        })
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(Tasks {
+        tasks: tasks.iter().map(TaskView::from).collect(),
+        next: None,
+    }))
+}
+
+pub(super) async fn events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<EventsQuery>,
+) -> ApiResult<Events> {
+    let id: TaskId = parse(&id, "task")?;
+    existing(&state, id).await?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let before = match q.before.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) => Some(
+            b.parse::<uuid::Uuid>()
+                .map_err(|_| invalid(format!("unknown event {b:?}")))?,
+        ),
+        None => None,
+    };
+    let mut events = state
+        .store
+        .task_events_page(id, None, before, limit + 1)
+        .await
+        .map_err(ApiError::internal)?;
+    let more = events.len() > limit as usize;
+    events.truncate(limit as usize);
+    let devices: std::collections::HashMap<_, _> = state
+        .store
+        .human_event_devices(id)
+        .await
+        .map_err(ApiError::internal)?
+        .into_iter()
+        .collect();
+    Ok(Json(Events {
+        next: more
+            .then(|| events.last().map(|e| e.id.to_string()))
+            .flatten(),
+        events: events
+            .iter()
+            .map(|e| EventView::new(e, devices.get(&e.id).cloned()))
+            .collect(),
+    }))
+}
+
+pub(super) async fn checks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Checks> {
+    let id: TaskId = parse(&id, "task")?;
+    let task = existing(&state, id).await?;
+    let panel = crate::ui::checks::panel(&state, &task, state.clock.now())
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(match panel {
+        None => Checks {
+            state: "absent".into(),
+            head: None,
+            check: None,
+        },
+        Some(p) => Checks {
+            state: p.state.into(),
+            head: p.head,
+            check: p.check.map(|c| CheckRun {
+                head: c.head,
+                base_ref: c.base_ref,
+                at: c.at.iso,
+                passed: c.passed,
+                dirty: c.dirty,
+                rules: c
+                    .rules
+                    .into_iter()
+                    .map(|r| CheckRule {
+                        outcome: r
+                            .kind
+                            .strip_prefix("check-")
+                            .filter(|k| *k != "other")
+                            .map_or(r.word.clone(), str::to_string),
+                        id: r.id,
+                        reason: r.reason,
+                    })
+                    .collect(),
+            }),
+        },
     }))
 }
 
@@ -1143,6 +1348,7 @@ fn delivery_err(e: crate::service::delivery::DeliveryError) -> ApiError {
     match e {
         DeliveryError::Task(e) => task_err(e),
         DeliveryError::Store(e) => ApiError::internal(e),
+        e @ DeliveryError::BadPrUrl(_) => invalid(e.to_string()),
         e => conflict(&e.to_string()),
     }
 }
@@ -1198,6 +1404,301 @@ pub(super) async fn reopen(
     }
     let task = state.tasks.force_release(id).await.map_err(task_err)?;
     Ok(Json(TaskView::from(&task)))
+}
+
+// ---------------------------------------------------------------- the task page's panels
+
+pub(super) async fn link_pr(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<LinkPr>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let url = body(b)?.url;
+    let task = state
+        .delivery
+        .link_pr(Caller::Human, id, &url)
+        .await
+        .map_err(delivery_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+pub(super) async fn unlink_pr(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let task = state
+        .delivery
+        .unlink_pr(id, None, crate::domain::Actor::Human, None)
+        .await
+        .map_err(delivery_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+pub(super) async fn advance(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let task = state.delivery.advance(id).await.map_err(delivery_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+pub(super) async fn recheck(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&id, "task")?;
+    existing(&state, id).await?;
+    crate::ui::actions::recheck_task(&state, id)
+        .await?
+        .map_err(conflict)?;
+    Ok(Json(Done { ok: true }))
+}
+
+pub(super) async fn estimate(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<Estimate>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    crate::ui::actions::revise_estimate_as_human(
+        &state,
+        id,
+        &b.size,
+        &b.rationale,
+        &b.requirements,
+    )
+    .await?;
+    task_view(&state, id).await
+}
+
+pub(super) async fn add_project(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<AddProject>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let p = project(&state, &body(b)?.project).await?;
+    let task = state
+        .tasks
+        .add_projects(Caller::Human, id, &[p.id])
+        .await
+        .map_err(task_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+pub(super) async fn add_related(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<AddRelated>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    crate::ui::actions::add_related_as_human(
+        &state,
+        id,
+        &b.task,
+        &b.kind,
+        b.until.as_deref().unwrap_or_default(),
+    )
+    .await?;
+    task_view(&state, id).await
+}
+
+pub(super) async fn remove_related(
+    State(state): State<AppState>,
+    Path((id, other)): Path<(String, String)>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let other: TaskId = parse(&other, "task")?;
+    let task = state
+        .tasks
+        .relate(Caller::Human, id, &[], &[other])
+        .await
+        .map_err(task_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+pub(super) async fn set_parent(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<SetParent>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let parent = crate::ui::actions::pasted_task(&body(b)?.parent)?;
+    let task = state
+        .tasks
+        .move_under(Caller::Human, id, parent)
+        .await
+        .map_err(task_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+async fn decide_spec_change(
+    state: AppState,
+    id: String,
+    b: Result<Json<SpecChangeDecision>, JsonRejection>,
+    approve: bool,
+) -> ApiResult<TaskView> {
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    let proposal: uuid::Uuid = b
+        .proposal
+        .trim()
+        .parse()
+        .map_err(|_| conflict("spec_change_changed"))?;
+    let task = state
+        .tasks
+        .decide_spec_change(id, proposal, approve, b.note.as_deref())
+        .await
+        .map_err(task_err)?;
+    Ok(Json(TaskView::from(&task)))
+}
+
+pub(super) async fn approve_spec_change(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<SpecChangeDecision>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    decide_spec_change(state, id, b, true).await
+}
+
+pub(super) async fn reject_spec_change(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<SpecChangeDecision>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    decide_spec_change(state, id, b, false).await
+}
+
+pub(super) async fn stop_plan_auto(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<PlanStop>, JsonRejection>,
+) -> ApiResult<PlanStopped> {
+    use crate::service::tasks::PlanAutoStop;
+    let id: TaskId = parse(&id, "task")?;
+    let plan: MessageId = body(b)?
+        .plan
+        .trim()
+        .parse()
+        .map_err(|_| conflict("plan_changed"))?;
+    let outcome = match state
+        .tasks
+        .stop_plan_auto(id, plan)
+        .await
+        .map_err(task_err)?
+    {
+        PlanAutoStop::Stopped => "stopped",
+        PlanAutoStop::AlreadyApproved => "already_approved",
+        PlanAutoStop::NothingPending => "nothing_pending",
+    };
+    Ok(Json(PlanStopped {
+        outcome: outcome.into(),
+    }))
+}
+
+pub(super) async fn cancel_limit_continue(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<LimitContinueCancel>, JsonRejection>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&id, "task")?;
+    let wait = body(b)?.wait_id;
+    crate::ui::actions::cancel_limit_continue_of(&state, id, &wait).await?;
+    Ok(Json(Done { ok: true }))
+}
+
+pub(super) async fn auto_merge_pause(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<AutoMergePause>, JsonRejection>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    crate::ui::auto_merge::set_paused(
+        &state,
+        id,
+        b.pr,
+        b.repo.as_deref().unwrap_or_default(),
+        b.paused,
+    )
+    .await?;
+    Ok(Json(Done { ok: true }))
+}
+
+pub(super) async fn auto_merge_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<AutoMergeApproval>, JsonRejection>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    crate::ui::auto_merge::set_approval(
+        &state,
+        id,
+        b.pr,
+        b.repo.as_deref().unwrap_or_default(),
+        b.approved,
+    )
+    .await?;
+    Ok(Json(Done { ok: true }))
+}
+
+/// The session holding the task, or a 409.
+fn owner_session(task: &crate::domain::Task) -> Result<SessionId, ApiError> {
+    task.owner_session_id
+        .ok_or_else(|| conflict("This task has no owning session."))
+}
+
+pub(super) async fn hand_off(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<HandOff>, JsonRejection>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&id, "task")?;
+    let read = body(b)?.session;
+    let session = owner_session(&existing(&state, id).await?)?;
+    if read.is_some_and(|r| r.trim() != session.to_string()) {
+        return Err(conflict("owner_changed"));
+    }
+    state
+        .handoff
+        .request(
+            session,
+            crate::domain::HandoffTrigger::Human,
+            crate::domain::HandoffBy::Human,
+            None,
+        )
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| conflict(&e.message()))?;
+    Ok(Json(Done { ok: true }))
+}
+
+pub(super) async fn cancel_handoff(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    let id: TaskId = parse(&id, "task")?;
+    let session = owner_session(&existing(&state, id).await?)?;
+    let ended = || conflict("That handoff has already ended.");
+    let live = state
+        .store
+        .live_handoff(session)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ended)?;
+    state
+        .handoff
+        .cancel(live.id, "Cancelled by the owner")
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(ended)?;
+    Ok(Json(Done { ok: true }))
 }
 
 // ---------------------------------------------------------------- messages and needs

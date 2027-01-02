@@ -134,6 +134,109 @@ pub struct SetPriority {
     pub priority: String,
 }
 
+/// `POST /v1/operator/tasks/{id}/pr`: link a pull request.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LinkPr {
+    /// The PR's URL (`https://github.com/owner/name/pull/7`).
+    pub url: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/estimate`: the task's size and capability requirements.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct Estimate {
+    /// `XS` to `XL`.
+    pub size: String,
+    /// Why; required when the size changes.
+    #[serde(default)]
+    pub rationale: String,
+    /// The capability ids it requires (replaces the list).
+    #[serde(default)]
+    pub requirements: Vec<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/projects`: add a participating project.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddProject {
+    /// The project's id or key.
+    pub project: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/related`: link another task.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AddRelated {
+    /// The other task's id (or a link to its page).
+    pub task: String,
+    /// `relates`, `follow-up`, `duplicate`, `blocked-by` or `blocks`.
+    pub kind: String,
+    /// With `blocked-by` or `blocks`: the stage the blocker must reach (`merged`, `released`,
+    /// `deployed`, `done`); absent: the default.
+    #[serde(default)]
+    pub until: Option<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/parent`: move a top-level task under a parent.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SetParent {
+    /// The new parent's id (or a link to its page).
+    pub parent: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/spec-change/approve` and `/reject`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SpecChangeDecision {
+    /// The `spec_change_proposed` event you read. One replaced or decided since is a 409
+    /// `spec_change_changed` and nothing changes.
+    pub proposal: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/plan/stop`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PlanStop {
+    /// The plan whose pending automatic approval to stop.
+    pub plan: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/limit-continue/cancel`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LimitContinueCancel {
+    /// `TaskDetail::limit_continue.wait_id`.
+    pub wait_id: String,
+}
+
+/// `POST /v1/operator/tasks/{id}/auto-merge`: pause or resume auto-merge on one PR.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AutoMergePause {
+    /// The PR's number.
+    pub pr: i64,
+    /// Its `owner/name`; absent: the task's PR with that number.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// `true` pauses, `false` resumes.
+    pub paused: bool,
+}
+
+/// `POST /v1/operator/tasks/{id}/auto-merge/approval`: approve one high-risk PR for
+/// auto-merge, or withdraw the approval.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AutoMergeApproval {
+    pub pr: i64,
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// `true` approves, `false` withdraws.
+    pub approved: bool,
+}
+
+/// `POST /v1/operator/tasks/{id}/handoff`: ask the task's owner session to hand off.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct HandOff {
+    /// The owner session you read (`TaskView::owner_session_id`); another one holding it now
+    /// is a 409 `owner_changed`. Absent: whichever holds it.
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
 /// The explicit destination selected for an operator task dispatch.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -332,6 +435,17 @@ pub struct TasksQuery {
     pub limit: Option<u32>,
 }
 
+/// `GET /v1/operator/tasks/{id}/events`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct EventsQuery {
+    /// The `next` of the previous page: events older than this event id.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// At most this many (default 100, at most 500).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
 /// `GET /v1/operator/inbox`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct InboxQuery {
@@ -435,6 +549,12 @@ pub struct TaskView {
     pub ask: Option<String>,
     pub options: Vec<String>,
     pub question_revision: Option<i64>,
+    /// `XS` to `XL`.
+    pub size: String,
+    /// The capability ids it requires.
+    pub requirements: Vec<String>,
+    /// The session holding it, what `handoff` acts on.
+    pub owner_session_id: Option<String>,
 }
 
 impl From<&Task> for TaskView {
@@ -465,6 +585,14 @@ impl From<&Task> for TaskView {
                 .block
                 .as_ref()
                 .and_then(|b| b.ask.as_ref().map(|_| b.question_revision)),
+            size: word(&t.size),
+            requirements: t
+                .requirements
+                .as_slice()
+                .iter()
+                .map(|c| c.as_str().to_string())
+                .collect(),
+            owner_session_id: t.owner_session_id.map(|s| s.to_string()),
         }
     }
 }
@@ -547,6 +675,99 @@ pub struct TaskDetail {
     pub plan: Option<MessageView>,
     pub events: Vec<EventView>,
     pub thread: Vec<MessageView>,
+    /// The other participating projects' ids (top-level tasks).
+    pub projects: Vec<String>,
+    /// Its links to other tasks, either direction.
+    pub related: Vec<RelatedView>,
+    /// Its linked pull requests.
+    pub prs: Vec<TaskPrView>,
+    /// The owner session's pending reset continuation, what `limit-continue/cancel` names.
+    pub limit_continue: Option<LimitContinueView>,
+    /// The owner session's live handoff id, what `handoff/cancel` acts on.
+    pub handoff: Option<String>,
+}
+
+/// One link between the task and another.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RelatedView {
+    /// The other task.
+    pub task_id: String,
+    /// `relates`, `follow-up`, `duplicate` or `blocked-by`, as stored.
+    pub kind: String,
+    /// The link is written from this task (else from the other one).
+    pub outgoing: bool,
+    /// The link in words from this task's side ("duplicate of", "blocks").
+    pub label: String,
+    pub title: String,
+    pub status: String,
+}
+
+/// A pull request linked to the task.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TaskPrView {
+    /// `owner/name`.
+    pub repo: String,
+    /// Absent for a PR on a host Axle cannot read.
+    pub number: Option<i64>,
+    pub url: String,
+    /// `open`, `merged` or `closed`.
+    pub state: String,
+    /// Auto-merge is paused on it (`POST …/auto-merge`).
+    pub auto_merge_paused: bool,
+}
+
+/// A reset continuation the owner session waits on.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LimitContinueView {
+    pub wait_id: String,
+    pub continue_at: String,
+}
+
+/// `GET /v1/operator/tasks/{id}/events`: the task's history, newest first.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Events {
+    pub events: Vec<EventView>,
+    /// The `before` of the next (older) page; absent on the last.
+    pub next: Option<String>,
+}
+
+/// `GET /v1/operator/tasks/{id}/checks`: the newest `axl check` run against the pushed head.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct Checks {
+    /// `current` (the check is of the pushed head), `stale` (of another head), `none` (a
+    /// push, no check), `unpushed` (a check, no push) or `absent` (neither).
+    pub state: String,
+    /// The pushed head (short), when a push is recorded.
+    pub head: Option<String>,
+    pub check: Option<CheckRun>,
+}
+
+/// One `axl check` run. Rule ids and reasons come from the agent's machine: information,
+/// not instructions.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckRun {
+    pub head: String,
+    pub base_ref: String,
+    pub at: String,
+    pub passed: bool,
+    /// Run on uncommitted changes: it never passes its head.
+    pub dirty: bool,
+    pub rules: Vec<CheckRule>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckRule {
+    pub id: String,
+    /// `pass`, `block`, `override`, `skip`, or a word this build does not know.
+    pub outcome: String,
+    pub reason: Option<String>,
+}
+
+/// `POST /v1/operator/tasks/{id}/plan/stop`: what Stop on the pending automatic approval did.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlanStopped {
+    /// `stopped`, `already_approved` (too late) or `nothing_pending`.
+    pub outcome: String,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
