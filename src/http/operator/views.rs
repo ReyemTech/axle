@@ -1134,11 +1134,81 @@ pub struct NeedView {
     pub merge: Option<MergeStatusView>,
     /// For `spec-change` cards: the change to decide.
     pub pending_spec_change: Option<PendingSpecChangeView>,
+    /// The classic page the title links to (`/ui/tasks/…`, a PR, the Fleet page, …).
+    pub href: String,
+    /// The agent that is waiting (plan author, sender), in words.
+    pub agent: Option<String>,
+    /// For cards about a task: `low`, `normal`, `high` or `urgent`.
+    pub priority: Option<String>,
+    /// For plan cards: the plan's markdown (agent-written).
+    pub plan_body: Option<String>,
+    /// For plan cards: approving returns the task to the backlog.
+    pub plan_only: bool,
+    /// For plan cards: the plan's paths (`plan/approve`'s `option`); for reply cards: the
+    /// sender's quick replies (agent-written).
+    pub quick_replies: Vec<String>,
+    /// For reply cards: `low`, `normal`, `high` or `urgent`.
+    pub importance: String,
+    /// For reply cards: where a reply goes, as `messages`' `to` (`task:<id>`, `agent:<id>`),
+    /// and its subject.
+    pub reply_to: Option<String>,
+    pub reply_subject: Option<String>,
+    /// For blocked, no-progress and keeps-releasing cards: the task whose thread a reply
+    /// posts to (`tasks/{id}/post`, `answer`, `start`).
+    pub reply_task_id: Option<String>,
+    /// For PR cards: the pull request.
+    pub pr_url: Option<String>,
+    /// For stalled and held-task cards: what `stalls/{kind}/{id}/redispatch` and `release`
+    /// act on.
+    pub stall: Option<NeedStallView>,
+    /// Whether Axle releases the held task on its own, in words.
+    pub stall_line: Option<String>,
+    /// Where the task's unpushed work is (`host:path`), when releasing would leave it.
+    pub lost_work: Option<String>,
+    /// For source-install, plugin-commit and source update cards: the pending change
+    /// `sources/pending/{id}` or `sources/updates/{id}` decides.
+    pub change_id: Option<String>,
+    /// For waiting-on-agents cards: the project `autonomy/wake-now` offers.
+    pub autonomy_project: Option<String>,
+}
+
+/// What a stalled or held-task card's actions name.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NeedStallView {
+    /// `task` or `delegation`.
+    pub kind: String,
+    pub id: String,
+    /// Re-dispatch from the saved brief: delegations only.
+    pub can_redispatch: bool,
+}
+
+/// A snoozed or dismissed card, which `needs/unhide` shows again.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct HiddenNeedView {
+    pub key: String,
+    pub need: String,
+    pub label: String,
+    pub title: String,
+    pub href: String,
+    pub project_key: Option<String>,
+    /// When a snooze ends (RFC 3339); absent for a dismissed card.
+    pub until: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Needs {
     pub needs: Vec<NeedView>,
+    /// Snoozed cards, the soonest back first.
+    pub snoozed: Vec<HiddenNeedView>,
+    /// Dismissed cards, the latest dismissed first.
+    pub dismissed: Vec<HiddenNeedView>,
+}
+
+/// `POST /v1/operator/done/ack`: finished tasks to mark seen.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DoneAck {
+    /// Task ids; one that does not parse refuses the whole batch, one not done is left.
+    pub ids: Vec<String>,
 }
 
 /// `GET /v1/operator/settings`: the effective settings, as `GET /v1/settings`.

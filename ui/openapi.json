@@ -1443,6 +1443,22 @@
         ],
         "type": "object"
       },
+      "DoneAck": {
+        "description": "`POST /v1/operator/done/ack`: finished tasks to mark seen.",
+        "properties": {
+          "ids": {
+            "description": "Task ids; one that does not parse refuses the whole batch, one not done is left.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "type": "object"
+      },
       "Empty": {
         "description": "A request without a body.",
         "type": "object"
@@ -1609,6 +1625,43 @@
         },
         "required": [
           "hidden"
+        ],
+        "type": "object"
+      },
+      "HiddenNeedView": {
+        "description": "A snoozed or dismissed card, which `needs/unhide` shows again.",
+        "properties": {
+          "href": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "need": {
+            "type": "string"
+          },
+          "project_key": {
+            "nullable": true,
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "until": {
+            "description": "When a snooze ends (RFC 3339); absent for a dismissed card.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "need",
+          "label",
+          "title",
+          "href"
         ],
         "type": "object"
       },
@@ -2034,11 +2087,48 @@
         ],
         "type": "object"
       },
+      "NeedStallView": {
+        "description": "What a stalled or held-task card's actions name.",
+        "properties": {
+          "can_redispatch": {
+            "description": "Re-dispatch from the saved brief: delegations only.",
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "`task` or `delegation`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "can_redispatch"
+        ],
+        "type": "object"
+      },
       "NeedView": {
         "description": "A Needs you card: something waiting on you.",
         "properties": {
+          "agent": {
+            "description": "The agent that is waiting (plan author, sender), in words.",
+            "nullable": true,
+            "type": "string"
+          },
           "ask": {
             "description": "Human question, when this is a structured blocked task.",
+            "nullable": true,
+            "type": "string"
+          },
+          "autonomy_project": {
+            "description": "For waiting-on-agents cards: the project `autonomy/wake-now` offers.",
+            "nullable": true,
+            "type": "string"
+          },
+          "change_id": {
+            "description": "For source-install, plugin-commit and source update cards: the pending change\n`sources/pending/{id}` or `sources/updates/{id}` decides.",
             "nullable": true,
             "type": "string"
           },
@@ -2050,11 +2140,24 @@
             "description": "The situation it shows; `needs/hide` applies only while it is unchanged.",
             "type": "string"
           },
+          "href": {
+            "description": "The classic page the title links to (`/ui/tasks/…`, a PR, the Fleet page, …).",
+            "type": "string"
+          },
+          "importance": {
+            "description": "For reply cards: `low`, `normal`, `high` or `urgent`.",
+            "type": "string"
+          },
           "key": {
             "description": "What `needs/hide` and `needs/unhide` name.",
             "type": "string"
           },
           "label": {
+            "type": "string"
+          },
+          "lost_work": {
+            "description": "Where the task's unpushed work is (`host:path`), when releasing would leave it.",
+            "nullable": true,
             "type": "string"
           },
           "merge": {
@@ -2101,12 +2204,31 @@
             ],
             "description": "For `spec-change` cards: the change to decide."
           },
+          "plan_body": {
+            "description": "For plan cards: the plan's markdown (agent-written).",
+            "nullable": true,
+            "type": "string"
+          },
           "plan_id": {
             "description": "For plan cards: the plan to name in `plan/approve`.",
             "nullable": true,
             "type": "string"
           },
+          "plan_only": {
+            "description": "For plan cards: approving returns the task to the backlog.",
+            "type": "boolean"
+          },
+          "pr_url": {
+            "description": "For PR cards: the pull request.",
+            "nullable": true,
+            "type": "string"
+          },
           "preview": {
+            "nullable": true,
+            "type": "string"
+          },
+          "priority": {
+            "description": "For cards about a task: `low`, `normal`, `high` or `urgent`.",
             "nullable": true,
             "type": "string"
           },
@@ -2119,6 +2241,27 @@
             "format": "int64",
             "nullable": true,
             "type": "integer"
+          },
+          "quick_replies": {
+            "description": "For plan cards: the plan's paths (`plan/approve`'s `option`); for reply cards: the\nsender's quick replies (agent-written).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reply_subject": {
+            "nullable": true,
+            "type": "string"
+          },
+          "reply_task_id": {
+            "description": "For blocked, no-progress and keeps-releasing cards: the task whose thread a reply\nposts to (`tasks/{id}/post`, `answer`, `start`).",
+            "nullable": true,
+            "type": "string"
+          },
+          "reply_to": {
+            "description": "For reply cards: where a reply goes, as `messages`' `to` (`task:<id>`, `agent:<id>`),\nand its subject.",
+            "nullable": true,
+            "type": "string"
           },
           "request_version": {
             "description": "For work requests: the version to name in a decision.",
@@ -2134,6 +2277,25 @@
           },
           "stale_at": {
             "description": "Visual stale deadline; no age-driven task change occurs.",
+            "nullable": true,
+            "type": "string"
+          },
+          "stall": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NeedStallView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "For stalled and held-task cards: what `stalls/{kind}/{id}/redispatch` and `release`\nact on."
+          },
+          "stall_line": {
+            "description": "Whether Axle releases the held task on its own, in words.",
             "nullable": true,
             "type": "string"
           },
@@ -2154,21 +2316,41 @@
           "title",
           "since",
           "options",
-          "stale"
+          "stale",
+          "href",
+          "plan_only",
+          "quick_replies",
+          "importance"
         ],
         "type": "object"
       },
       "Needs": {
         "properties": {
+          "dismissed": {
+            "description": "Dismissed cards, the latest dismissed first.",
+            "items": {
+              "$ref": "#/components/schemas/HiddenNeedView"
+            },
+            "type": "array"
+          },
           "needs": {
             "items": {
               "$ref": "#/components/schemas/NeedView"
             },
             "type": "array"
+          },
+          "snoozed": {
+            "description": "Snoozed cards, the soonest back first.",
+            "items": {
+              "$ref": "#/components/schemas/HiddenNeedView"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "needs"
+          "needs",
+          "snoozed",
+          "dismissed"
         ],
         "type": "object"
       },
@@ -3917,6 +4099,47 @@
         "x-axl-min-role": "owner"
       }
     },
+    "/v1/operator/done/ack": {
+      "post": {
+        "operationId": "post_operator_done_ack",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DoneAck"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Mark several finished tasks seen",
+        "x-axl-min-role": "device"
+      }
+    },
     "/v1/operator/events": {
       "get": {
         "operationId": "get_operator_events",
@@ -4784,6 +5007,322 @@
           }
         ],
         "summary": "Set a setting",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/sources/pending/{id}/approve": {
+      "post": {
+        "operationId": "post_operator_sources_pending__id__approve",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Approve a plugin install (or close a plugin commit card)",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/sources/pending/{id}/reject": {
+      "post": {
+        "operationId": "post_operator_sources_pending__id__reject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Reject a plugin install (or close a plugin commit card)",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/sources/updates/{id}/approve": {
+      "post": {
+        "operationId": "post_operator_sources_updates__id__approve",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Approve a source update, or keep an automatic one",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/sources/updates/{id}/reject": {
+      "post": {
+        "operationId": "post_operator_sources_updates__id__reject",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Reject a source update, or revert an automatic one",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/stalls/{kind}/{id}/redispatch": {
+      "post": {
+        "operationId": "post_operator_stalls__kind___id__redispatch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Re-dispatch a stalled delegation from its saved brief",
+        "x-axl-min-role": "device"
+      }
+    },
+    "/v1/operator/stalls/{kind}/{id}/release": {
+      "post": {
+        "operationId": "post_operator_stalls__kind___id__release",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Empty"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "No live operator token"
+          },
+          "403": {
+            "description": "`insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind`"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Release stalled work: force release a task, mark a delegation lost",
         "x-axl-min-role": "device"
       }
     },

@@ -40,6 +40,9 @@ for (const path of PAGES) {
       await expect(
         page.getByRole("heading", { name: /Nothing in the backlog|Parked/ })
       ).toBeVisible();
+    } else if (path === "/ui/needs") {
+      // A fresh server has no cards: its empty state.
+      await expect(page.getByText("Nothing needs you right now.")).toBeVisible();
     } else {
       await page.getByRole("combobox").first().click();
       await page.getByRole("option", { name: "Last 30 days" }).click();

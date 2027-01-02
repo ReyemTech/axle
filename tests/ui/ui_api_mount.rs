@@ -389,7 +389,7 @@ async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
         }
     };
     // A bookmarked or classic return link's project, by id or key, on every React page.
-    for page in ["/ui/backlog", "/ui/usage", "/ui/chat"] {
+    for page in ["/ui/backlog", "/ui/needs", "/ui/usage", "/ui/chat"] {
         let (status, scope) = scope_of(format!("{page}?project={asked}")).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(scope, [asked.to_string()], "{page}");
@@ -403,4 +403,27 @@ async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
         let (status, _) = scope_of(format!("{page}?project=github.com/no/such")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{page} unknown");
     }
+}
+
+#[tokio::test]
+async fn ui_api_mount_needs_serves_react_unless_classic() {
+    let react = react_app().await;
+    let cookie = react.login().await;
+    let shell = react.get("/ui/needs", Some(&cookie)).await;
+    assert_eq!(shell.status, StatusCode::OK);
+    assert!(
+        shell.body.contains(r#"<div id="root">"#),
+        "React by default"
+    );
+    assert!(shell.body.contains("<title>Needs you"), "{}", shell.body);
+    let classic = react.get("/ui/needs?classic=1", Some(&cookie)).await;
+    assert_eq!(classic.status, StatusCode::OK);
+    assert!(!classic.body.contains(r#"<div id="root">"#));
+    assert!(classic.text().contains("Nothing needs you right now"));
+
+    let off = app_with(|c| c.ui_react = false).await;
+    let cookie = off.login().await;
+    let page = off.get("/ui/needs", Some(&cookie)).await;
+    assert!(!page.body.contains(r#"<div id="root">"#));
+    assert!(page.text().contains("Nothing needs you right now"));
 }

@@ -175,6 +175,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/done/ack": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark several finished tasks seen */
+        post: operations["post_operator_done_ack"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/events": {
         parameters: {
             query?: never;
@@ -509,6 +526,108 @@ export interface paths {
         put?: never;
         /** Set a setting */
         post: operations["post_operator_settings_set"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/sources/pending/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve a plugin install (or close a plugin commit card) */
+        post: operations["post_operator_sources_pending__id__approve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/sources/pending/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject a plugin install (or close a plugin commit card) */
+        post: operations["post_operator_sources_pending__id__reject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/sources/updates/{id}/approve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Approve a source update, or keep an automatic one */
+        post: operations["post_operator_sources_updates__id__approve"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/sources/updates/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject a source update, or revert an automatic one */
+        post: operations["post_operator_sources_updates__id__reject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/stalls/{kind}/{id}/redispatch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Re-dispatch a stalled delegation from its saved brief */
+        post: operations["post_operator_stalls__kind___id__redispatch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/operator/stalls/{kind}/{id}/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Release stalled work: force release a task, mark a delegation lost */
+        post: operations["post_operator_stalls__kind___id__release"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1866,6 +1985,11 @@ export interface components {
         Done: {
             ok: boolean;
         };
+        /** @description `POST /v1/operator/done/ack`: finished tasks to mark seen. */
+        DoneAck: {
+            /** @description Task ids; one that does not parse refuses the whole batch, one not done is left. */
+            ids: string[];
+        };
         /** @description A request without a body. */
         Empty: Record<string, never>;
         /** @description `POST /v1/operator/tasks/{id}/estimate`: the task's size and capability requirements. */
@@ -1951,6 +2075,17 @@ export interface components {
         /** @description `POST /v1/operator/projects/{id}/hidden`. */
         Hidden: {
             hidden: boolean;
+        };
+        /** @description A snoozed or dismissed card, which `needs/unhide` shows again. */
+        HiddenNeedView: {
+            href: string;
+            key: string;
+            label: string;
+            need: string;
+            project_key?: string | null;
+            title: string;
+            /** @description When a snooze ends (RFC 3339); absent for a dismissed card. */
+            until?: string | null;
         };
         /** @description `POST /v1/operator/tasks/{id}/answer`. */
         HumanQuestionAnswer: {
@@ -2117,17 +2252,40 @@ export interface components {
             /** @description `human`, `project:<id>`, `agent:<id>`, `session:<id>` or `task:<id>`. */
             to: string;
         };
+        /** @description What a stalled or held-task card's actions name. */
+        NeedStallView: {
+            /** @description Re-dispatch from the saved brief: delegations only. */
+            can_redispatch: boolean;
+            id: string;
+            /** @description `task` or `delegation`. */
+            kind: string;
+        };
         /** @description A Needs you card: something waiting on you. */
         NeedView: {
+            /** @description The agent that is waiting (plan author, sender), in words. */
+            agent?: string | null;
             /** @description Human question, when this is a structured blocked task. */
             ask?: string | null;
+            /** @description For waiting-on-agents cards: the project `autonomy/wake-now` offers. */
+            autonomy_project?: string | null;
+            /**
+             * @description For source-install, plugin-commit and source update cards: the pending change
+             *     `sources/pending/{id}` or `sources/updates/{id}` decides.
+             */
+            change_id?: string | null;
             /** @description A decision of yours, rather than an agent-side problem. */
             decision: boolean;
             /** @description The situation it shows; `needs/hide` applies only while it is unchanged. */
             fingerprint: string;
+            /** @description The classic page the title links to (`/ui/tasks/…`, a PR, the Fleet page, …). */
+            href: string;
+            /** @description For reply cards: `low`, `normal`, `high` or `urgent`. */
+            importance: string;
             /** @description What `needs/hide` and `needs/unhide` name. */
             key: string;
             label: string;
+            /** @description Where the task's unpushed work is (`host:path`), when releasing would leave it. */
+            lost_work?: string | null;
             /**
              * @description For `ready-to-merge` cards: the stack and what Merge takes. POST
              *     `tasks/{merge.task_id}/merge` with `merge.fingerprint`.
@@ -2141,15 +2299,39 @@ export interface components {
             options: string[];
             /** @description For `spec-change` cards: the change to decide. */
             pending_spec_change?: components["schemas"]["PendingSpecChangeView"] | (null);
+            /** @description For plan cards: the plan's markdown (agent-written). */
+            plan_body?: string | null;
             /** @description For plan cards: the plan to name in `plan/approve`. */
             plan_id?: string | null;
+            /** @description For plan cards: approving returns the task to the backlog. */
+            plan_only: boolean;
+            /** @description For PR cards: the pull request. */
+            pr_url?: string | null;
             preview?: string | null;
+            /** @description For cards about a task: `low`, `normal`, `high` or `urgent`. */
+            priority?: string | null;
             project_key?: string | null;
             /**
              * Format: int64
              * @description Current question revision for guarded answers.
              */
             question_revision?: number | null;
+            /**
+             * @description For plan cards: the plan's paths (`plan/approve`'s `option`); for reply cards: the
+             *     sender's quick replies (agent-written).
+             */
+            quick_replies: string[];
+            reply_subject?: string | null;
+            /**
+             * @description For blocked, no-progress and keeps-releasing cards: the task whose thread a reply
+             *     posts to (`tasks/{id}/post`, `answer`, `start`).
+             */
+            reply_task_id?: string | null;
+            /**
+             * @description For reply cards: where a reply goes, as `messages`' `to` (`task:<id>`, `agent:<id>`),
+             *     and its subject.
+             */
+            reply_to?: string | null;
             /**
              * Format: int64
              * @description For work requests: the version to name in a decision.
@@ -2159,11 +2341,22 @@ export interface components {
             stale: boolean;
             /** @description Visual stale deadline; no age-driven task change occurs. */
             stale_at?: string | null;
+            /**
+             * @description For stalled and held-task cards: what `stalls/{kind}/{id}/redispatch` and `release`
+             *     act on.
+             */
+            stall?: components["schemas"]["NeedStallView"] | (null);
+            /** @description Whether Axle releases the held task on its own, in words. */
+            stall_line?: string | null;
             task_id?: string | null;
             title: string;
         };
         Needs: {
+            /** @description Dismissed cards, the latest dismissed first. */
+            dismissed: components["schemas"]["HiddenNeedView"][];
             needs: components["schemas"]["NeedView"][];
+            /** @description Snoozed cards, the soonest back first. */
+            snoozed: components["schemas"]["HiddenNeedView"][];
         };
         /** @description `POST /v1/operator/needs/hide`. */
         NeedsHide: {
@@ -3091,6 +3284,44 @@ export interface operations {
             };
         };
     };
+    post_operator_done_ack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DoneAck"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     get_operator_events: {
         parameters: {
             query?: never;
@@ -3826,6 +4057,248 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SettingWritten"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_sources_pending__id__approve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_sources_pending__id__reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_sources_updates__id__approve: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_sources_updates__id__reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_stalls__kind___id__redispatch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_stalls__kind___id__release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                kind: string;
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Empty"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Done"];
                 };
             };
             /** @description No live operator token */

@@ -993,11 +993,11 @@ const EVERY_SOURCE: [Source; 25] = [
     Source::Replies,
 ];
 
-/// The cards Needs you shows now (neither snoozed nor dismissed), in its order: what
-/// `GET /v1/operator/needs` lists.
-pub(crate) async fn shown(state: &Ctx<'_>) -> StoreResult<Vec<NeedCard>> {
+/// Needs you as `GET /v1/operator/needs` lists it: the cards shown (neither snoozed nor
+/// dismissed), in its order, and the snoozed and dismissed ones.
+pub(crate) async fn load(state: &Ctx<'_>) -> StoreResult<Needs> {
     let mut labels = Labels::load(state.store).await?;
-    Ok(Needs::load(state, &mut labels).await?.cards)
+    Needs::load(state, &mut labels).await
 }
 
 /// Every card, plans first, then tasks blocked on the human, then reviews, then messages;

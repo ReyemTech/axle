@@ -76,7 +76,7 @@ RFC 3339.
 | `GET /v1/operator/backlog/bulk` | `teammate` | query `action` (`start` or `plan`), `ids` (comma-separated, at most 50) | `BulkPreview`: what the action would do to each task; changes nothing |
 | `GET /v1/operator/board` | `teammate` | query `project` (id or key), `priority` | `Board`: every column with all its cards; see [Board and Queue](#board-and-queue) |
 | `GET /v1/operator/queue` | `teammate` | query `project` (id or key) | `Queue`: open tasks by priority, in pick order |
-| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now; a `ready-to-merge` card has `merge`, a `spec-change` card `pending_spec_change` |
+| `GET /v1/operator/needs` | `teammate` | | `Needs`: the cards Needs you shows now (`needs`), and the `snoozed` and `dismissed` ones (`HiddenNeedView`: `key`, `until`). A `ready-to-merge` card has `merge`, a `spec-change` card `pending_spec_change`, a stalled or held-task card `stall` (`kind`, `id`, `can_redispatch`), a source card `change_id`, a reply card `reply_to` and `reply_subject`; every card has `href`, the classic page it is about |
 | `GET /v1/operator/inbox` | `teammate` | query `project`, `limit` | `Inbox`: your unarchived mail |
 | `GET /v1/operator/settings` | `teammate` | query `project` (a key) | As [`GET /v1/settings`](http-api.md#get-v1settings) |
 | `GET /v1/operator/autonomy` | `teammate` | query `project` (a key) | As [`GET /v1/autonomy`](http-api.md#get-v1autonomy) |
@@ -134,6 +134,13 @@ RFC 3339.
 | `POST /v1/operator/inbox/{id}/archive` | `device` | none | `Done` |
 | `POST /v1/operator/needs/hide` | `device` | `NeedsHide` (`key`, `fingerprint`, `for`: `1h`, `4h`, `tomorrow`, `1w` or `dismiss`) | `Done` |
 | `POST /v1/operator/needs/unhide` | `device` | `NeedsUnhide` (`key`) | `Done` |
+| `POST /v1/operator/sources/pending/{id}/approve` | `device` | none; `{id}` is a `source-install` or `plugin-commit` card's `change_id` | `Done`: the install approved (a plugin commit card is closed); 404 if no longer open, 409 `card_changed` if the source moved |
+| `POST /v1/operator/sources/pending/{id}/reject` | `device` | none | `Done`: the install rejected, or a plugin commit card marked resolved |
+| `POST /v1/operator/sources/updates/{id}/approve` | `device` | none; a `source-update` or `source-auto-updated` card's `change_id` | `Done`: the update pinned, or the automatic one kept; 404, 409 `card_changed` as above |
+| `POST /v1/operator/sources/updates/{id}/reject` | `device` | none | `Done`: the served commit stays, an automatic update is reverted |
+| `POST /v1/operator/stalls/{kind}/{id}/redispatch` | `device` | none; `{kind}` and `{id}` from the card's `stall` | `Done`: a high-importance note asks the agent to dispatch the delegation again from its saved brief; 422 for a task |
+| `POST /v1/operator/stalls/{kind}/{id}/release` | `device` | none | `Done`: a task is force released, a delegation marked lost |
+| `POST /v1/operator/done/ack` | `device` | `DoneAck` (`ids`) | `Done`: exactly the listed finished tasks marked seen; one id that does not parse refuses them all (422) |
 | `POST /v1/operator/wake-pause` | `device` | `WakePause` (`paused`) | `Done` |
 | `POST /v1/operator/settings/set` | `device` | `SettingSet` (`project`, `key`, `value`) | `SettingWritten` (`changed`, `previous`) |
 | `POST /v1/operator/settings/reset` | `device` | `SettingReset` (`project`, `key`) | `SettingWritten` |

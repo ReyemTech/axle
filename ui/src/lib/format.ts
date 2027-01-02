@@ -133,3 +133,9 @@ export function left(at: string, now: number = Date.now()): string {
 export function shortId(id: string): string {
   return `axl-${id.replace(/-/g, "").slice(-8).toLowerCase()}`;
 }
+
+/** How long since an RFC 3339 time, as a span: `38m`, `2h 05m`. */
+export function since(at: string, now: number = Date.now()): string {
+  const t = Date.parse(at);
+  return Number.isNaN(t) ? at : span(now - t);
+}

@@ -456,13 +456,14 @@ pub(super) async fn checks(
 }
 
 pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
-    let cards = crate::service::needs::shown(&state.needs_ctx())
+    use crate::service::needs::{Hidden, Need};
+    let all = crate::service::needs::load(&state.needs_ctx())
         .await
         .map_err(ApiError::internal)?;
-    let mut needs = Vec::with_capacity(cards.len());
-    for c in cards {
+    let mut needs = Vec::with_capacity(all.cards.len());
+    for c in all.cards {
         let pending_spec_change = match (c.need, c.subject.or(c.about)) {
-            (crate::service::needs::Need::ApproveSpecChange, Some(id)) => {
+            (Need::ApproveSpecChange, Some(id)) => {
                 match state.store.get_task(id).await.map_err(ApiError::internal)? {
                     Some(task) => {
                         crate::service::task_page::pending_spec_change(&*state.store, &task)
@@ -474,6 +475,13 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
             }
             _ => None,
         };
+        // A source card's `task_id` is the pending change it decides, not a task.
+        let change_id = matches!(
+            c.need,
+            Need::SourceInstall | Need::PluginCommit | Need::SourceUpdate | Need::SourceAutoUpdated
+        )
+        .then(|| c.task_id.clone())
+        .flatten();
         needs.push({
             let stale = c.question.as_ref().is_some_and(|q| q.stale);
             let question = c.question;
@@ -495,15 +503,48 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
                 options: question
                     .as_ref()
                     .map_or_else(Vec::new, |q| q.options.clone()),
+                quick_replies: c.options,
                 question_revision: question.as_ref().map(|q| q.revision),
                 stale_at: question.and_then(|q| q.stale_at),
                 stale,
                 merge: c.merge.as_ref().map(MergeStatusView::from),
                 pending_spec_change: pending_spec_change.map(PendingSpecChangeView::from),
+                href: c.href,
+                agent: c.agent,
+                priority: c.priority.map(|p| p.as_str().to_string()),
+                plan_body: c.plan_body,
+                plan_only: c.plan_only,
+                importance: c.importance.into(),
+                reply_to: c.reply.as_ref().map(|r| format!("{}:{}", r.to_kind, r.to)),
+                reply_subject: c.reply.map(|r| r.subject),
+                reply_task_id: c.reply_task,
+                pr_url: c.pr_url,
+                stall: c.stall.map(|s| NeedStallView {
+                    kind: s.kind.into(),
+                    id: s.id,
+                    can_redispatch: s.can_redispatch,
+                }),
+                stall_line: c.stall_line,
+                lost_work: c.lost_work,
+                change_id,
+                autonomy_project: c.autonomy_project,
             }
         });
     }
-    Ok(Json(Needs { needs }))
+    let hidden = |h: Hidden| HiddenNeedView {
+        key: h.card.key,
+        need: h.card.need.key().into(),
+        label: h.card.need.label().into(),
+        title: h.card.title,
+        href: h.card.href,
+        project_key: h.card.project.map(|p| p.key),
+        until: h.until.map(|(_, iso)| iso),
+    };
+    Ok(Json(Needs {
+        needs,
+        snoozed: all.snoozed.into_iter().map(hidden).collect(),
+        dismissed: all.dismissed.into_iter().map(hidden).collect(),
+    }))
 }
 
 pub(super) async fn inbox(
@@ -2773,4 +2814,141 @@ async fn recorded_bulk(
         return Ok(None);
     }
     Err(conflict("bulk_in_progress"))
+}
+
+// ---------------------------------------------------------------- needs you: sources, stalls
+
+/// A source decision's answer: 404 when the card is not open, 409 `card_changed` when the
+/// source moved since it was written (nothing changed).
+fn source_decided(done: Result<bool, StoreError>, what: &str) -> ApiResult<Done> {
+    match done {
+        Ok(true) => Ok(Json(Done { ok: true })),
+        Ok(false) => Err(conflict("card_changed")),
+        Err(StoreError::NotFound(_)) => Err(not_found(what)),
+        Err(StoreError::Invalid(why)) => Err(invalid(why)),
+        Err(e) => Err(ApiError::internal(e)),
+    }
+}
+
+async fn decide_install(state: &AppState, id: &str, approve: bool) -> ApiResult<Done> {
+    let id: uuid::Uuid = parse(id, "source approval")?;
+    let done = crate::service::sources::decide_install_card(
+        &*state.store,
+        id,
+        approve,
+        "owner",
+        state.clock.now(),
+    )
+    .await;
+    source_decided(done, "source approval")
+}
+
+pub(super) async fn approve_source_install(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    decide_install(&state, &id, true).await
+}
+
+pub(super) async fn reject_source_install(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    decide_install(&state, &id, false).await
+}
+
+async fn decide_update(state: &AppState, id: &str, approve: bool) -> ApiResult<Done> {
+    let id: uuid::Uuid = parse(id, "source update")?;
+    let done = crate::service::sources::updates::decide(
+        &*state.store,
+        id,
+        approve,
+        "owner",
+        state.clock.now(),
+    )
+    .await;
+    source_decided(done, "source update")
+}
+
+pub(super) async fn approve_source_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    decide_update(&state, &id, true).await
+}
+
+pub(super) async fn reject_source_update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<Done> {
+    decide_update(&state, &id, false).await
+}
+
+fn stall_target(kind: &str, id: &str) -> Result<(crate::store::StallKind, uuid::Uuid), ApiError> {
+    Ok((parse(kind, "stalled work")?, parse(id, "stalled work")?))
+}
+
+fn stall_err(e: crate::service::stalls::StallError) -> ApiError {
+    use crate::service::stalls::StallError;
+    match e {
+        StallError::Store(e) => ApiError::internal(e),
+        StallError::Message(e) => message_err(e),
+        StallError::Task(e) => task_err(e),
+        StallError::NoDelegation => not_found("delegation"),
+        e @ StallError::NotOpen => conflict(&e.to_string()),
+    }
+}
+
+/// Re-dispatch a stalled delegation from its saved brief (a high-importance note to its agent).
+pub(super) async fn stall_redispatch(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+) -> ApiResult<Done> {
+    let (kind, id) = stall_target(&kind, &id)?;
+    if kind != crate::store::StallKind::Delegation {
+        return Err(invalid(
+            "Only a delegation has a saved brief to dispatch again.",
+        ));
+    }
+    crate::service::stalls::redispatch(
+        &*state.store,
+        &state.messages,
+        id.into(),
+        state.clock.now(),
+    )
+    .await
+    .map_err(stall_err)?;
+    Ok(Json(Done { ok: true }))
+}
+
+/// Release stalled work: a task is force released, a delegation marked lost.
+pub(super) async fn stall_release(
+    State(state): State<AppState>,
+    Path((kind, id)): Path<(String, String)>,
+) -> ApiResult<Done> {
+    let (kind, id) = stall_target(&kind, &id)?;
+    crate::service::stalls::release(&*state.store, &state.tasks, kind, id, state.clock.now())
+        .await
+        .map_err(stall_err)?;
+    Ok(Json(Done { ok: true }))
+}
+
+/// Marks exactly the listed finished tasks seen; one id that does not parse refuses them all.
+pub(super) async fn ack_done(
+    State(state): State<AppState>,
+    b: Result<Json<DoneAck>, JsonRejection>,
+) -> ApiResult<Done> {
+    let ids = body(b)?
+        .ids
+        .iter()
+        .map(|id| {
+            id.trim()
+                .parse::<TaskId>()
+                .map_err(|_| invalid(format!("bad task id {id}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if !ids.is_empty() {
+        state.tasks.ack_done(&ids).await.map_err(task_err)?;
+    }
+    Ok(Json(Done { ok: true }))
 }

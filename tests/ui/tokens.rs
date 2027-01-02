@@ -26,6 +26,8 @@ pub(super) async fn gh_app(stub: &GithubStub, env: &[(&'static str, &'static str
             }
             match k {
                 "DATABASE_URL" => Some("sqlite::memory:".into()),
+                // The classic pages under test.
+                "AXL_UI_REACT" => Some("off".into()),
                 "AXL_ADMIN_SECRET" => Some(SECRET.into()),
                 "AXL_GITHUB_API_URL" => Some(url.clone()),
                 "AXL_SECRET_KEY" => Some(

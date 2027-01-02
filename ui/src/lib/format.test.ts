@@ -9,6 +9,7 @@ import {
   notPriced,
   percent,
   rowCost,
+  since,
   span,
   totalCost,
   usd,
@@ -16,6 +17,12 @@ import {
 } from "./format";
 
 describe("format", () => {
+  it("writes how long since a time", () => {
+    const now = Date.parse("2027-01-02T12:00:00Z");
+    expect(since("2027-01-02T09:55:00Z", now)).toBe("2h 05m");
+    expect(since("not a time", now)).toBe("not a time");
+  });
+
   it("writes token counts as the classic page does", () => {
     expect(compact(-3)).toBe("0");
     expect(compact(950)).toBe("950");

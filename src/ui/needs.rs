@@ -229,14 +229,29 @@ pub struct NeedsPageQuery {
     project: Option<String>,
 }
 
-/// `GET /ui/needs`: everything waiting on the human as full cards (plan text, reply boxes,
+/// `GET /ui/needs`: the React page (`ui/src/pages/needs/`) unless `?classic=1` or
+/// `AXL_UI_REACT=off`; else everything waiting on the human as full cards (plan text, reply boxes,
 /// every action), grouped by kind; in a project scope, that project's cards and those about
 /// no project. The top bar's count stays every project's.
 pub async fn needs_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: axum::http::HeaderMap,
+    axum::extract::RawQuery(raw): axum::extract::RawQuery,
     axum::extract::Query(q): axum::extract::Query<NeedsPageQuery>,
 ) -> UiResult<Response> {
+    if let Some(react) = super::react::page(
+        &state,
+        &session,
+        &headers,
+        NEEDS_PAGE,
+        raw.as_deref(),
+        "Needs you",
+    )
+    .await
+    {
+        return react;
+    }
     let project = super::nav::scoped_project(&state, &session, q.project).await?;
     // Scoped by the URL or the remembered project: the page's links and forms name it, so
     // an explicit `?project=` (blank too) is not replaced by the remembered one.

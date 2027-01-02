@@ -4,10 +4,10 @@ import { ApiError } from "./client";
 
 export interface MutationToast<In, Out> {
   run: (input: In) => Promise<Out>;
-  /** The success toast's words ("Task started"), or words from the answer ("3 started"). */
-  success: string | ((out: Out) => string);
-  /** The error toast's title ("Could not start the task"). */
-  failure: string;
+  /** The success toast's words ("Task started"), or words from the answer ("3 started") and the input. */
+  success: string | ((out: Out, input: In) => string);
+  /** The error toast's title ("Could not start the task"), or words from the input. */
+  failure: string | ((input: In) => string);
   /** Queries to re-read once it settled, either way. */
   invalidates?: QueryKey[];
   /** What **Undo** in the success toast runs, where the API can undo the write. */
@@ -33,7 +33,7 @@ export function useMutationToast<In, Out>({
     onSuccess: (out, input) =>
       toast(
         "success",
-        typeof success === "string" ? success : success(out),
+        typeof success === "string" ? success : success(out, input),
         undefined,
         undo
           ? {
@@ -49,15 +49,16 @@ export function useMutationToast<In, Out>({
             }
           : undefined
       ),
-    onError: (e) => {
+    onError: (e, input) => {
+      const failed = typeof failure === "string" ? failure : failure(input);
       if (e instanceof ApiError && e.status === 409) {
         toast(
           "error",
-          `${failure}: it changed meanwhile`,
+          `${failed}: it changed meanwhile`,
           "The page now shows the latest state; try again."
         );
       } else {
-        toast("error", failure, e.message);
+        toast("error", failed, e.message);
       }
     },
     onSettled: reread,
