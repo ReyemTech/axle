@@ -294,7 +294,10 @@ async fn task_prs(state: &AppState, id: TaskId) -> Result<Vec<TaskPrView>, ApiEr
             let own: Vec<_> = marks
                 .iter()
                 .filter(|m| {
-                    Some(m.key.number) == p.number && m.key.repo_path.eq_ignore_ascii_case(&p.repo)
+                    m.key.forge == "github"
+                        && m.key.host == host
+                        && Some(m.key.number) == p.number
+                        && m.key.repo_path.eq_ignore_ascii_case(&p.repo)
                 })
                 .cloned()
                 .collect();
