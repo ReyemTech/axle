@@ -68,3 +68,13 @@ test("select two parked tasks and start them @backlog @axe", async ({
   await expect(page.getByRole("link", { name: `${word} one` })).toHaveCount(0);
   expect(await violations()).toEqual([]);
 });
+
+test("a ?project= in the URL wins over the remembered scope @backlog", async ({
+  page,
+  isMobile,
+}) => {
+  await open(page, `/ui/backlog?project=${PROJECT}`);
+  await expect(page.locator('meta[name="axl-scope"]')).not.toHaveAttribute("content", "");
+  if (isMobile) await page.getByRole("button", { name: "Menu" }).click();
+  await expect(page.getByRole("button", { name: /^Scope: .*backlog/ })).toBeVisible();
+});

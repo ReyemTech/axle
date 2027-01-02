@@ -688,8 +688,10 @@ classic. Today that is **Usage** (`/ui/usage`), **Chat** (`/ui/chat`), the
   the classic page to post). Classic pages stay until their React page
   has shipped two releases.
 - **Shell.** The server renders the page around the app: your session's CSRF token in
-  `<meta name="csrf-token">`, the remembered project scope in `<meta name="axl-scope">`
-  (empty for All projects), `<meta name="axl-logout">` when the UI has a sign-in, the owner's theme (`data-theme`) and your card density
+  `<meta name="csrf-token">`, the scope the page starts in in `<meta name="axl-scope">`
+  (empty for All projects: the URL's `?project=` when it names one, an id or key as the
+  classic pages take it, blank for All projects, an unknown one a 404; else the remembered
+  project scope), `<meta name="axl-logout">` when the UI has a sign-in, the owner's theme (`data-theme`) and your card density
   (`data-density`, from the Board's Detailed/Compact choice) on `<html>`, so nothing flashes,
   and the bundle at hashed, immutable URLs under `/ui/static/react/`. It has no inline script,
   so the page CSP is the classic pages' own.
