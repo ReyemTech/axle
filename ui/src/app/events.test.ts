@@ -19,6 +19,7 @@ describe("invalidationsFor", () => {
       queryKeys.inbox(),
       queryKeys.chats(),
       queryKeys.thread(),
+      queryKeys.taskDetails(),
       queryKeys.stats(),
       queryKeys.needs(),
     ]);

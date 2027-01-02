@@ -574,6 +574,48 @@ pub struct TaskView {
     pub requirements: Vec<String>,
     /// The session holding it, what `handoff` acts on.
     pub owner_session_id: Option<String>,
+    /// When the holder's lease runs out; absent while nobody holds it, and while it is
+    /// blocked or in review (those never expire).
+    pub lease_expires_at: Option<String>,
+    /// Why a blocked task is blocked and what it waits on; absent unless it is blocked.
+    pub block: Option<BlockView>,
+}
+
+/// A blocked task's block (`TaskView::block`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BlockView {
+    /// Agent-written: why it is blocked.
+    pub reason: String,
+    /// When it entered `blocked`.
+    pub since: Option<String>,
+    /// `human` (you), `task` (`waiting_task_id`) or `external` (`waiting_external`).
+    pub waiting_on: Option<String>,
+    pub waiting_task_id: Option<String>,
+    /// What outside Axle it waits on, in words.
+    pub waiting_external: Option<String>,
+    /// Agent-written: what would unblock it.
+    pub unblock: Option<String>,
+}
+
+impl From<&crate::domain::BlockDetail> for BlockView {
+    fn from(b: &crate::domain::BlockDetail) -> Self {
+        use crate::domain::WaitingOn;
+        Self {
+            reason: b.reason.clone(),
+            since: b.since.map(ts),
+            waiting_on: b.waiting_on.as_ref().map(|w| w.kind().to_string()),
+            waiting_task_id: b
+                .waiting_on
+                .as_ref()
+                .and_then(WaitingOn::task)
+                .map(|t| t.to_string()),
+            waiting_external: match &b.waiting_on {
+                Some(WaitingOn::External(what)) => Some(what.clone()),
+                _ => None,
+            },
+            unblock: b.unblock.clone(),
+        }
+    }
 }
 
 impl From<&Task> for TaskView {
@@ -612,6 +654,8 @@ impl From<&Task> for TaskView {
                 .map(|c| c.as_str().to_string())
                 .collect(),
             owner_session_id: t.owner_session_id.map(|s| s.to_string()),
+            lease_expires_at: t.lease_expires_at.map(ts),
+            block: t.block.as_ref().map(BlockView::from),
         }
     }
 }
@@ -691,6 +735,11 @@ impl From<&Message> for MessageView {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TaskDetail {
     pub task: TaskView,
+    /// The latest plan's acceptance specs (agent-written; approved with the plan).
+    pub plan_specs: Vec<crate::service::specs::Spec>,
+    /// The agents the task names (its holder, its events' and thread's authors), so a page
+    /// can say `host/harness` for an agent id.
+    pub agents: Vec<AgentName>,
     pub plan: Option<MessageView>,
     pub events: Vec<EventView>,
     pub thread: Vec<MessageView>,
@@ -707,6 +756,14 @@ pub struct TaskDetail {
     /// The holder's spec change waiting on you, what `spec-change/approve` and `/reject`
     /// decide.
     pub pending_spec_change: Option<PendingSpecChangeView>,
+}
+
+/// An agent by its id, host and harness (`TaskDetail::agents`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AgentName {
+    pub id: String,
+    pub host: String,
+    pub harness: String,
 }
 
 /// A spec change the holder proposed against the approved specs. The reason and the specs

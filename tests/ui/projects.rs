@@ -1171,6 +1171,8 @@ async fn source_fx(stub: &GithubStub, app_issues: Option<&str>) -> (App, String,
     let with_app = app_issues.is_some();
     let app = app_with(move |c| {
         *c = ServerConfig::from_lookup(|k| match k {
+            // These tests read the classic pages.
+            "AXL_UI_REACT" => Some("off".into()),
             "DATABASE_URL" => Some("sqlite::memory:".into()),
             "AXL_ADMIN_SECRET" => Some(SECRET.into()),
             "AXL_GITHUB_TOKEN" if !with_app => Some("r0k".into()),

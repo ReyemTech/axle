@@ -239,8 +239,41 @@ pub(super) async fn task(
         ),
         None => (None, None),
     };
+    let pending_spec_change = crate::service::task_page::pending_spec_change(&*state.store, &task)
+        .await
+        .map_err(ApiError::internal)?
+        .map(PendingSpecChangeView::from);
+    // Every agent the page names (holder, event actors, senders), so it can say who.
+    let mut ids: Vec<crate::domain::AgentId> = task.owner_agent_id.into_iter().collect();
+    ids.extend(events.iter().filter_map(|e| e.actor.ids().0));
+    ids.extend(thread.iter().filter_map(|m| m.from.ids().0));
+    ids.sort_unstable();
+    ids.dedup();
+    let mut agents = Vec::with_capacity(ids.len());
+    for a in ids {
+        if let Some(agent) = state.store.get_agent(a).await.map_err(ApiError::internal)? {
+            agents.push(AgentName {
+                id: agent.id.to_string(),
+                host: agent.host,
+                harness: agent.harness,
+            });
+        }
+    }
+    let plan_specs = match &plan {
+        Some(m) => {
+            let submitted = state
+                .store
+                .latest_task_events(&[id], crate::domain::TaskEventKind::PlanSubmitted)
+                .await
+                .map_err(ApiError::internal)?;
+            crate::service::specs::of_plan(submitted.first(), m.id)
+        }
+        None => Vec::new(),
+    };
     Ok(Json(TaskDetail {
         task: TaskView::from(&task),
+        plan_specs,
+        agents,
         plan: plan.as_ref().map(MessageView::from),
         events: events
             .iter()
@@ -262,10 +295,7 @@ pub(super) async fn task(
         prs: task_prs(&state, id).await?,
         limit_continue,
         handoff,
-        pending_spec_change: crate::service::task_page::pending_spec_change(&*state.store, &task)
-            .await
-            .map_err(ApiError::internal)?
-            .map(PendingSpecChangeView::from),
+        pending_spec_change,
     }))
 }
 

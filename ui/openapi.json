@@ -38,6 +38,26 @@
         ],
         "type": "object"
       },
+      "AgentName": {
+        "description": "An agent by its id, host and harness (`TaskDetail::agents`).",
+        "properties": {
+          "harness": {
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "harness"
+        ],
+        "type": "object"
+      },
       "AutoMergeApproval": {
         "description": "`POST /v1/operator/tasks/{id}/auto-merge/approval`: approve one high-risk PR for\nauto-merge, or withdraw the approval.",
         "properties": {
@@ -96,6 +116,43 @@
         },
         "required": [
           "projects"
+        ],
+        "type": "object"
+      },
+      "BlockView": {
+        "description": "A blocked task's block (`TaskView::block`).",
+        "properties": {
+          "reason": {
+            "description": "Agent-written: why it is blocked.",
+            "type": "string"
+          },
+          "since": {
+            "description": "When it entered `blocked`.",
+            "nullable": true,
+            "type": "string"
+          },
+          "unblock": {
+            "description": "Agent-written: what would unblock it.",
+            "nullable": true,
+            "type": "string"
+          },
+          "waiting_external": {
+            "description": "What outside Axle it waits on, in words.",
+            "nullable": true,
+            "type": "string"
+          },
+          "waiting_on": {
+            "description": "`human` (you), `task` (`waiting_task_id`) or `external` (`waiting_external`).",
+            "nullable": true,
+            "type": "string"
+          },
+          "waiting_task_id": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
         ],
         "type": "object"
       },
@@ -2644,6 +2701,13 @@
       "TaskDetail": {
         "description": "`GET /v1/operator/tasks/{id}`: the task, its latest plan, its history (newest first, at\nmost 100 events) and its thread (oldest first).",
         "properties": {
+          "agents": {
+            "description": "The agents the task names (its holder, its events' and thread's authors), so a page\ncan say `host/harness` for an agent id.",
+            "items": {
+              "$ref": "#/components/schemas/AgentName"
+            },
+            "type": "array"
+          },
           "events": {
             "items": {
               "$ref": "#/components/schemas/EventView"
@@ -2696,6 +2760,13 @@
               }
             ]
           },
+          "plan_specs": {
+            "description": "The latest plan's acceptance specs (agent-written; approved with the plan).",
+            "items": {
+              "$ref": "#/components/schemas/Spec"
+            },
+            "type": "array"
+          },
           "projects": {
             "description": "The other participating projects' ids (top-level tasks).",
             "items": {
@@ -2729,6 +2800,8 @@
         },
         "required": [
           "task",
+          "plan_specs",
+          "agents",
           "events",
           "thread",
           "projects",
@@ -2780,6 +2853,20 @@
             "nullable": true,
             "type": "string"
           },
+          "block": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BlockView"
+              },
+              {
+                "enum": [
+                  null
+                ],
+                "nullable": true
+              }
+            ],
+            "description": "Why a blocked task is blocked and what it waits on; absent unless it is blocked."
+          },
           "body": {
             "type": "string"
           },
@@ -2795,6 +2882,11 @@
             "type": "string"
           },
           "id": {
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "description": "When the holder's lease runs out; absent while nobody holds it, and while it is\nblocked or in review (those never expire).",
+            "nullable": true,
             "type": "string"
           },
           "options": {

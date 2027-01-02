@@ -10,6 +10,8 @@ export interface MutationToast<In, Out> {
   failure: string;
   /** Queries to re-read once it settled, either way. */
   invalidates?: QueryKey[];
+  /** What **Undo** in the success toast runs, where the API can undo the write. */
+  undo?: (input: In) => Promise<unknown>;
 }
 
 /**
@@ -21,11 +23,32 @@ export function useMutationToast<In, Out>({
   success,
   failure,
   invalidates = [],
+  undo,
 }: MutationToast<In, Out>) {
   const client = useQueryClient();
+  const reread = () =>
+    Promise.all(invalidates.map((queryKey) => client.invalidateQueries({ queryKey })));
   return useMutation({
     mutationFn: run,
-    onSuccess: () => toast("success", success),
+    onSuccess: (_out, input) =>
+      toast(
+        "success",
+        success,
+        undefined,
+        undo
+          ? {
+              label: "Undo",
+              onClick: () => {
+                undo(input).then(
+                  () => toast("success", "Undone"),
+                  (e: unknown) =>
+                    toast("error", "Could not undo", e instanceof Error ? e.message : undefined)
+                );
+                void reread();
+              },
+            }
+          : undefined
+      ),
     onError: (e) => {
       if (e instanceof ApiError && e.status === 409) {
         toast(
@@ -37,7 +60,6 @@ export function useMutationToast<In, Out>({
         toast("error", failure, e.message);
       }
     },
-    onSettled: () =>
-      Promise.all(invalidates.map((queryKey) => client.invalidateQueries({ queryKey }))),
+    onSettled: reread,
   });
 }

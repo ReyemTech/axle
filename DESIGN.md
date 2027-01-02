@@ -322,18 +322,23 @@ Task page actions by state:
 
 | State | Primary | Also visible | More actions |
 |---|---|---|---|
+| Requested | Approve request | Decline request… | Details… |
 | Open | Dispatch… | Wake… | Details…, Links and parent…, Move to backlog… |
-| Planning (agent writing a plan) | — | Message this agent | Details…, Force release…, Move to backlog… |
-| Plan waiting on you | Approve plan… | Request changes… | Details…, Message this agent, Move to backlog… |
-| Claimed, working | Message this agent | Force release… | Details…, Wake…, Links and parent…, Move to backlog… |
-| Blocked on you (question) | Answer… | Force release… | Details…, Wake…, Dispatch…, Move to backlog… |
-| Blocked on another task | Open the blocking task | — | Details…, Links and parent…, Move to backlog… |
+| Planning (agent writing a plan) | — | Message this agent | Details…, Wake…, Force release…, Hand off session… |
+| Plan waiting on you | Approve plan… | Request changes… | Details…, Message this agent, Force release… |
+| Spec change waiting on you | Review spec change… | Message this agent | Details…, Force release…, Hand off session… |
+| Claimed, working | Message this agent | Force release… | Details…, Wake…, Links and parent…, Hand off session… |
+| Blocked on you (question) | Answer… | Force release… | Details…, Wake…, Message this agent |
+| Blocked on another task | Open the blocking task | — | Details…, Links and parent…, Force release… |
+| Blocked on something else | Message this agent | Force release… | Details…, Wake… |
 | In PR, CI green | Merge… | Recheck, Pause auto-merge | Details…, Links and parent…, Message this agent, Force release… |
 | In PR, CI failing | Open the failing check | Recheck | Details…, Wake…, Force release… |
+| In PR, waiting | Recheck | — | Details…, Links and parent…, Message this agent, Force release… |
 | Backlog | Start | Plan this | Details…, Links and parent… |
-| Done | Ack | — | Details…, Reopen… |
+| Done | Ack | — | Details… |
+| Cancelled | — | — | Details… |
 
-Every row's More actions also holds Copy task id and, below the divider, Cancel task… (except Done). Modals: Merge (the PR or the whole stack, the method, each PR's checks), Details (priority and size), Links and parent, Answer (the question, its choices, a reply), Approve plan and Request changes (the plan shown in full, an optional or required note), Force release, Wake, Dispatch, Move to backlog, and Cancel (a ConfirmDialog naming the consequence).
+Move to backlog is offered to held work only when it is a Plan this claim (the service refuses the rest); Dispatch only to an open task; Done has no Reopen (no service reopens a done task). Every row's More actions also holds Copy task id and, below the divider, Cancel task… (except Done and Cancelled). Modals: Merge (what merges, the stack or the PR as the merge status offers it, each PR's checks; the method is the repository's), Details (priority, size and project), Links and parent, Answer (the question, its choices, a reply), Approve plan and Request changes (the plan shown in full, an optional or required note), Review spec change, Force release, Wake, Dispatch, Move to backlog, Hand off session, Message this agent, Decline request, and Cancel (a ConfirmDialog naming the consequence).
 
 Spacing rhythm is 4, 8, 12, 16, 24. Card stacks use 8px gaps; sections separate by 24px. Density is a requirement: a change may not fit fewer items per screen or add clicks to an intervention.
 
