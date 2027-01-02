@@ -680,7 +680,9 @@ classic. Today that is **Usage** (`/ui/usage`).
   and Chat with their counts), **More** (Insights, Admin, **Keyboard shortcuts**, and **Log
   out** when the UI has a sign-in), **Search or jump** with its key, the counts (**N need
   you**, **N blocked**, **N unread**, each a link, for every project whatever the scope), and
-  **Display**. The counts come from the operator API's `needs` and `stats`; **live** and
+  **Display**. The counts come from the operator API's `needs` and `stats`, re-read on each
+  event that touches them and when the tab regains focus; Needs you is also re-read every
+  minute while the tab is visible, so a snooze running out shows within a minute; **live** and
   **autonomy held** and the Wake-ups switch are on the classic bar only for now.
 - **Scope.** The Scope button opens the project list in a dialog: **All projects** first,
   then every project as `org › repo`, searchable by org, repository, name or key (hidden

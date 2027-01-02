@@ -13,21 +13,32 @@ export function useMe() {
   });
 }
 
-/** Tasks by status and unread mail, for the counters. */
+/** How often Needs you is re-read while the tab is visible (see `useNeeds`). */
+export const NEEDS_REFRESH_MS = 60_000;
+
+/** Tasks by status and unread mail, for the counters; re-read when the tab regains focus. */
 export function useStats(enabled = true) {
   return useQuery({
     queryKey: queryKeys.stats(),
     queryFn: async ({ signal }) => unwrap(await api.GET("/v1/operator/stats", { signal })),
     enabled,
+    refetchOnWindowFocus: true,
   });
 }
 
-/** The Needs you cards; the top bar counts them. */
+/**
+ * The Needs you cards; the top bar counts them. Some changes follow only the clock (a snooze
+ * running out) and send no event, and the API gives no snooze end to wait for, so it is
+ * re-read every minute while the tab is visible, and when the tab regains focus.
+ */
 export function useNeeds(enabled = true) {
   return useQuery({
     queryKey: queryKeys.needs(),
     queryFn: async ({ signal }) => unwrap(await api.GET("/v1/operator/needs", { signal })),
     enabled,
+    refetchInterval: NEEDS_REFRESH_MS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
   });
 }
 
