@@ -661,6 +661,8 @@ The preview serves the built bundle under the server's own page CSP, and forward
 `/ui/api/*` to the operator API of `AXL_PREVIEW_TARGET` (default
 `https://axle.cac-1.reyem.tech`) with an operator token, so it shows real data:
 
+- It forwards `/ui/api/v1/operator/*` only; any other path answers 404, so the token never
+  reaches another `/v1` route.
 - It is **read-only**: anything but `GET` and `HEAD` answers 405 unless
   `AXL_PREVIEW_WRITES=1` is set.
 - It drops the browser's `Origin` and `Cookie` and adds `Authorization: Bearer

@@ -28,11 +28,29 @@ export function allowedHosts(env: PreviewEnv): string[] {
     .filter((h) => h !== "");
 }
 
+/** Whether `url` is under /ui/api/v1/operator/, with no dot segment (raw or encoded). */
+export function operatorPath(url: string): boolean {
+  const path = url.split("?")[0] ?? "";
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    return false;
+  }
+  return decoded.startsWith("/ui/api/v1/operator/") && !decoded.split(/[/\\]/).includes("..");
+}
+
 /**
- * Prepares one proxied request: refuses writes unless `AXL_PREVIEW_WRITES=1`, drops the
+ * Prepares one proxied request: refuses anything outside the operator API, refuses writes unless `AXL_PREVIEW_WRITES=1`, drops the
  * browser's `Origin` and `Cookie`, and adds the bearer. Returns false when it answered.
  */
 export function guard(env: PreviewEnv, req: IncomingMessage, res: ServerResponse): boolean {
+  // The bearer only ever goes to the operator API the client uses, never another /v1 route.
+  if (!operatorPath(req.url ?? "")) {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ error: "the preview proxies /ui/api/v1/operator/ only" }));
+    return false;
+  }
   const method = req.method ?? "GET";
   if (method !== "GET" && method !== "HEAD" && env.AXL_PREVIEW_WRITES !== "1") {
     res.writeHead(405, { Allow: "GET, HEAD", "Content-Type": "application/json" });

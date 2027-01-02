@@ -8,13 +8,18 @@ import {
   PAGE_CSP,
   allowedHosts,
   guard,
+  operatorPath,
   previewProxy,
 } from "./preview-proxy.ts";
 
-function request(method: string, headers: Record<string, string> = {}) {
+function request(
+  method: string,
+  headers: Record<string, string> = {},
+  url = "/ui/api/v1/operator/needs"
+) {
   return {
     method,
-    url: "/ui/api/v1/operator/needs",
+    url,
     headers: { ...headers },
   } as unknown as IncomingMessage;
 }
@@ -92,5 +97,24 @@ describe("preview proxy", () => {
     const rust = readFileSync(new URL("../src/ui/mod.rs", import.meta.url), "utf8");
     const literal = /const PAGE_CSP: &str = "((?:[^"\\]|\\\n\s*)*)";/.exec(rust)?.[1];
     expect(literal?.replace(/\\\n\s*/g, "")).toBe(PAGE_CSP);
+  });
+
+  it("sends the bearer to the operator API only", () => {
+    for (const url of [
+      "/ui/api/v1/token/revoke",
+      "/ui/api/v1/operator/../token/revoke",
+      "/ui/api/v1/operator/%2e%2e/token/revoke",
+      "/ui/api/v1/operator/%E0%A4%A",
+      "/ui/api/healthz",
+    ]) {
+      const req = request("GET", { cookie: "x" }, url);
+      const res = response();
+      expect(guard({ AXL_PREVIEW_TOKEN: "tok", AXL_PREVIEW_WRITES: "1" }, req, res), url).toBe(
+        false
+      );
+      expect(res.writeHead).toHaveBeenCalledWith(404, expect.anything());
+      expect(req.headers.authorization).toBeUndefined();
+    }
+    expect(operatorPath("/ui/api/v1/operator/usage?days=7")).toBe(true);
   });
 });
