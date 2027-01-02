@@ -252,6 +252,12 @@ describe("the task page's state-to-actions table", () => {
       expect(card(d, merge)).toEqual(want);
     });
 
+  it("offers Merge again for a stopped run with ready PRs, not for one without", () => {
+    const d = held({ status: "review" }, { prs: [PR] });
+    expect(card(d, mergeStatus({ state: "stopped", ready: 1 })).primary).toBe("Merge…");
+    expect(card(d, mergeStatus({ state: "stopped", ready: 0, prs: [] })).primary).toBe("Recheck");
+  });
+
   it("puts Cancel last, below a divider, in danger text", () => {
     const last = actionsFor("open", detail()).at(-1);
     expect(last).toEqual(

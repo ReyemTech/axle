@@ -83,6 +83,13 @@ export const LABELS: Record<ActionId, string> = {
   cancel: "Cancel task…",
 };
 
+/**
+ * Whether Merge can run now: the stack is ready, or a stopped run still has ready PRs at
+ * the bottom (the owner may retry it: `start_owner_merge`).
+ */
+export const mergeable = (m: MergeStatus | undefined): boolean =>
+  m !== undefined && (m.state === "ready" || (m.state === "stopped" && m.ready > 0));
+
 const failing = (m: MergeStatus | undefined) =>
   (m?.prs ?? []).some((p) => /fail/i.test(p.state)) || /fail/i.test(m?.holding ?? "");
 
@@ -106,7 +113,7 @@ export function taskState(d: TaskDetail, merge?: MergeStatus): TaskState {
     }
     case "review":
     case "delivering":
-      if (merge?.state === "ready") return "in_pr_ready";
+      if (mergeable(merge)) return "in_pr_ready";
       if (failing(merge)) return "in_pr_failing";
       return "in_pr_waiting";
     default:
