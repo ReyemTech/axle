@@ -36,7 +36,7 @@ fn json_of(s: &str) -> StoreResult<serde_json::Value> {
 /// Serialises settings writes with each other (taken after `MERGE_LOCK` shared), so the
 /// previous value each change records is exact even when two first writes of a key race.
 /// Keyed per scope (`scope_lock`).
-const SETTINGS_LOCK: i32 = 0x6178_6c73; // "axls"
+pub(super) const SETTINGS_LOCK: i32 = 0x6178_6c73; // "axls"
 
 impl PostgresStore {
     pub(super) async fn list_settings(
@@ -141,6 +141,35 @@ impl PostgresStore {
         Ok(result)
     }
 
+    /// The effective settings of `project` (a live one), resolved from the durable rows and
+    /// the applied config files read on `c`.
+    pub(super) async fn project_effective(
+        c: &mut PgConnection,
+        project: ProjectId,
+    ) -> StoreResult<Effective> {
+        let user = Self::settings_rows(c, &SettingScope::User.db_key()).await?;
+        let rows = Self::settings_rows(c, &project.to_string()).await?;
+        let mut files = FileLayers::default();
+        for (id, file, layer) in [
+            (None, ConfigFile::Workspace, &mut files.workspace),
+            (Some(project.as_uuid()), ConfigFile::Repo, &mut files.repo),
+        ] {
+            let snapshot: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
+                "SELECT commit_sha, parsed_json FROM config_snapshots
+                 WHERE project_id IS NOT DISTINCT FROM $1 AND path = $2 AND state = 'applied'
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+            )
+            .bind(id)
+            .bind(file.path())
+            .fetch_optional(&mut *c)
+            .await?;
+            if let Some((commit, parsed)) = snapshot {
+                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
+            }
+        }
+        Ok(Effective::resolve_layers(&user, Some(&rows), &files))
+    }
+
     pub(super) async fn apply_settings_pack(
         &self,
         project: ProjectId,
@@ -161,27 +190,7 @@ impl PostgresStore {
         }
         // Re-resolve from durable rows under the write locks. Another replica may
         // have changed an inherited value since the service checked the review token.
-        let user = Self::settings_rows(&mut tx, &SettingScope::User.db_key()).await?;
-        let rows = Self::settings_rows(&mut tx, &scope).await?;
-        let mut files = FileLayers::default();
-        for (id, file, layer) in [
-            (None, ConfigFile::Workspace, &mut files.workspace),
-            (Some(project.as_uuid()), ConfigFile::Repo, &mut files.repo),
-        ] {
-            let snapshot: Option<(String, Option<serde_json::Value>)> = sqlx::query_as(
-                "SELECT commit_sha, parsed_json FROM config_snapshots
-                 WHERE project_id IS NOT DISTINCT FROM $1 AND path = $2 AND state = 'applied'
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-            )
-            .bind(id)
-            .bind(file.path())
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some((commit, parsed)) = snapshot {
-                *layer = Some(FileLayer::from_parsed(commit, parsed.as_ref()));
-            }
-        }
-        let effective = Effective::resolve_layers(&user, Some(&rows), &files);
+        let effective = Self::project_effective(&mut tx, project).await?;
         for change in changes {
             if !change.matches(&effective)
                 || Self::write_setting(

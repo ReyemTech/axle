@@ -788,6 +788,49 @@ impl PostgresStore {
         Ok(applied)
     }
 
+    pub(super) async fn sync_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        force: bool,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<StagesApplied>> {
+        let mut tx = begin(&self.db).await?;
+        // As a settings save: the task completion lock first. Then the settings and config
+        // locks, shared, the order `apply_settings_pack` takes them: no setting or config file
+        // of the scope can change until this commits, so the values resolved here are the
+        // ones in force when the row is written.
+        task_lock(&mut tx).await?;
+        let project = live_project(&mut tx, project).await?;
+        super::common::scope_lock_shared(&mut tx, super::settings::SETTINGS_LOCK).await?;
+        super::common::scope_lock_shared(&mut tx, super::common::CONFIG_LOCK).await?;
+        let key: String = sqlx::query_scalar("SELECT key FROM projects WHERE id = $1")
+            .bind(project.as_uuid())
+            .fetch_one(&mut *tx)
+            .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            delivery_cols!(),
+            " FROM project_delivery WHERE project_id = $1 FOR UPDATE"
+        ))
+        .bind(project.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(delivery_from)
+        .transpose()?;
+        let effective = Self::project_effective(&mut tx, project).await?;
+        let Some(d) = crate::store::synced_delivery(&effective, project, &key, row, now, force)
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        upsert_delivery(&mut tx, &d).await?;
+        let applied = apply_project_delivery(&mut tx, &d, None, unblock).await?;
+        tx.commit().await?;
+        Ok(Some(applied))
+    }
+
     pub(super) async fn resume_late_links(
         &self,
         host: &str,

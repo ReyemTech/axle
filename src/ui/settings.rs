@@ -1346,12 +1346,18 @@ pub(super) fn value_text(e: &EffectiveSetting, all: &[Project]) -> String {
                 format!("{ranges} · no wake-ups at all")
             }
         }
-        Kind::Text { .. } | Kind::Login => v.as_str().unwrap_or_default().to_string(),
+        Kind::Text { .. } | Kind::Login | Kind::Environment => {
+            v.as_str().unwrap_or_default().to_string()
+        }
         Kind::NodeName => match v.as_str().unwrap_or_default() {
             "" => "Any node".into(),
             n => n.to_string(),
         },
-        Kind::Labels | Kind::Globs => match labels_text(v) {
+        Kind::TagPattern => match v.as_str().unwrap_or_default() {
+            "" => "Every tag".into(),
+            n => n.to_string(),
+        },
+        Kind::Labels | Kind::Globs | Kind::Stages => match labels_text(v) {
             t if t.is_empty() => "None".into(),
             t => t,
         },
@@ -1688,14 +1694,19 @@ fn fields(e: &EffectiveSetting, all: &[Project], custom: &Value) -> Vec<Field> {
             rows: 0,
             ..Field::default()
         }],
-        Kind::NodeName => vec![Field {
+        Kind::NodeName | Kind::TagPattern | Kind::Environment => vec![Field {
             name: "value".into(),
             label: "Value",
             control: "text",
             value: v.as_str().unwrap_or_default().to_string(),
-            placeholder: "macmini",
+            placeholder: match e.spec.kind {
+                Kind::TagPattern => "v*",
+                Kind::Environment => "production",
+                _ => "macmini",
+            },
             ..Field::default()
         }],
+        Kind::Stages => vec![lines_field("value", "Stages, one per line", "merged", v)],
         Kind::Labels => vec![Field {
             words: true,
             ..lines_field("value", "Labels, one per line", "arm64", v)
@@ -2455,6 +2466,9 @@ fn first_field(kind: Kind) -> &'static str {
         | Kind::NodeName
         | Kind::Labels
         | Kind::Globs
+        | Kind::Stages
+        | Kind::TagPattern
+        | Kind::Environment
         | Kind::Instructions => "value",
         // The empty group is always there, so `s0:name` is always posted.
         Kind::Schedules => "s0:name",
@@ -2489,7 +2503,16 @@ fn form_value(key: &str, kind: Kind, form: &HashMap<String, String>) -> UiResult
             Ok(n) if n.is_finite() => json!(n),
             _ => return Err(UiError::Invalid("Not saved: enter a number.".into())),
         },
-        Kind::Choice(_) | Kind::Login | Kind::NodeName => json!(get("value")),
+        Kind::Choice(_) | Kind::Login | Kind::NodeName | Kind::TagPattern | Kind::Environment => {
+            json!(get("value"))
+        }
+        Kind::Stages => json!(
+            untrimmed(form, key, "value")
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+        ),
         Kind::Labels => crate::settings::labels_from_lines(untrimmed(form, key, "value"))
             .map_err(|why| UiError::Invalid(format!("Not saved: {why}.")))?,
         Kind::Globs => crate::settings::globs_from_lines(untrimmed(form, key, "value"))

@@ -572,6 +572,20 @@ pub trait Store: Send + Sync {
         now: OffsetDateTime,
         unblock: Option<UnblockRule>,
     ) -> StoreResult<StagesApplied>;
+    /// Rewrites the project's `project_delivery` row from its effective Release and deploy
+    /// settings (`Effective::delivery`), resolved from the durable settings rows and config
+    /// files inside the same transaction as the write (on Postgres under the settings and
+    /// config locks, shared), then recomputes its delivering tasks as `set_project_delivery`
+    /// does (`updated_at` is `now`). So no value computed from older settings is ever
+    /// written. `None` when the row already holds those values and `force` is off: nothing is
+    /// written. A folded project writes its survivor's row; `NotFound` for an unknown one.
+    async fn sync_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        force: bool,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<StagesApplied>>;
 
     // ---- delivery: PR links and completion ----
 

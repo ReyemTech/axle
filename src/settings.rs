@@ -14,7 +14,10 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 
-use crate::domain::{Importance, PaneDriver, ProjectId, Severity};
+use crate::domain::{
+    DeliveryStage, DeploySource, Importance, PaneDriver, ProjectDelivery, ProjectId, ReleaseSource,
+    Severity,
+};
 
 /// Where a stored setting lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,6 +161,12 @@ pub enum Kind {
     Globs,
     /// `[{"id", "text", "reset_on_push"?}]`: extra PR verification checklist items.
     ChecklistItems,
+    /// A subset of the delivery stages, stored in stage order without repeats.
+    Stages,
+    /// A tag prefix glob (`crate::shared::signal::check_tag_pattern`), or blank for every tag.
+    TagPattern,
+    /// A deploy environment name (`crate::shared::signal::check_environment`).
+    Environment,
 }
 
 /// One registered key.
@@ -231,6 +240,9 @@ impl KeySpec {
             Kind::Labels => labels(v),
             Kind::Globs => globs(v),
             Kind::ChecklistItems => checklist_items(v),
+            Kind::Stages => stages(v),
+            Kind::TagPattern => tag_pattern(v),
+            Kind::Environment => environment(v),
         }
     }
 }
@@ -266,6 +278,11 @@ pub const REVIEW_REQUEST_AS_TIP: &str = "Some review bots, Codex among them, ign
      posted by an app or bot account. Posting with your own token makes them answer.";
 /// `delivery.auto_merge`: `shadow` records what auto-merge would do without merging.
 pub const AUTO_MERGE_MODES: &[&str] = &["off", "shadow", "on"];
+/// `delivery.release_source`: `auto` is `github_releases` for a `github.com` key, `generic`
+/// otherwise.
+pub const RELEASE_SOURCES: &[&str] = &["auto", "github_releases", "github_tags", "generic", "none"];
+/// `delivery.deploy_source`: `auto` as `RELEASE_SOURCES`.
+pub const DEPLOY_SOURCES: &[&str] = &["auto", "github_deployments", "generic", "none"];
 /// `delivery.auto_merge_guard`: what the follow-up guard does when the rate is too high.
 pub const AUTO_MERGE_GUARD_MODES: &[&str] = &["off", "warn", "pause"];
 /// The tiers `delivery.auto_merge_tiers` names.
@@ -356,7 +373,7 @@ pub const DEFAULT_AUTO_ACK_DAYS: u32 = 7;
 const MAX_PROJECT_KEY: usize = 300;
 
 /// Every key, in the order the Settings page lists them.
-pub static KEYS: [KeySpec; 94] = [
+pub static KEYS: [KeySpec; 99] = [
     KeySpec {
         key: "ui.default_view",
         label: "Default view",
@@ -896,6 +913,70 @@ pub static KEYS: [KeySpec; 94] = [
         gated: true,
         from_file: true,
         default: || json!(20),
+    },
+    KeySpec {
+        key: "delivery.stages",
+        label: "Delivery stages",
+        help: "The stages a task passes after its agent completes it: in_pr, merged, \
+               released and deployed, in that order; a task is done at the last one. None by \
+               default: a task is done when its agent completes it.",
+        kind: Kind::Stages,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!([]),
+    },
+    KeySpec {
+        key: "delivery.release_source",
+        label: "Release source",
+        help: "Where Axle learns a merged change was released: github_releases, github_tags, \
+               generic (axl report and the signed webhook only) or none. auto, the default, \
+               is GitHub releases for a github.com project and generic otherwise.",
+        kind: Kind::Choice(RELEASE_SOURCES),
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!("auto"),
+    },
+    KeySpec {
+        key: "delivery.tag_pattern",
+        label: "Tag prefix",
+        help: "Only tags and releases matching this prefix count (v*, web-v*): at most 64 \
+               characters of A-Z a-z 0-9 . _ / - with an optional * at the end. Blank, the \
+               default, counts every tag.",
+        kind: Kind::TagPattern,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!(""),
+    },
+    KeySpec {
+        key: "delivery.deploy_source",
+        label: "Deploy source",
+        help: "Where Axle learns a release was deployed: github_deployments, generic (axl \
+               report and the signed webhook only) or none. auto, the default, is GitHub \
+               deployments for a github.com project and generic otherwise.",
+        kind: Kind::Choice(DEPLOY_SOURCES),
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!("auto"),
+    },
+    KeySpec {
+        key: "delivery.required_environment",
+        label: "Required environment",
+        help: "The environment a deployment must reach for a task to count as deployed; \
+               production by default. At most 64 characters of A-Z a-z 0-9 . _ -.",
+        kind: Kind::Environment,
+        per_project: true,
+        enforced: true,
+        gated: false,
+        from_file: true,
+        default: || json!("production"),
     },
     KeySpec {
         key: "work.auto_start_peer_requests",
@@ -2650,6 +2731,34 @@ pub fn labels_from_lines(text: &str) -> Result<Value, String> {
     labels(&json!(out))
 }
 
+fn stages(v: &Value) -> Result<Value, String> {
+    let mut out = Vec::new();
+    for s in v.as_array().ok_or("must be a list of stages")? {
+        let stage = s
+            .as_str()
+            .and_then(|s| s.parse::<DeliveryStage>().ok())
+            .ok_or_else(|| format!("unknown stage {s}: use in_pr, merged, released or deployed"))?;
+        out.push(stage);
+    }
+    out.sort();
+    out.dedup();
+    Ok(json!(out.iter().map(|s| s.as_str()).collect::<Vec<_>>()))
+}
+
+fn tag_pattern(v: &Value) -> Result<Value, String> {
+    let s = v.as_str().ok_or("must be text")?.trim();
+    if !s.is_empty() {
+        crate::shared::signal::check_tag_pattern(s)?;
+    }
+    Ok(json!(s))
+}
+
+fn environment(v: &Value) -> Result<Value, String> {
+    let s = v.as_str().ok_or("must be text")?.trim();
+    crate::shared::signal::check_environment(s)?;
+    Ok(json!(s))
+}
+
 fn text(v: &Value, max: usize) -> Result<Value, String> {
     let s = v.as_str().map(str::trim).unwrap_or_default();
     if s.is_empty() {
@@ -3276,6 +3385,38 @@ impl Effective {
             .as_u64()
             .map_or(DEFAULT_AUTO_ACK_DAYS, |n| n as u32);
         (days > 0).then_some(days)
+    }
+
+    /// The five Release and deploy keys over `base` (the project's stored row, or
+    /// `ProjectDelivery::defaults`): what `project_delivery` should hold for it. `auto`, and a
+    /// GitHub source on a key that is not on `github.com`, resolve to GitHub for a
+    /// `github.com` key and generic otherwise, as the defaults do.
+    pub fn delivery(&self, project_key: &str, mut base: ProjectDelivery) -> ProjectDelivery {
+        let defaults = ProjectDelivery::defaults_for(base.project_id, project_key, base.updated_at);
+        let github = crate::shared::links::is_github_key(project_key);
+        let text = |key: &str| self.value(key).as_str().unwrap_or_default().to_string();
+        base.stages = self
+            .value("delivery.stages")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str()?.parse().ok())
+            .collect();
+        base.release_source = match text("delivery.release_source").parse() {
+            Ok(ReleaseSource::GithubReleases | ReleaseSource::GithubTags) if !github => {
+                defaults.release_source
+            }
+            Ok(r) => r,
+            Err(_) => defaults.release_source,
+        };
+        base.deploy_source = match text("delivery.deploy_source").parse() {
+            Ok(DeploySource::GithubDeployments) if !github => defaults.deploy_source,
+            Ok(d) => d,
+            Err(_) => defaults.deploy_source,
+        };
+        base.tag_pattern = Some(text("delivery.tag_pattern")).filter(|t| !t.is_empty());
+        base.required_environment = text("delivery.required_environment");
+        base
     }
 
     /// `delivery.allow_ui_merge`.
@@ -6150,7 +6291,7 @@ mod tests {
         let gated = KEYS.iter().filter(|s| s.gated).count();
         let never = KEYS.iter().filter(|s| !s.from_file).count();
         let plain = KEYS.iter().filter(|s| s.from_file && !s.gated).count();
-        assert_eq!((gated, never, plain), (42, 8, 44));
+        assert_eq!((gated, never, plain), (42, 8, 49));
         assert!(KEYS.iter().all(|s| s.from_file || !s.gated));
         for key in [
             "delivery.auto_merge_paused",
@@ -6290,5 +6431,69 @@ rev = "0123456789abcdef0123456789abcdef01234567"
             )
             .is_ok()
         );
+    }
+
+    /// `auto` resolves by the project key; explicit values and the text keys apply as set.
+    #[test]
+    fn delivery_keys_resolve_by_project_key() {
+        let at = time::macros::datetime!(2027-01-01 0:00 UTC);
+        let project = |key: &str| crate::domain::Project {
+            id: ProjectId::new(),
+            key: key.into(),
+            display_name: key.into(),
+            created_at: at,
+            local_host: None,
+            adopt_key: None,
+            source: crate::domain::ProjectSource::AgentCheckout,
+            hidden_at: None,
+            app_visible: None,
+        };
+        let (gh, local) = (project("github.com/acme/web"), project("local/mac/notes"));
+        let defaults = Effective::defaults();
+        let d = defaults.delivery(&gh.key, ProjectDelivery::defaults(&gh, at));
+        assert_eq!(d, ProjectDelivery::defaults(&gh, at));
+        let d = defaults.delivery(&local.key, ProjectDelivery::defaults(&local, at));
+        assert_eq!(d.release_source, ReleaseSource::Generic);
+        assert_eq!(d.deploy_source, DeploySource::Generic);
+
+        let user = [
+            row("delivery.stages", json!(["deployed", "in_pr", "in_pr"])),
+            row("delivery.release_source", json!("github_tags")),
+            row("delivery.tag_pattern", json!("v*")),
+            row("delivery.deploy_source", json!("none")),
+            row("delivery.required_environment", json!("prod")),
+        ];
+        let e = Effective::resolve(&user, None);
+        let d = e.delivery(&gh.key, ProjectDelivery::defaults(&gh, at));
+        assert_eq!(d.stages, [DeliveryStage::InPr, DeliveryStage::Deployed]);
+        assert_eq!(d.release_source, ReleaseSource::GithubTags);
+        assert_eq!(d.tag_pattern.as_deref(), Some("v*"));
+        assert_eq!(d.deploy_source, DeploySource::None);
+        assert_eq!(d.required_environment, "prod");
+        // A GitHub source off github.com is what `auto` gives there.
+        let d = e.delivery(&local.key, ProjectDelivery::defaults(&local, at));
+        assert_eq!(d.release_source, ReleaseSource::Generic);
+        assert_eq!(d.deploy_source, DeploySource::None);
+    }
+
+    #[test]
+    fn delivery_keys_validate_as_the_form() {
+        let p = SettingScope::Project(ProjectId::new());
+        assert!(check(p, "delivery.stages", &json!(["shipped"])).is_err());
+        assert_eq!(
+            check(p, "delivery.stages", &json!(["merged", "in_pr"]))
+                .unwrap()
+                .1,
+            json!(["in_pr", "merged"])
+        );
+        assert!(check(p, "delivery.tag_pattern", &json!("v*x*")).is_err());
+        assert_eq!(
+            check(p, "delivery.tag_pattern", &json!(" ")).unwrap().1,
+            json!("")
+        );
+        assert!(check(p, "delivery.required_environment", &json!("")).is_err());
+        assert!(check(p, "delivery.required_environment", &json!("a b")).is_err());
+        assert!(check(p, "delivery.release_source", &json!("github_deployments")).is_err());
+        assert!(check(p, "delivery.deploy_source", &json!("auto")).is_ok());
     }
 }

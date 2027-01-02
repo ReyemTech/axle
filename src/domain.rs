@@ -1432,11 +1432,16 @@ impl ProjectDelivery {
     /// The settings a project has before anyone configures it: no stages, and the sources
     /// that fit its key (GitHub for `github.com` keys, generic otherwise).
     pub fn defaults(project: &Project, now: OffsetDateTime) -> Self {
-        let github = crate::shared::links::is_github_key(&project.key);
+        Self::defaults_for(project.id, &project.key, now)
+    }
+
+    /// `defaults` for the project `id` with the key `key`.
+    pub fn defaults_for(id: ProjectId, key: &str, now: OffsetDateTime) -> Self {
+        let github = crate::shared::links::is_github_key(key);
         ProjectDelivery {
-            project_id: project.id,
+            project_id: id,
             stages: Vec::new(),
-            repo: crate::shared::links::repo_of_key(&project.key).map(|r| r.to_string()),
+            repo: crate::shared::links::repo_of_key(key).map(|r| r.to_string()),
             github_enabled: github,
             release_source: if github {
                 ReleaseSource::GithubReleases
@@ -1452,6 +1457,16 @@ impl ProjectDelivery {
             required_environment: "production".to_string(),
             updated_at: now,
         }
+    }
+
+    /// Whether `other` holds the same five Release and deploy fields (the ones the
+    /// `delivery.*` settings set).
+    pub fn same_release_fields(&self, other: &Self) -> bool {
+        self.stages == other.stages
+            && self.release_source == other.release_source
+            && self.tag_pattern == other.tag_pattern
+            && self.deploy_source == other.deploy_source
+            && self.required_environment == other.required_environment
     }
 
     /// The final enabled stage, where a task becomes `done`.

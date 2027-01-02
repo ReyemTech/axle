@@ -802,6 +802,47 @@ impl SqliteStore {
         Ok(applied)
     }
 
+    pub(super) async fn sync_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        force: bool,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<StagesApplied>> {
+        let in_scope = self.db.scope();
+        // One writer at a time: the settings, files and row read here stay as read.
+        let mut tx = self.db.write().await?;
+        let project = live_project(&mut tx, in_scope, project).await?;
+        let key: String =
+            sqlx::query_scalar("SELECT key FROM projects WHERE scope_id = ?1 AND id = ?2")
+                .bind(in_scope)
+                .bind(project.to_string())
+                .fetch_one(&mut *tx)
+                .await?;
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            delivery_cols!(),
+            " FROM project_delivery WHERE scope_id = ?1 AND project_id = ?2"
+        ))
+        .bind(in_scope)
+        .bind(project.to_string())
+        .fetch_optional(&mut *tx)
+        .await?
+        .as_ref()
+        .map(delivery_from)
+        .transpose()?;
+        let effective = Self::project_effective(&mut tx, in_scope, &project.to_string()).await?;
+        let Some(d) = crate::store::synced_delivery(&effective, project, &key, row, now, force)
+        else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        upsert_delivery(&mut tx, in_scope, &d).await?;
+        let applied = apply_project_delivery(&mut tx, in_scope, &d, None, unblock).await?;
+        tx.commit().await?;
+        Ok(Some(applied))
+    }
+
     pub(super) async fn resume_late_links(
         &self,
         host: &str,

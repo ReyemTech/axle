@@ -2466,6 +2466,19 @@ impl Store for PausingStore {
             .await
     }
 
+    async fn sync_project_delivery(
+        &self,
+        project: ProjectId,
+        now: OffsetDateTime,
+        force: bool,
+        unblock: Option<UnblockRule>,
+    ) -> StoreResult<Option<StagesApplied>> {
+        self.before("sync_project_delivery").await;
+        self.inner
+            .sync_project_delivery(project, now, force, unblock)
+            .await
+    }
+
     async fn link_pr(&self, req: &LinkPrRequest) -> StoreResult<LinkOutcome> {
         self.before("link_pr").await;
         self.inner.link_pr(req).await
