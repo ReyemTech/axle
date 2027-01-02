@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use secrecy::ExposeSecret;
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 
 use crate::clock::Clock;
 use crate::delivery::github::credentials::SecretToken;
@@ -23,9 +23,9 @@ use crate::service::tasks::TaskService;
 use crate::shared::fleet as wire;
 use crate::shared::links::{RepoRef, is_github_key};
 use crate::store::{
-    ClaimOffer, FleetNode, FleetRun, HeartbeatReport, LOG_CAP_BYTES, NewRun, QueueRefusal,
-    RUN_TOKEN_GRACE, RunFilter, RunFinish, RunGithubToken, RunOutcome, RunPurpose, RunStatus,
-    Store, StoreError, run_short,
+    ClaimOffer, FleetNode, FleetRun, HeartbeatReport, LOG_CAP_BYTES, NewRun, NodeStatus,
+    QueueRefusal, RUN_TOKEN_GRACE, RunFilter, RunFinish, RunGithubToken, RunOutcome, RunPurpose,
+    RunStatus, Store, StoreError, run_short,
 };
 
 /// A cached run token is handed out again only while it has this much life left.
@@ -63,6 +63,96 @@ pub struct FleetService {
     pub(super) secret_key: Option<SecretKey>,
     /// The fleet policy's limits (`FleetPolicy`); no limits by default.
     lifecycle: Arc<crate::service::lifecycle::Lifecycle>,
+}
+
+/// A harness's name in words.
+pub fn harness_name(h: &str) -> &str {
+    match h {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        other => other,
+    }
+}
+
+/// A run's status as a signal aspect and its word.
+pub fn run_state(s: RunStatus) -> (&'static str, &'static str) {
+    match s {
+        RunStatus::Queued => ("queued", "Queued"),
+        RunStatus::Claimed => ("live", "Claimed"),
+        RunStatus::Preparing => ("live", "Preparing"),
+        RunStatus::Running => ("live", "Running"),
+        RunStatus::Finished => ("done", "Finished"),
+        RunStatus::Failed => ("blocked", "Failed"),
+        RunStatus::Lost => ("blocked", "Lost: its node went quiet"),
+        RunStatus::Cancelled => ("cancelled", "Cancelled"),
+        RunStatus::TimedOut => ("blocked", "Timed out"),
+    }
+}
+
+/// Why a queued run waits, from the nodes as they are (`Need::RunUnclaimed`).
+pub fn unclaimed_reason(
+    run: &FleetRun,
+    nodes: &[FleetNode],
+    vault: &VaultBindings,
+    now: OffsetDateTime,
+) -> String {
+    let live: Vec<&FleetNode> = nodes
+        .iter()
+        .filter(|n| n.status != NodeStatus::Removed && run.placeable_on(n))
+        .collect();
+    if let Some(selector) = run.selector()
+        && live.is_empty()
+    {
+        return format!("No node matches its selector ({selector})");
+    }
+    let harness = harness_name(&run.harness);
+    if !live.iter().any(|n| n.online(now)) {
+        return "No node is online".to_string();
+    }
+    let offering: Vec<&&FleetNode> = live
+        .iter()
+        .filter(|n| n.harnesses.iter().any(|h| h.name == run.harness))
+        .collect();
+    if offering.is_empty() {
+        return format!("No node offers {harness}");
+    }
+    if offering.iter().all(|n| n.status == NodeStatus::Draining) {
+        return format!("Every node that offers {harness} is draining");
+    }
+    let ready = |n: &FleetNode| {
+        n.harnesses
+            .iter()
+            .any(|h| h.name == run.harness && harness_ready(n.id, h, vault))
+    };
+    // Kubernetes nodes cannot sign in: when only they offer it, ask for a key alone.
+    let keys_only = offering.iter().all(|n| n.is_k8s());
+    if !offering.iter().any(|n| ready(n)) {
+        if keys_only {
+            return format!(
+                "{harness} needs an API key on every node that offers it: Bind an API key to \
+                 it in Provider API credentials on the Fleet page"
+            );
+        }
+        return format!("{harness} needs sign-in or an API key on every node that offers it");
+    }
+    if !offering.iter().any(|n| n.online(now)) {
+        return format!("No node that offers {harness} is online");
+    }
+    // Each condition holds on some node, but maybe not all on one.
+    let eligible = offering
+        .iter()
+        .any(|n| n.online(now) && n.status == NodeStatus::Active && ready(n));
+    if !eligible {
+        if keys_only {
+            return format!(
+                "No node that offers {harness} is online, taking runs and on an API key"
+            );
+        }
+        return format!(
+            "No node that offers {harness} is online, taking runs and signed in or on an API key"
+        );
+    }
+    "Every node that offers it is busy".to_string()
 }
 
 /// The outcome of a run that ended, from its task as read after it ended (plan §5.3).

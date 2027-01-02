@@ -1,8 +1,9 @@
 //! Keeping the GitHub App's settings in sync with what Axle asks for
 //! (`delivery::github::app_sync`): the check behind `axl github app sync`
 //! (`POST /v1/admin/github/app/sync`) and the server's own check, at start and daily, whose
-//! drift shows as Needs you cards (`ui::github_app`: the App's settings for the server admin,
-//! one per installation for the scope that bound it) and on the Engine page's Health tab.
+//! drift shows as Needs you cards (`service::github_app_checklist`: the App's settings for
+//! the server admin, one per installation for the scope that bound it) and on the Engine
+//! page's Health tab.
 //!
 //! What the server can change itself is the App's webhook configuration
 //! (`PATCH /app/hook/config`), and only when asked (`apply`). Permissions and events can

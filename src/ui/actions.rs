@@ -1959,78 +1959,23 @@ async fn hide_one(state: &AppState, form: &HideForm) -> UiResult<(Response, supe
     Ok((back_to_needs(&form.back), need))
 }
 
-/// Snoozes (`hide_for`: a `needs::SNOOZES` preset) or dismisses (`dismiss`) the Needs you
-/// card `key` while it is still the situation `fingerprint` the human saw (409 otherwise),
-/// recording it in the history of the task it is about. The card's kind. Shared by the UI
-/// and `POST /v1/operator/needs/hide`.
-pub(crate) async fn hide_card(
+/// `service::needs::hide_card`, then the shared counts are stale: the open tabs get new ones.
+async fn hide_card(
     state: &AppState,
     key: &str,
     fingerprint: &str,
     hide_for: &str,
 ) -> UiResult<super::needs::Need> {
-    use super::needs::{Need, card_by_key, local_minute, snooze_until};
-    let until = match hide_for {
-        "dismiss" => None,
-        preset => Some(
-            snooze_until(&*state.clock, preset)
-                .ok_or_else(|| UiError::Invalid("Snooze for 1h, 4h, tomorrow or 1w.".into()))?,
-        ),
-    };
-    // Only this card is built (its own builder, its own tasks), not every card.
-    let card = card_by_key(state, key)
-        .await?
-        .ok_or_else(|| UiError::Conflict("That card no longer needs you.".into()))?;
-    if card.fingerprint != fingerprint {
-        return Err(UiError::Conflict(
-            "That card changed since the page showed it; look at it again.".into(),
-        ));
-    }
-    if until.is_none() && card.need == Need::Reply {
-        return Err(UiError::Invalid(
-            "A reply is archived, not dismissed: use Archive, or snooze it.".into(),
-        ));
-    }
-    let now = state.clock.now();
-    let note = match until {
-        Some(u) => format!(
-            "Snoozed in Needs you ({}) until {}",
-            card.need.label(),
-            local_minute(&*state.clock, u)
-        ),
-        None => format!(
-            "Dismissed from Needs you ({}) until its situation changes",
-            card.need.label()
-        ),
-    };
-    let event = card.about.map(|task| crate::domain::TaskEvent {
-        id: uuid::Uuid::now_v7(),
-        task_id: task,
-        at: now,
-        actor: Actor::Human,
-        kind: crate::domain::TaskEventKind::NeedsYouHidden,
-        note: Some(note),
-        payload: Some(serde_json::json!({
-            "card": card.key,
-            "need": card.need.key(),
-            "until": until.and_then(|u| u.format(&time::format_description::well_known::Rfc3339).ok()),
-        })),
-    });
-    state
-        .store
-        .set_needs_you_hide(
-            &crate::store::NeedsYouHide {
-                card_key: card.key.clone(),
-                fingerprint: card.fingerprint.clone(),
-                until,
-                created_at: now,
-            },
-            event.as_ref(),
-        )
-        .await?;
-    // A hide publishes no event: the shared counts are stale and the open tabs get new ones.
+    use crate::service::needs::HideError;
+    let need = crate::service::needs::hide_card(&state.needs_ctx(), key, fingerprint, hide_for)
+        .await
+        .map_err(|e| match e {
+            HideError::Invalid(m) => UiError::Invalid(m),
+            HideError::Conflict(m) => UiError::Conflict(m),
+            HideError::Store(e) => e.into(),
+        })?;
     state.ui.pulse.invalidate();
-    Ok(card.need)
+    Ok(need)
 }
 
 #[derive(Deserialize)]
@@ -2073,44 +2018,9 @@ async fn unhide_one(state: &AppState, form: &UnhideForm) -> UiResult<Response> {
     Ok(back_to_needs(&form.back))
 }
 
-/// Shows the snoozed or dismissed card `key` again now, recording it in the history of the
-/// task it is about. Nothing to undo is not an error. Shared by the UI and
-/// `POST /v1/operator/needs/unhide`.
-pub(crate) async fn unhide_card(state: &AppState, key: &str) -> UiResult<()> {
-    let Some(hide) = state
-        .store
-        .needs_you_hides()
-        .await?
-        .into_iter()
-        .find(|h| h.card_key == key)
-    else {
-        return Ok(());
-    };
-    let card = super::needs::card_by_key(state, &hide.card_key).await?;
-    let event = card.as_ref().and_then(|c| {
-        let task = c.about?;
-        Some(crate::domain::TaskEvent {
-            id: uuid::Uuid::now_v7(),
-            task_id: task,
-            at: state.clock.now(),
-            actor: Actor::Human,
-            kind: crate::domain::TaskEventKind::NeedsYouRestored,
-            note: Some(format!(
-                "{} in Needs you ({})",
-                if hide.until.is_some() {
-                    "Unsnoozed"
-                } else {
-                    "Restored"
-                },
-                c.need.label()
-            )),
-            payload: Some(serde_json::json!({ "card": c.key, "need": c.need.key() })),
-        })
-    });
-    state
-        .store
-        .clear_needs_you_hide(&hide.card_key, event.as_ref())
-        .await?;
+/// `service::needs::unhide_card`, then the shared counts are stale.
+async fn unhide_card(state: &AppState, key: &str) -> UiResult<()> {
+    crate::service::needs::unhide_card(&state.needs_ctx(), key).await?;
     state.ui.pulse.invalidate();
     Ok(())
 }

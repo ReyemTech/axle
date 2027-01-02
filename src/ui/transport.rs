@@ -488,7 +488,7 @@ async fn compute(state: &AppState, live: Option<StampedLive>) -> UiResult<Snapsh
     let at = Instant::now();
     let clock_at = state.clock.now();
     let mut labels = Labels::load(&*state.store).await?.with_live(live);
-    let needs = Needs::load(state, &mut labels).await?;
+    let needs = Needs::load(&state.needs_ctx(), &mut labels).await?;
     // The inbox's unread count and the Chat tab's, in one read.
     let counts = state.store.human_unread_counts().await?;
     let pulse = pulse_with(state, &mut labels, needs.len(), counts.chat).await?;

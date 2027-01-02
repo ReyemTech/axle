@@ -21,21 +21,8 @@ use crate::service::messages::{MessageError, NewMessage};
 use crate::service::tasks::{BulkAction, BulkOutcome, Caller, HumanTask, TaskError, bulk_ids};
 use crate::settings::SettingScope;
 use crate::store::{InboxFilter, StoreError, TaskFilter, UsageFilter, UsageGroup};
-use crate::ui::views::UiError;
 
 pub(super) type ApiResult<T> = Result<Json<T>, ApiError>;
-
-impl From<UiError> for ApiError {
-    fn from(e: UiError) -> Self {
-        match e {
-            UiError::NotFound(m) => ApiError::new(StatusCode::NOT_FOUND, m),
-            UiError::Invalid(m) => ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, m),
-            UiError::BadRequest(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
-            UiError::Conflict(m) => ApiError::new(StatusCode::CONFLICT, m),
-            UiError::Internal(m) => ApiError::internal(m),
-        }
-    }
-}
 
 fn conflict(code: &str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code)
@@ -439,13 +426,13 @@ pub(super) async fn checks(
 }
 
 pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
-    let cards = crate::ui::needs::shown(&state)
+    let cards = crate::service::needs::shown(&state.needs_ctx())
         .await
         .map_err(ApiError::internal)?;
     let mut needs = Vec::with_capacity(cards.len());
     for c in cards {
         let pending_spec_change = match (c.need, c.subject.or(c.about)) {
-            (crate::ui::needs::Need::ApproveSpecChange, Some(id)) => {
+            (crate::service::needs::Need::ApproveSpecChange, Some(id)) => {
                 match state.store.get_task(id).await.map_err(ApiError::internal)? {
                     Some(task) => {
                         crate::service::task_page::pending_spec_change(&*state.store, &task)
@@ -463,7 +450,7 @@ pub(super) async fn needs(State(state): State<AppState>) -> ApiResult<Needs> {
             NeedView {
                 need: c.need.key().into(),
                 label: c.need.label().into(),
-                decision: c.class == crate::ui::needs::Class::Decision,
+                decision: c.class == crate::service::needs::Class::Decision,
                 task_id: c.subject.or(c.about).map(|t| t.to_string()),
                 project_key: c.project.map(|p| p.key),
                 key: c.key,
@@ -1801,12 +1788,16 @@ pub(super) async fn needs_hide(
     b: Result<Json<NeedsHide>, JsonRejection>,
 ) -> ApiResult<Done> {
     let b = body(b)?;
-    crate::ui::actions::hide_card(&state, &b.key, &b.fingerprint, &b.hide_for)
+    use crate::service::needs::HideError;
+    crate::service::needs::hide_card(&state.needs_ctx(), &b.key, &b.fingerprint, &b.hide_for)
         .await
         .map_err(|e| match e {
-            UiError::Conflict(_) => conflict("card_changed"),
-            e => e.into(),
+            HideError::Conflict(_) => conflict("card_changed"),
+            HideError::Invalid(m) => invalid(m),
+            HideError::Store(e) => ApiError::internal(e),
         })?;
+    // A hide publishes no event: the shared counts are stale and the open tabs get new ones.
+    state.ui.pulse.invalidate();
     Ok(Json(Done { ok: true }))
 }
 
@@ -1814,7 +1805,10 @@ pub(super) async fn needs_unhide(
     State(state): State<AppState>,
     b: Result<Json<NeedsUnhide>, JsonRejection>,
 ) -> ApiResult<Done> {
-    crate::ui::actions::unhide_card(&state, &body(b)?.key).await?;
+    crate::service::needs::unhide_card(&state.needs_ctx(), &body(b)?.key)
+        .await
+        .map_err(ApiError::internal)?;
+    state.ui.pulse.invalidate();
     Ok(Json(Done { ok: true }))
 }
 

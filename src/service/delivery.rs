@@ -11,6 +11,7 @@ pub mod followup;
 pub mod github;
 pub mod hooks;
 pub mod landing;
+pub mod main_red;
 pub mod merge;
 pub mod merge_guard;
 pub mod owner_merge;
