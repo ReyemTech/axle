@@ -91,7 +91,7 @@ export function Combobox({
 }
 
 /** An option's label, its lead muted and the rest bold, then its hint. */
-function OptionLabel({ option: { label, lead, hint } }: { option: Option }) {
+export function OptionLabel({ option: { label, lead, hint } }: { option: Option }) {
   const split = lead !== undefined && label.startsWith(lead);
   return (
     <span className="flex min-w-0 items-baseline gap-sm">

@@ -207,7 +207,7 @@ TanStack Query caches and re-reads, which is the server's own rule for events:
 | Event | Invalidate |
 |---|---|
 | `task.changed` | that task, task lists, board, needs, stats |
-| `message.created` | inbox, chats, that task's thread, stats |
+| `message.created` | inbox, chats, that task's thread, stats, needs |
 | `request.created`, `request.decided` | needs, that task |
 | `settings.changed` | settings, autonomy |
 | `delivery.health_changed` | needs, engine health |

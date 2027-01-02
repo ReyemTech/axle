@@ -138,6 +138,7 @@ while you type in a field and while another dialog is open.
 | `g` `b` | Board |
 | `g` `l` | Backlog |
 | `g` `a` | Activity |
+| `g` `c` | Chat |
 | `g` `u` | Usage |
 | `g` `m` | Metrics |
 | `g` `e` | Engine |
@@ -659,7 +660,8 @@ classic. Today that is **Usage** (`/ui/usage`).
   page's **Open the classic page** links there). Classic pages stay until their React page
   has shipped two releases.
 - **Shell.** The server renders the page around the app: your session's CSRF token in
-  `<meta name="csrf-token">`, the owner's theme (`data-theme`) and your card density
+  `<meta name="csrf-token">`, the remembered project scope in `<meta name="axl-scope">`
+  (empty for All projects), `<meta name="axl-logout">` when the UI has a sign-in, the owner's theme (`data-theme`) and your card density
   (`data-density`, from the Board's Detailed/Compact choice) on `<html>`, so nothing flashes,
   and the bundle at hashed, immutable URLs under `/ui/static/react/`. It has no inline script,
   so the page CSP is the classic pages' own.
@@ -673,6 +675,50 @@ classic. Today that is **Usage** (`/ui/usage`).
   a migrated page then says "React UI not built" and links to its classic page. Build the UI
   with `just ui-check` or `npm ci && npm run build` in `ui/` and rebuild axl. Releases, the
   Docker image and the crates.io package always carry it (`AXL_REQUIRE_UI=1`).
+- **Top bar.** Every React page has the same navy bar. From 1024 px wide, left to right:
+  the logo, **Scope: All projects** (or `org › repo`), the six sections (Needs you, Backlog
+  and Chat with their counts), **More** (Insights, Admin, **Keyboard shortcuts**, and **Log
+  out** when the UI has a sign-in), **Search or jump** with its key, the counts (**N need
+  you**, **N blocked**, **N unread**, each a link, for every project whatever the scope), and
+  **Display**. The counts come from the operator API's `needs` and `stats`, re-read on each
+  event that touches them and when the tab regains focus; Needs you is also re-read every
+  minute while the tab is visible, so a snooze running out shows within a minute; **live** and
+  **autonomy held** and the Wake-ups switch are on the classic bar only for now.
+- **Scope.** The Scope button opens the project list in a dialog: **All projects** first,
+  then every project as `org › repo`, searchable by org, repository, name or key (hidden
+  projects are left out unless one is the scope). Choosing switches at once: it sets the
+  same cookie as the classic picker (`POST /ui/scope`), so classic pages follow it, and the
+  page re-reads its data.
+- **Display.** Offers only the switches that change something: the two other themes
+  ("Use the dark theme", "Follow the system theme") and the other density. The theme is the
+  owner's `ui.theme` setting, as on Settings; the density is this browser's card density
+  cookie, as the Board's Detailed/Compact switch sets it. The page changes at once; if the
+  theme cannot be saved, a toast says so and the page goes back.
+- **Search or jump.** `⌘K` / `Ctrl K` or the bar's button. Before you type it lists every
+  page (with its `g` key); typing narrows the pages, offers matching projects under
+  **Project scope** (choosing one switches the scope), and searches task titles in the
+  current scope (`tasks?title=`, from two letters). A short id (`axl-1a2b3c4d` or its 8
+  digits) offers **Find task axl-…**, which opens the classic search for it. Arrow keys move,
+  `Enter` opens (from the field, the first result), `Esc` closes and puts focus back.
+  `?` lists the shortcuts; `g` and a key goes to a page, as on the classic pages. They wait
+  while you type in a field or a dialog is open. `/`, `j` `k` and `⌘ Enter` come with the
+  React pages that have a filter, a list or a form.
+- **Live updates.** Each React page holds one event stream (`/ui/api/v1/operator/events`).
+  An event re-reads only what it touches (a task change: that task, the lists, Needs you and
+  the counts; a message: the inbox, the chats, the threads, Needs you and the counts; and so on), a
+  burst at most once per quarter second. If the connection drops, a line under the bar says
+  **Live updates paused: reconnecting**; it reconnects by itself (backing off to every 30
+  seconds) and then re-reads everything. After you log out in another tab the page goes to
+  the login page.
+- **Not signed in.** When the page cannot read anything (the session ended, or the preview
+  has no token), the page's place says **Not signed in**, why, and what to do (**Sign in**,
+  or how to give the preview a token) instead of showing errors; the counts read **Counts
+  unavailable**.
+- **Phone.** Below 1024 px the bar is one row, the logo, **Search or jump** and **Menu**,
+  with the counts in a second row that always stays. **Menu** opens a sheet with the scope,
+  every section (with counts), the Display switches, Keyboard shortcuts and Log out. Search
+  or jump and the scope list fill the screen, the field at the top so the on-screen
+  keyboard never covers it or the first results.
 - **Small screens.** From 360 px up the React pages are one column; a page's actions collapse
   to its primary action plus **More actions**; dialogs become bottom sheets below 640 px;
   tables become one card per row; charts stretch to the width. A touch screen gets 44 px

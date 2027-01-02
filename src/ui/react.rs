@@ -35,6 +35,10 @@ use crate::http::{ApiError, AppState};
 struct ReactShell<'a> {
     title: &'a str,
     csrf: &'a str,
+    /// The remembered project scope's id (the classic top bar's cookie); empty: All projects.
+    scope: String,
+    /// Whether the UI has a sign-in, so the top bar offers Log out.
+    logout: bool,
     /// `data-theme`: `light` or `dark`; `None` follows the system.
     theme: Option<&'static str>,
     /// `data-density`: `compact` or `comfortable`.
@@ -102,6 +106,8 @@ async fn shell(
     let page = ReactShell {
         title,
         csrf: &session.csrf,
+        scope: session.scope.map(|id| id.to_string()).unwrap_or_default(),
+        logout: session.logout,
         theme: matches!(theme, "light" | "dark").then_some(theme),
         density: if compact { "compact" } else { "comfortable" },
         built: REACT_BUILT,

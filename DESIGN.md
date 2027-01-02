@@ -517,6 +517,9 @@ React components (`ui/src/components/`; primitives in `ui/`, the named rules onc
 | `StatGrid` | `patterns/stat-grid.tsx` | Labelled figures (the counters), exact values written under them; two columns on a phone |
 | `BarChart` | `patterns/bar-chart.tsx` | Bars against the largest value in SVG that stretches to its container, named with its sum; the figures are on the page beside it |
 | `SelectField` | `patterns/select-field.tsx` | A labelled choice of a few fixed options (a page's filter) |
+| `Shell`, `TopBar` | `patterns/shell/` | The one React page frame: the navy bar (logo, **Scope**, sections with counts, **More**, **Search or jump**, the counts as words beside glyphs, **Display**), one row plus a counts row and a **Menu** sheet below 1024px; the palette, the shortcut list and their keys; a **Not signed in** panel in place of a page that cannot read |
+| `ScopePicker`, `Palette` | `patterns/shell/scope-picker.tsx`, `patterns/shell/palette.tsx` | The project scope (the ProjectPicker's `org › repo` groups after **All projects**) and Search or jump, both in a `CommandDialog` |
+| `CommandDialog` | `ui/command.tsx` | A search field over a list in a dialog (inline Combobox): arrow keys, `Enter` picks, `Esc` closes; full screen under 640px with the field at the top for the on-screen keyboard |
 | `Dialog`, `Sheet`, `Tooltip`, `Button` | `ui/dialog.tsx`, `ui/tooltip.tsx`, `ui/button.tsx` | Modals that are bottom sheets on a phone; tooltips on hover, focus and tap; 44px on a touch pointer |
 
 Hints (`.hint`) are muted 12px text, never a box. A warning that needs a box is a

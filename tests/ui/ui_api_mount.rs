@@ -205,6 +205,9 @@ async fn ui_api_mount_shell_carries_the_token_theme_density_and_bundle() {
     assert_eq!(page.attrs("html", "data-density"), ["compact"]);
     // Theme "system" (the default) sets no attribute; the CSS follows the system.
     assert!(page.attrs("html", "data-theme").is_empty());
+    // All projects (no scope cookie) is an empty scope; a sign-in offers Log out.
+    assert_eq!(page.attrs("meta[name=axl-scope]", "content"), [""]);
+    assert_eq!(page.attrs("meta[name=axl-logout]", "content"), ["1"]);
     let css = page.attrs("link[rel=stylesheet]", "href");
     assert_eq!(css.len(), 1);
     assert!(css[0].starts_with("/ui/static/react/app.") && css[0].ends_with(".css"));
@@ -264,4 +267,27 @@ async fn ui_api_mount_kill_switch_serves_the_classic_page() {
     let page = off.get("/ui/usage", Some(&cookie)).await;
     assert!(!page.body.contains(r#"<div id="root">"#));
     assert!(page.text().contains("API-equivalent cost"));
+}
+
+#[tokio::test]
+async fn ui_api_mount_shell_names_the_remembered_scope() {
+    let app = react_app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let (cookie, csrf) = signed_in(&app).await;
+    let pid = infra.agent.project_id.unwrap();
+    // The React scope switch posts the same classic form the top bar does.
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &pid.to_string())]),
+        "http://localhost/ui/usage",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let page = app.get("/ui/usage", Some(&scoped)).await;
+    assert_eq!(
+        page.attrs("meta[name=axl-scope]", "content"),
+        [pid.to_string()]
+    );
 }

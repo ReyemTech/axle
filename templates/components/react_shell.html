@@ -1,4 +1,5 @@
-{#- The React UI's page (src/ui/react.rs): the session's CSRF token, the owner's theme and the
+{#- The React UI's page (src/ui/react.rs): the session's CSRF token, the remembered project
+    scope (a project id, empty for All projects), whether it offers Log out, the owner's theme and the
     viewer's density on <html> (as the classic shell sets them), and the hashed bundle. No
     inline script: the page CSP holds. Without a built bundle, #root says how to build it. -#}
 <!doctype html>
@@ -8,7 +9,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <meta name="csrf-token" content="{{ csrf }}">
-<title>{{ title }} · axle</title>
+<meta name="axl-scope" content="{{ scope }}">
+{% if logout %}<meta name="axl-logout" content="1">
+{% endif %}<title>{{ title }} · axle</title>
 <link rel="stylesheet" href="{{ crate::ui::assets::url("react/app.css") }}">
 <link rel="icon" href="{{ crate::ui::assets::url("brand/favicon.svg") }}" type="image/svg+xml">
 <link rel="icon" href="{{ crate::ui::assets::url("brand/favicon-32.png") }}" type="image/png" sizes="32x32">

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { json } from "@/test/render";
-import { ApiError, createApi, csrfToken, unwrap } from "./client";
+import { ApiError, classicRequest, createApi, csrfToken, unwrap } from "./client";
 
 const base = "http://localhost/ui/api";
 
@@ -50,5 +50,50 @@ describe("api client", () => {
     const bare = capture(new Response(null, { status: 401, statusText: "Unauthorized" }));
     const r = await bare.api.GET("/v1/operator/wake-pause");
     expect(() => unwrap(r)).toThrow("401 Unauthorized");
+  });
+});
+
+describe("signed out", () => {
+  it("reads the login page a signed-out request was sent to as a 401", async () => {
+    const page = new Response("<html>", { headers: { "Content-Type": "text/html" } });
+    Object.defineProperty(page, "redirected", { value: true });
+    Object.defineProperty(page, "url", { value: "http://localhost/ui/login" });
+    const api = createApi({ baseUrl: base, fetch: () => Promise.resolve(page) });
+    const res = await api.GET("/v1/operator/me");
+    expect(res.response.status).toBe(401);
+    expect(() => unwrap(res)).toThrow(new ApiError(401, "Not signed in"));
+  });
+});
+
+describe("classicRequest", () => {
+  it("posts a form with the CSRF header and does not follow the redirect", async () => {
+    document.head.innerHTML = '<meta name="csrf-token" content="t0k">';
+    const send = vi.fn().mockResolvedValue({ type: "opaqueredirect", ok: false, status: 0 });
+    await classicRequest("/ui/scope", { project: "p1" }, send);
+    expect(send).toHaveBeenCalledWith("/ui/scope", {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "manual",
+      headers: {
+        "X-CSRF-Token": "t0k",
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: "project=p1",
+    });
+  });
+
+  it("sends a plain GET, and a refusal is an ApiError", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValue({ type: "basic", ok: false, status: 403, statusText: "Forbidden" });
+    await expect(classicRequest("/ui/board/density?set=compact", undefined, send)).rejects.toThrow(
+      new ApiError(403, "403 Forbidden")
+    );
+    expect(send).toHaveBeenCalledWith("/ui/board/density?set=compact", {
+      method: "GET",
+      credentials: "same-origin",
+      redirect: "manual",
+      headers: {},
+    });
   });
 });
