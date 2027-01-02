@@ -24,6 +24,12 @@ test("Chat has no axe violations @axe", async ({ page, request }) => {
   expect(await scan(page)).toEqual([]);
 });
 
+test("Backlog has no axe violations @axe", async ({ page }) => {
+  await open(page, "/ui/backlog");
+  await expect(page.getByRole("heading", { name: /Nothing in the backlog|Parked/ })).toBeVisible();
+  expect(await scan(page)).toEqual([]);
+});
+
 for (const theme of ["Light", "Dark"]) {
   test(`the gallery in the ${theme.toLowerCase()} theme has no axe violations @axe`, async ({
     page,

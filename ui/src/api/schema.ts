@@ -21,6 +21,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/backlog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The backlog in sections, rows and subtasks, in backlog order */
+        get: operations["get_operator_backlog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/backlog/bulk": {
         parameters: {
             query?: never;
@@ -1061,6 +1078,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/operator/tasks/{id}/rank": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Move a backlog task among its siblings, or clear its rank */
+        post: operations["post_operator_tasks__id__rank"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/operator/tasks/{id}/recheck": {
         parameters: {
             query?: never;
@@ -1358,6 +1392,70 @@ export interface components {
         /** @description `GET /v1/operator/autonomy`: each project's autonomy, as `GET /v1/autonomy`. */
         Autonomy: {
             projects: unknown[];
+        };
+        /** @description The backlog: a section per project, in the order of the projects' names. */
+        Backlog: {
+            sections: components["schemas"]["BacklogSection"][];
+        };
+        /** @description A blocker of a backlog row. */
+        BacklogBlocker: {
+            id: string;
+            /** @description The blocker is itself still in the backlog. */
+            in_backlog: boolean;
+        };
+        /** @description An epic's progress: how many of its subtasks left the backlog. */
+        BacklogEpic: {
+            /** Format: uint */
+            started: number;
+            /** Format: uint */
+            total: number;
+        };
+        /** @description One row of the backlog, as the classic page shows it. */
+        BacklogRow: {
+            blockers: components["schemas"]["BacklogBlocker"][];
+            /** @description Plan this applies (in the backlog, no approved plan). */
+            can_plan: boolean;
+            /** @description An epic's subtasks, the parked ones first in backlog order. */
+            children: components["schemas"]["BacklogRow"][];
+            /** @description Who created it: `you` or `harness@host`. */
+            created_by: string;
+            /** @description The doc names it links. */
+            docs: string[];
+            /** @description Move down's place; absent at the bottom. */
+            down?: components["schemas"]["RankMove"] | (null);
+            /** @description For a task with subtasks. */
+            epic?: components["schemas"]["BacklogEpic"] | (null);
+            /**
+             * Format: uint
+             * @description Of those, how many wait on a blocker still in the backlog.
+             */
+            gated: number;
+            /** @description Axle parked it here: agents kept releasing it with no work. */
+            parked_by_axle: boolean;
+            /** @description The plan in words ("No plan", "Plan approved", "Plan waiting for you", …). */
+            plan: string;
+            /** @description Sent to be planned only (a plan-first request from the backlog). */
+            plan_only: boolean;
+            /** @description In the backlog: it may be ranked, started or planned (and selected for bulk). */
+            rankable: boolean;
+            /** @description It has a rank the owner set (Clear rank applies). */
+            ranked: boolean;
+            /**
+             * Format: uint
+             * @description How many tasks Start moves (0: Start does not apply).
+             */
+            starts: number;
+            task: components["schemas"]["TaskView"];
+            /** @description Move up's place; absent at the top. */
+            up?: components["schemas"]["RankMove"] | (null);
+        };
+        /** @description One project's backlog. */
+        BacklogSection: {
+            /** @description Started epics with subtasks still parked, and tasks being planned from the backlog. */
+            active: components["schemas"]["BacklogRow"][];
+            project_id: string;
+            /** @description The parked top-level items, in backlog order (ranked first, then oldest first). */
+            rows: components["schemas"]["BacklogRow"][];
         };
         /** @description A blocked task's block (`TaskView::block`). */
         BlockView: {
@@ -2246,6 +2344,11 @@ export interface components {
             position?: number | null;
             task: components["schemas"]["TaskView"];
         };
+        /** @description Where Move up or Move down puts a row: between these two tasks (`None`: an end). */
+        RankMove: {
+            after?: string | null;
+            before?: string | null;
+        };
         /** @description One link between the task and another. */
         RelatedView: {
             /** @description `relates`, `follow-up`, `duplicate` or `blocked-by`, as stored. */
@@ -2328,6 +2431,30 @@ export interface components {
         SetPriority: {
             /** @description `low`, `normal`, `high` or `urgent`. */
             priority: string;
+        };
+        /** @description `POST /v1/operator/tasks/{id}/rank`: Move up, Move down or Clear rank. */
+        SetRank: {
+            /**
+             * @description Put it after this task (`None`: at the top).
+             * @default null
+             */
+            after: string | null;
+            /**
+             * @description Put it before this task (`None`: at the end).
+             * @default null
+             */
+            before: string | null;
+            /**
+             * @description Clear its rank instead (it falls back to oldest-first order).
+             * @default false
+             */
+            clear: boolean;
+            /**
+             * @description A backlog task: the project whose section it is ranked in (the page's filter);
+             *     absent: its top-level task's home project.
+             * @default null
+             */
+            project: string | null;
         };
         /** @description `POST /v1/operator/settings/reset`: the key inherits again. */
         SettingReset: {
@@ -2574,6 +2701,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Autonomy"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_operator_backlog: {
+        parameters: {
+            query?: {
+                project?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Backlog"];
                 };
             };
             /** @description No live operator token */
@@ -5025,6 +5188,46 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["AddProject"];
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskView"];
+                };
+            };
+            /** @description No live operator token */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description `insufficient_role` (below `x-axl-min-role`) or `wrong_token_kind` */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    post_operator_tasks__id__rank: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetRank"];
             };
         };
         responses: {

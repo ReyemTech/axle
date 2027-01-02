@@ -4,6 +4,7 @@ import { HeadActions, type HeadAction } from "@/components/patterns/head-actions
 import { PageHead } from "@/components/patterns/page-head";
 import { Shell } from "@/components/patterns/shell";
 import { TabPanels } from "@/components/patterns/tab-panels";
+import { shortId } from "@/lib/format";
 import { Facts } from "./facts";
 import { Dispatch, Merge, Wake } from "./modals-delivery";
 import { Answer, ApprovePlan, RequestChanges, ReviewSpecChange } from "./modals-plan";
@@ -62,8 +63,7 @@ const MODALS = new Set<ActionId>([
   "cancel",
 ]);
 
-/** The task's short id, as the server writes it (`domain::short_id`): its last 8 digits. */
-export const shortId = (id: string) => `axl-${id.replace(/-/g, "").slice(-8).toLowerCase()}`;
+export { shortId };
 
 /** The one-step writes, each with its toast and, where the API can, Undo. */
 function useOneSteps(id: string, d: TaskDetail | undefined, merge: MergeStatus | undefined) {

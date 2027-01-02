@@ -518,7 +518,9 @@ React components (`ui/src/components/`; primitives in `ui/`, the named rules onc
 | Component | Where | Use for |
 |---|---|---|
 | `PageHead`, `HeadActions` | `patterns/page-head.tsx`, `patterns/head-actions.tsx` | The one h1 and lede; the actions valid now, the primary plus **More actions** on a phone (State-Driven Actions, Small Screens) |
-| `DataTable` | `patterns/data-table.tsx` | A table with caption and numeric columns and its loading and empty lines; one card per row under 640px |
+| `DataTable` | `patterns/data-table.tsx` | A table with caption and numeric columns and its loading and empty lines; one card per row under 640px. Optional: sortable columns (header buttons with `aria-sort`), a **Filter** field, and selection (a checkbox per row and **Select all shown**; on the cards a **Select** mode, also entered by a long press) |
+| `SelectionBar` | `patterns/selection-bar.tsx` | A phone's actions on the ticked rows: stuck to the bottom, "N selected" and the PageHead's actions (primary plus **More actions**); hidden from 640px of container, where the PageHead holds them |
+| `ConfirmDialog` | `patterns/confirm-dialog.tsx` | Asks before a consequential act, naming it and its consequence; opened by its trigger or by `open` (a head action), with an optional list (what a bulk action will do and skip) and a disabled confirm while there is nothing to do |
 | `StatGrid` | `patterns/stat-grid.tsx` | Labelled figures (the counters), exact values written under them; two columns on a phone |
 | `BarChart` | `patterns/bar-chart.tsx` | Bars against the largest value in SVG that stretches to its container, named with its sum; the figures are on the page beside it |
 | `Composer`, `QuickReplies` | `patterns/composer.tsx` | The one inline input (Chat, later the Task page's thread): a growing multi-line box and its verb button; `Ctrl`/`⌘` + `Enter` sends, `Enter` adds a line, the draft kept per conversation in `localStorage`, **Sending…** and a locked box in flight, a failed send keeps the text and says why. Quick replies: a labelled group of small secondary buttons under the question |

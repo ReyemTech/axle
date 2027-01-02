@@ -1,7 +1,9 @@
+import { useState } from "react";
 import { BarChart } from "@/components/patterns/bar-chart";
 import { DataTable } from "@/components/patterns/data-table";
 import { HeadActions } from "@/components/patterns/head-actions";
 import { PageHead } from "@/components/patterns/page-head";
+import { SelectionBar } from "@/components/patterns/selection-bar";
 import { StatGrid } from "@/components/patterns/stat-grid";
 import { toast } from "@/components/ui/toast";
 import { sampleRow, usageColumns } from "./patterns";
@@ -27,6 +29,8 @@ const bars = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((label, i) =>
 
 /** The page parts at desktop width and in a 390px frame (a phone): the same components. */
 function Parts() {
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const [mode, setMode] = useState(false);
   return (
     <div className="flex w-full flex-col gap-md">
       <PageHead title="Backlog" meta="12 tasks" actions={<HeadActions actions={actions} />} />
@@ -38,7 +42,17 @@ function Parts() {
         rows={[sampleRow, { ...sampleRow, key: "github.com/reyemtech/iac", requests: 12 }]}
         rowKey={(r) => r.key ?? "none"}
         empty="No rows"
+        initialSort={{ key: "requests", desc: true }}
+        filter={(r) => r.key ?? ""}
+        selection={{
+          selected,
+          onChange: setSelected,
+          label: (r) => `Select: ${r.key ?? "none"}`,
+          mode,
+          onMode: setMode,
+        }}
       />
+      <SelectionBar count={selected.size} actions={actions} />
     </div>
   );
 }
@@ -46,7 +60,7 @@ function Parts() {
 export function SmallScreens() {
   return (
     <>
-      <Section title="HeadActions, StatGrid and BarChart">
+      <Section title="HeadActions, StatGrid, BarChart, a selectable DataTable and SelectionBar">
         <div className="@container w-full">
           <Parts />
         </div>

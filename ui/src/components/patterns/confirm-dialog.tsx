@@ -9,6 +9,10 @@ export interface ConfirmDialogProps {
   onOpenChange?: (open: boolean) => void;
   title: string;
   description: ReactNode;
+  /** What it will act on, in more than a sentence (a list), under the description. */
+  body?: ReactNode;
+  /** The confirm button is disabled (nothing to act on, or still reading). */
+  confirmDisabled?: boolean;
   /** The confirm button's words: the action itself ("Cancel task"), never "OK". */
   confirmLabel: string;
   onConfirm: () => void;
@@ -19,13 +23,15 @@ export interface ConfirmDialogProps {
 /** Asks before an action that cannot be undone. Replaces window.confirm. */
 export function ConfirmDialog({
   trigger,
+  open,
+  onOpenChange,
   title,
   description,
+  body,
+  confirmDisabled = false,
   confirmLabel,
   onConfirm,
   danger = false,
-  open,
-  onOpenChange,
 }: ConfirmDialogProps) {
   return (
     <AlertDialog
@@ -34,12 +40,17 @@ export function ConfirmDialog({
       {...(onOpenChange ? { onOpenChange } : {})}
       title={title}
       description={description}
+      body={body}
       actions={
         <>
           <AlertDialogClose render={<Button>Keep it</Button>} />
           <AlertDialogClose
             render={
-              <Button variant={danger ? "danger" : "primary"} onClick={onConfirm}>
+              <Button
+                variant={danger ? "danger" : "primary"}
+                disabled={confirmDisabled}
+                onClick={onConfirm}
+              >
                 {confirmLabel}
               </Button>
             }

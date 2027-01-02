@@ -270,6 +270,20 @@ async fn ui_api_mount_kill_switch_serves_the_classic_page() {
 }
 
 #[tokio::test]
+async fn ui_api_mount_serves_the_react_backlog() {
+    let app = react_app().await;
+    let cookie = app.login().await;
+    let page = app.get("/ui/backlog", Some(&cookie)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.body.contains(r#"<div id="root">"#));
+    assert!(page.body.contains("<title>Backlog"), "{}", page.body);
+    let classic = app.get("/ui/backlog?classic=1", Some(&cookie)).await;
+    assert_eq!(classic.status, StatusCode::OK);
+    assert!(!classic.body.contains(r#"<div id="root">"#));
+    assert!(classic.text().contains("Work parked until you press Start"));
+}
+
+#[tokio::test]
 async fn ui_api_mount_shell_names_the_remembered_scope() {
     let app = react_app().await;
     let infra = app.agent(INFRA, "mac", "claude-code").await;
@@ -347,4 +361,46 @@ async fn ui_api_mount_task_page_is_react_unless_classic() {
     assert_eq!(classic.status, StatusCode::OK);
     assert!(!classic.body.contains(r#"<div id="root">"#));
     assert!(classic.text().contains("Rotate the certificate"));
+}
+
+#[tokio::test]
+async fn ui_api_mount_url_project_wins_over_the_remembered_scope() {
+    let app = react_app().await;
+    let infra = app.agent(INFRA, "mac", "claude-code").await;
+    let web = app.agent(WEB_APP, "mac", "claude-code").await;
+    let (cookie, csrf) = signed_in(&app).await;
+    let remembered = infra.agent.project_id.unwrap();
+    let asked = web.agent.project_id.unwrap();
+    let (_, cookies) = super::nav::post_cookies(
+        &app,
+        "/ui/scope",
+        &cookie,
+        &form(&csrf, &[("project", &remembered.to_string())]),
+        "http://localhost/ui/backlog",
+    )
+    .await;
+    let scoped = format!("{cookie}; {}", super::nav::scope_pair(&cookies));
+    let scope_of = |path: String| {
+        let app = &app;
+        let scoped = scoped.clone();
+        async move {
+            let page = app.get(&path, Some(&scoped)).await;
+            (page.status, page.attrs("meta[name=axl-scope]", "content"))
+        }
+    };
+    // A bookmarked or classic return link's project, by id or key, on every React page.
+    for page in ["/ui/backlog", "/ui/usage", "/ui/chat"] {
+        let (status, scope) = scope_of(format!("{page}?project={asked}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(scope, [asked.to_string()], "{page}");
+        let (_, scope) = scope_of(format!("{page}?project={WEB_APP}")).await;
+        assert_eq!(scope, [asked.to_string()], "{page} by key");
+        // Blank is All projects; absent keeps the remembered scope.
+        let (_, scope) = scope_of(format!("{page}?project=")).await;
+        assert_eq!(scope, [String::new()], "{page} blank");
+        let (_, scope) = scope_of(page.to_string()).await;
+        assert_eq!(scope, [remembered.to_string()], "{page} remembered");
+        let (status, _) = scope_of(format!("{page}?project=github.com/no/such")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{page} unknown");
+    }
 }

@@ -13,6 +13,11 @@ export const queryKeys = {
   tasks: () => [...queryKeys.all, "tasks"] as const,
   taskSearch: (title: string, project: string | null) =>
     [...queryKeys.tasks(), "search", title, project] as const,
+  /** The Backlog's sections (a task list: `task.changed` re-reads it). */
+  backlog: (project: string | null) => [...queryKeys.tasks(), "backlog", project] as const,
+  /** What a bulk Start or Plan this would do to each task. */
+  bulkPreview: (action: string, ids: string[]) =>
+    [...queryKeys.tasks(), "bulk", action, ...ids] as const,
   /** Every open task page (its detail holds the thread). */
   taskDetails: () => [...queryKeys.all, "task"] as const,
   task: (id: string) => [...queryKeys.taskDetails(), id] as const,

@@ -41,6 +41,7 @@ const usageColumns: Column<UsageRow>[] = [
     header: "Requests",
     cell: (r) => r.requests.toLocaleString(),
     numeric: true,
+    sort: (a, b) => a.requests - b.requests,
   },
   {
     key: "cost",

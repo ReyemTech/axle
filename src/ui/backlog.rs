@@ -5,16 +5,12 @@
 //! (`start`) and **Move to backlog** (`move_to_backlog`). Ranking reuses the Queue's rank
 //! endpoint and drag script (`/ui/tasks/{id}/rank`, static/queue.js).
 //!
-//! The page reads in batches, never one store call per row: the backlog and the plan-only
-//! tasks (one `list_tasks` each), the started epics above them (`get_tasks`), the epics'
-//! children (`children_of`), the blockers (`unsatisfied_blockers_of`) and their state
-//! (`get_tasks`).
-
-use std::collections::{HashMap, HashSet};
+//! The read is `service::backlog::sections`, which the operator API's `GET backlog` shares;
+//! this module puts it in the page's words.
 
 use askama::Template;
 use axum::Extension;
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Form, Path, Query, RawQuery, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Redirect, Response};
 use serde::Deserialize;
@@ -23,14 +19,10 @@ use time::OffsetDateTime;
 use super::SessionCtx;
 use super::components::{Nav, Shell};
 use super::views::{BoardQuery, Labels, ProjectLabel, UiError, UiResult, ago, board_filter, html};
-use crate::domain::{PlanState, Priority, ProjectId, Task, TaskId, TaskStatus, short_id};
+use crate::domain::{Priority, ProjectId, TaskId, short_id};
 use crate::http::AppState;
-use crate::service::rank;
 use crate::service::tasks::{BulkAction, BulkOutcome, TaskError, bulk_ids};
-use crate::store::TaskFilter;
-
-/// Top-level rows shown per project before **Show all**.
-const PAGE: usize = 200;
+use crate::service::{backlog, rank};
 
 /// One task on the Backlog page.
 pub struct BacklogRow {
@@ -142,268 +134,44 @@ fn priority_words(p: Priority) -> Option<&'static str> {
     }
 }
 
-/// The batch reads the page is built from.
-struct Loaded {
-    parked: Vec<Task>,
-    planning: Vec<Task>,
-    started: HashMap<TaskId, Task>,
-    children: HashMap<TaskId, Vec<Task>>,
-    blockers: HashMap<TaskId, Vec<(TaskId, bool)>>,
-    /// Parked tasks Axle moved here because agents kept releasing them (their newest
-    /// `backlogged` event has the reason `fruitless`).
-    fruitless: HashSet<TaskId>,
-}
-
-async fn load_tasks(state: &AppState, project: Option<ProjectId>) -> UiResult<Loaded> {
-    let store = &*state.store;
-    let mut parked = store
-        .list_tasks(&TaskFilter {
-            project,
-            status: Some(TaskStatus::Backlog),
-            ..TaskFilter::default()
-        })
-        .await?;
-    let planning: Vec<Task> = store
-        .list_tasks(&TaskFilter {
-            project,
-            plan_only: true,
-            ..TaskFilter::default()
-        })
-        .await?
-        .into_iter()
-        .filter(|t| matches!(t.status, TaskStatus::Open | TaskStatus::Planning))
-        .collect();
-    let in_backlog: HashSet<TaskId> = parked.iter().map(|t| t.id).collect();
-    let mut above: Vec<TaskId> = parked
-        .iter()
-        .filter_map(|t| t.parent_id)
-        .filter(|p| !in_backlog.contains(p))
-        .collect();
-    above.sort();
-    above.dedup();
-    let started: HashMap<TaskId, Task> = if above.is_empty() {
-        HashMap::new()
-    } else {
-        store
-            .get_tasks(&above)
-            .await?
-            .into_iter()
-            .map(|t| (t.id, t))
-            .collect()
-    };
-    let mut parents: Vec<TaskId> = parked.iter().map(|t| t.id).collect();
-    parents.extend(started.keys().copied());
-    parents.extend(planning.iter().map(|t| t.id));
-    let mut children: HashMap<TaskId, Vec<Task>> = HashMap::new();
-    if !parents.is_empty() {
-        for c in store.children_of(&parents).await? {
-            if let Some(p) = c.parent_id {
-                children.entry(p).or_default().push(c);
-            }
-        }
-    }
-    // A shared epic's subtasks may live in another project than the page's: they are parked
-    // here all the same (rankable and counted by Start), as the epic is.
-    let mut extra: Vec<Task> = children
-        .values()
-        .flatten()
-        .filter(|c| c.status == TaskStatus::Backlog && !in_backlog.contains(&c.id))
-        .cloned()
-        .collect();
-    extra.sort_by_key(|t| t.id);
-    extra.dedup_by_key(|t| t.id);
-    parked.extend(extra);
-    let mut asked: Vec<TaskId> = parked.iter().map(|t| t.id).collect();
-    asked.extend(planning.iter().map(|t| t.id));
-    let pairs = if asked.is_empty() {
-        Vec::new()
-    } else {
-        store.unsatisfied_blockers_of(&asked).await?
-    };
-    let ids: Vec<TaskId> = pairs.iter().map(|(_, b)| b.id).collect();
-    let parked_blocker: HashSet<TaskId> = if ids.is_empty() {
-        HashSet::new()
-    } else {
-        store
-            .get_tasks(&ids)
-            .await?
-            .into_iter()
-            .filter(|b| b.status == TaskStatus::Backlog)
-            .map(|b| b.id)
-            .collect()
-    };
-    let mut blockers: HashMap<TaskId, Vec<(TaskId, bool)>> = HashMap::new();
-    for (t, b) in pairs {
-        blockers
-            .entry(t)
-            .or_default()
-            .push((b.id, parked_blocker.contains(&b.id)));
-    }
-    let parked_ids: Vec<TaskId> = parked.iter().map(|t| t.id).collect();
-    let fruitless = if parked_ids.is_empty() {
-        HashSet::new()
-    } else {
-        store
-            .latest_task_events(&parked_ids, crate::domain::TaskEventKind::Backlogged)
-            .await?
-            .into_iter()
-            .filter(|e| {
-                e.payload
-                    .as_ref()
-                    .and_then(|p| p.get("reason"))
-                    .and_then(|r| r.as_str())
-                    == Some("fruitless")
-            })
-            .map(|e| e.task_id)
-            .collect()
-    };
-    Ok(Loaded {
-        parked,
-        planning,
-        started,
-        children,
-        blockers,
-        fruitless,
-    })
-}
-
-/// How a row is built: the loaded reads plus the parked set's parent map.
-struct Builder<'a> {
-    now: OffsetDateTime,
-    loaded: &'a Loaded,
-    in_backlog: HashSet<TaskId>,
-    /// Each parked task's parent, for the subtree a Start moves.
-    parent_of: HashMap<TaskId, Option<TaskId>>,
-}
-
-impl Builder<'_> {
-    /// The parked tasks a Start on `root` moves: those whose chain of parked parents reaches
-    /// `root` (`root` itself when parked), or ends at `root` as their nearest started parent.
-    fn subtree(&self, root: TaskId) -> Vec<TaskId> {
-        self.loaded
-            .parked
-            .iter()
-            .filter(|t| {
-                let mut at = Some(t.id);
-                for _ in 0..64 {
-                    match at {
-                        Some(id) if id == root => return true,
-                        Some(id) => match self.parent_of.get(&id) {
-                            Some(p) => at = *p,
-                            None => return false,
-                        },
-                        None => return false,
-                    }
-                }
-                false
-            })
-            .map(|t| t.id)
-            .collect()
-    }
-
-    async fn row(&self, labels: &mut Labels<'_>, t: &Task) -> UiResult<BacklogRow> {
-        let plan = match (t.plan_only, t.status, t.plan_state) {
-            (true, TaskStatus::Planning, PlanState::Submitted) => "Plan waiting for you".into(),
-            (true, TaskStatus::Planning, _) => match t.owner_agent_id {
-                Some(a) => format!("Plan being written by {}", labels.agent_label(a).await?),
-                None => "Plan being written".into(),
-            },
-            (true, _, _) => "Waiting for an agent to write the plan".into(),
-            (_, _, PlanState::Approved) => "Plan approved".into(),
-            _ => "No plan".into(),
-        };
-        let blockers = self
-            .loaded
+/// The service's row in the page's words.
+fn row_view(now: OffsetDateTime, r: backlog::Row) -> BacklogRow {
+    let t = &r.task;
+    let id = |v: Option<TaskId>| v.map(|i| i.to_string()).unwrap_or_default();
+    let pair = |p: Option<(Option<TaskId>, Option<TaskId>)>| p.map(|(a, b)| (id(a), id(b)));
+    BacklogRow {
+        id: t.id.to_string(),
+        short: short_id(t.id),
+        title: t.title.clone(),
+        status: t.status.as_str(),
+        priority: priority_words(t.priority),
+        plan: r.plan.clone(),
+        blockers: r
             .blockers
-            .get(&t.id)
-            .map(|bs| {
-                bs.iter()
-                    .map(|(b, parked)| {
-                        if *parked {
-                            format!("Blocked by {} · in backlog", short_id(*b))
-                        } else {
-                            format!("Blocked by {}", short_id(*b))
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let kids = self.loaded.children.get(&t.id);
-        let epic = kids.filter(|k| !k.is_empty()).map(|k| {
-            let started = k.iter().filter(|c| c.status != TaskStatus::Backlog).count();
-            format!("Epic · {started} of {} started", k.len())
-        });
-        let parked = self.in_backlog.contains(&t.id);
-        let subtree = self.subtree(t.id);
-        let gated = subtree
             .iter()
-            .filter(|id| {
-                self.loaded
-                    .blockers
-                    .get(id)
-                    .is_some_and(|bs| bs.iter().any(|(b, parked)| *parked && !subtree.contains(b)))
+            .map(|(b, parked)| {
+                if *parked {
+                    format!("Blocked by {} · in backlog", short_id(*b))
+                } else {
+                    format!("Blocked by {}", short_id(*b))
+                }
             })
-            .count();
-        Ok(BacklogRow {
-            id: t.id.to_string(),
-            short: short_id(t.id),
-            title: t.title.clone(),
-            status: t.status.as_str(),
-            priority: priority_words(t.priority),
-            plan,
-            blockers,
-            docs: t.docs.clone(),
-            by: labels.actor_label(t.created_by).await?,
-            age: ago(self.now, t.created_at),
-            epic,
-            parked_by_axle: self.loaded.fruitless.contains(&t.id),
-            children: Vec::new(),
-            can_plan: parked && t.plan_state != PlanState::Approved,
-            // Nothing starts under a task being planned only.
-            starts: if t.plan_only { 0 } else { subtree.len() },
-            gated,
-            rankable: parked,
-            ranked: t.rank.is_some(),
-            up: None,
-            down: None,
-        })
-    }
-
-    /// `t`'s row with its children (one level), the parked ones in backlog order and
-    /// rankable among themselves.
-    async fn epic_row(&self, labels: &mut Labels<'_>, t: &Task) -> UiResult<BacklogRow> {
-        let mut row = self.row(labels, t).await?;
-        let mut kids: Vec<Task> = self.loaded.children.get(&t.id).cloned().unwrap_or_default();
-        rank::backlog_order(&mut kids);
-        // Parked children first, in their order; then the others with their status word.
-        kids.sort_by_key(|c| c.status != TaskStatus::Backlog);
-        let mut rows = Vec::with_capacity(kids.len());
-        for c in &kids {
-            rows.push(self.row(labels, c).await?);
-        }
-        neighbours(&mut rows);
-        // Under a task being planned only nothing starts: its approval returns it here.
-        if t.plan_only {
-            for r in &mut rows {
-                r.starts = 0;
-            }
-        }
-        row.children = rows;
-        Ok(row)
-    }
-}
-
-/// Fills in Move up / Move down for the rankable rows of `rows` (a run at the top).
-fn neighbours(rows: &mut [BacklogRow]) {
-    let ids: Vec<String> = rows
-        .iter()
-        .filter(|r| r.rankable)
-        .map(|r| r.id.clone())
-        .collect();
-    let id_at = |i: Option<usize>| i.and_then(|i| ids.get(i)).cloned().unwrap_or_default();
-    for (i, r) in rows.iter_mut().filter(|r| r.rankable).enumerate() {
-        r.up = (i > 0).then(|| (id_at(i.checked_sub(2)), id_at(Some(i - 1))));
-        r.down = (i + 1 < ids.len()).then(|| (id_at(Some(i + 1)), id_at(Some(i + 2))));
+            .collect(),
+        docs: t.docs.clone(),
+        by: r.by.clone(),
+        age: ago(now, t.created_at),
+        epic: r
+            .epic
+            .map(|(started, total)| format!("Epic · {started} of {total} started")),
+        parked_by_axle: r.parked_by_axle,
+        ranked: r.ranked(),
+        can_plan: r.can_plan,
+        starts: r.starts,
+        gated: r.gated,
+        rankable: r.rankable,
+        up: pair(r.up),
+        down: pair(r.down),
+        children: r.children.into_iter().map(|c| row_view(now, c)).collect(),
     }
 }
 
@@ -413,89 +181,44 @@ async fn sections(
     all: bool,
     home_only: bool,
 ) -> UiResult<Vec<ProjectSection>> {
-    // Home-only (the all-projects page's section): read as that page does, every project,
-    // and keep the home project's own rows below.
-    let loaded = load_tasks(state, if home_only { None } else { project }).await?;
-    let mut labels = Labels::load(&*state.store).await?;
-    let in_backlog: HashSet<TaskId> = loaded.parked.iter().map(|t| t.id).collect();
-    let builder = Builder {
-        now: state.clock.now(),
-        loaded: &loaded,
-        parent_of: loaded.parked.iter().map(|t| (t.id, t.parent_id)).collect(),
-        in_backlog: in_backlog.clone(),
-    };
-    // Parked roots: no parent, or a parent that is not parked (a started epic, listed above).
-    // Scoped to one project, every task the store matched goes in its section, the tasks of
-    // other projects that this one takes part in too.
-    let home = |t: &Task| project.unwrap_or(t.project_id);
-    let shown = |t: &Task| !home_only || project.is_none_or(|p| t.project_id == p);
-    let mut by_project: Vec<(ProjectId, Vec<Task>, Vec<Task>)> = Vec::new();
-    let slot = |p: ProjectId, v: &mut Vec<(ProjectId, Vec<Task>, Vec<Task>)>| -> usize {
-        match v.iter().position(|(id, _, _)| *id == p) {
-            Some(i) => i,
-            None => {
-                v.push((p, Vec::new(), Vec::new()));
-                v.len() - 1
-            }
-        }
-    };
-    for t in &loaded.parked {
-        if t.parent_id.is_none() && shown(t) {
-            let i = slot(home(t), &mut by_project);
-            by_project[i].1.push(t.clone());
-        }
-    }
-    let mut active: Vec<Task> = loaded.started.values().cloned().collect();
-    active.extend(
-        loaded
-            .planning
-            .iter()
-            .filter(|t| !loaded.started.contains_key(&t.id))
-            .cloned(),
-    );
-    active.sort_by_key(|t| (t.created_at, t.id));
-    for t in active.into_iter().filter(|t| shown(t)) {
-        let i = slot(home(&t), &mut by_project);
-        by_project[i].2.push(t);
-    }
-    by_project.sort_by_key(|(p, _, _)| labels.project(*p).name.to_lowercase());
+    let now = state.clock.now();
+    let labels = Labels::load(&*state.store).await?;
     let show_head = project.is_none();
-    let mut out = Vec::with_capacity(by_project.len());
-    for (p, mut roots, active) in by_project {
-        rank::backlog_order(&mut roots);
-        let more = if all {
-            0
-        } else {
-            roots.len().saturating_sub(PAGE)
-        };
-        roots.truncate(roots.len() - more);
-        let mut rows = Vec::with_capacity(roots.len());
-        for t in &roots {
-            rows.push(builder.epic_row(&mut labels, t).await?);
-        }
-        neighbours(&mut rows);
-        let mut started = Vec::with_capacity(active.len());
-        for t in &active {
-            started.push(builder.epic_row(&mut labels, t).await?);
-        }
-        out.push(ProjectSection {
-            id: p.to_string(),
-            project: labels.project(p),
+    Ok(backlog::sections(&*state.store, project, all, home_only)
+        .await?
+        .into_iter()
+        .map(|s| ProjectSection {
+            id: s.project.to_string(),
+            project: labels.project(s.project),
             show_head,
-            active: started,
-            rows,
-            more,
-        });
-    }
-    Ok(out)
+            active: s.active.into_iter().map(|r| row_view(now, r)).collect(),
+            rows: s.rows.into_iter().map(|r| row_view(now, r)).collect(),
+            more: s.more,
+        })
+        .collect())
 }
 
-/// `GET /ui/backlog`: follows the top bar's project scope, like the board.
+/// `GET /ui/backlog`: follows the top bar's project scope, like the board. With the React UI
+/// on (and no `classic=1`), the React page instead.
 pub(super) async fn backlog_page(
     State(state): State<AppState>,
     Extension(session): Extension<SessionCtx>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     Query(q): Query<BacklogQuery>,
 ) -> UiResult<Response> {
+    if let Some(react) = super::react::page(
+        &state,
+        &session,
+        &headers,
+        "/ui/backlog",
+        raw.as_deref(),
+        "Backlog",
+    )
+    .await
+    {
+        return react;
+    }
     let mut bq = BoardQuery {
         project: super::nav::scoped_project(&state, &session, q.project).await?,
         expand: None,
@@ -607,28 +330,8 @@ pub(super) async fn set_rank(
     let Some(task) = state.store.get_task(id).await? else {
         return Err(UiError::NotFound("No such task."));
     };
-    // A row's section is its top-level task's: a subtask lives in its parent's project or one
-    // the parent takes part in, and holds no participating projects of its own.
-    let mut root = task.clone();
-    for _ in 0..64 {
-        match root.parent_id {
-            Some(p) => match state.store.get_task(p).await? {
-                Some(parent) => root = parent,
-                None => break,
-            },
-            None => break,
-        }
-    }
-    // The section the form was rendered in: the page's project filter when it names one the
-    // top-level task belongs to (its home or a project it takes part in), else its home.
-    let scope = match project.parse::<ProjectId>() {
-        Ok(p) if p == root.project_id || state.store.task_projects(root.id).await?.contains(&p) => {
-            p
-        }
-        _ => root.project_id,
-    };
-    // A top-level row on a page scoped to a project ranks among that section's tasks.
-    let page_scope = project.parse::<ProjectId>().ok().filter(|p| *p == scope);
+    let (scope, page_scope) =
+        backlog::rank_scope(&*state.store, &task, project.parse::<ProjectId>().ok()).await?;
     let result = if clear {
         rank::clear(&*state.store, id).await
     } else {

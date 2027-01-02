@@ -1463,6 +1463,83 @@ pub(super) async fn plan_this(
     Ok(Json(TaskView::from(&task)))
 }
 
+/// `GET /v1/operator/backlog?project=`: the classic Backlog page's read, every row.
+pub(super) async fn backlog(
+    State(state): State<AppState>,
+    Query(q): Query<BacklogQuery>,
+) -> ApiResult<Backlog> {
+    let project = match q.project.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(p) => Some(project(&state, p).await?.id),
+        None => None,
+    };
+    let sections = crate::service::backlog::sections(&*state.store, project, true, false)
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(Backlog {
+        sections: sections
+            .into_iter()
+            .map(|s| BacklogSection {
+                project_id: s.project.to_string(),
+                active: s.active.into_iter().map(BacklogRow::from).collect(),
+                rows: s.rows.into_iter().map(BacklogRow::from).collect(),
+            })
+            .collect(),
+    }))
+}
+
+/// `POST /v1/operator/tasks/{id}/rank`: a backlog task among its siblings in its section,
+/// as the Backlog page's Move up and Move down, or its rank cleared. An open task ranks on
+/// the Queue (`POST /v1/operator/queue/rank`).
+pub(super) async fn set_rank(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    b: Result<Json<SetRank>, JsonRejection>,
+) -> ApiResult<TaskView> {
+    use crate::service::rank::{self, RankError};
+    let id: TaskId = parse(&id, "task")?;
+    let b = body(b)?;
+    let opt = |v: Option<&str>| -> Result<Option<TaskId>, ApiError> {
+        match v.map(str::trim).filter(|v| !v.is_empty()) {
+            Some(v) => Ok(Some(parse(v, "task")?)),
+            None => Ok(None),
+        }
+    };
+    let (after, before) = (opt(b.after.as_deref())?, opt(b.before.as_deref())?);
+    let task = state
+        .store
+        .get_task(id)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| not_found("task"))?;
+    if task.status != TaskStatus::Backlog {
+        return Err(conflict("not_in_backlog"));
+    }
+    let result = if b.clear {
+        rank::clear(&*state.store, id).await
+    } else {
+        let filter = match b.project.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(p) => Some(project(&state, p).await?.id),
+            None => None,
+        };
+        let (_, scope) = crate::service::backlog::rank_scope(&*state.store, &task, filter)
+            .await
+            .map_err(ApiError::internal)?;
+        rank::move_in_backlog(&*state.store, id, after, before, scope).await
+    };
+    let task = match result {
+        Ok(task) => task,
+        Err(RankError::NotFound) => return Err(not_found("task")),
+        Err(RankError::Stale) => return Err(conflict("rank_changed")),
+        Err(RankError::Store(e)) => return Err(ApiError::internal(e)),
+        Err(e) => return Err(ApiError::new(StatusCode::CONFLICT, e.to_string())),
+    };
+    state
+        .bus
+        .emit(crate::events::Event::QueueRanked { ranked: id })
+        .await;
+    Ok(Json(TaskView::from(&task)))
+}
+
 pub(super) async fn to_backlog(
     State(state): State<AppState>,
     Path(id): Path<String>,

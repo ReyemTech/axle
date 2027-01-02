@@ -7,6 +7,8 @@ export interface AlertDialogProps {
   trigger?: ReactElement;
   title: string;
   description: ReactNode;
+  /** More than a sentence (a list), under the description. */
+  body?: ReactNode;
   /** The buttons; wrap each that closes it in AlertDialogClose. */
   actions: ReactNode;
   open?: boolean;
@@ -18,6 +20,7 @@ export function AlertDialog({
   trigger,
   title,
   description,
+  body,
   actions,
   open,
   onOpenChange,
@@ -42,6 +45,7 @@ export function AlertDialog({
           <BaseAlertDialog.Description className="text-body text-muted">
             {description}
           </BaseAlertDialog.Description>
+          {body ? <div className="max-h-[50vh] overflow-y-auto">{body}</div> : null}
           <div className="flex justify-end gap-sm">{actions}</div>
         </BaseAlertDialog.Popup>
       </BaseAlertDialog.Portal>
